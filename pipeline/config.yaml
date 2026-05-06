@@ -1,0 +1,20 @@
+llm:
+  format: "anthropic" # Options: openai, anthropic, gemini
+  api_key: "bfedba7839b943b58113355ce03669e3.iOMaODSva7065Drm"
+  base_url: "https://open.bigmodel.cn/api/anthropic"
+  # endpoint_suffix: "/v1/messages" # Explicitly set suffix relative to base_url
+  model: "glm-4.6"
+  # temperature: 0.7
+  max_tokens: 4096
+
+embedding:
+  format: "openai"
+  api_key: "YOUR_API_KEY_HERE"
+  base_url: "https://api.openai.com/v1"
+  model: "text-embedding-3-small"
+  dimensions: 1536
+
+processing:
+  chunk_size: 1000
+  overlap: 100
+  min_sentence_length: 10

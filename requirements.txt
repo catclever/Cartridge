@@ -1,0 +1,6 @@
+pyyaml
+httpx
+torch
+transformers
+accelerate
+bitsandbytes
