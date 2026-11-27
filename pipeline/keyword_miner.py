@@ -97,8 +97,10 @@ class KeywordMiner:
                 return None
 
     def get_checkpoint_path(self, filename: str, suffix: str) -> str:
-        base_name = os.path.basename(filename)
-        return os.path.join(self.output_dir, f".checkpoint_{base_name}_{suffix}.json")
+        base_name = os.path.splitext(os.path.basename(filename))[0]
+        content_out_dir = os.path.join(self.output_dir, base_name)
+        os.makedirs(content_out_dir, exist_ok=True)
+        return os.path.join(content_out_dir, f".checkpoint_{suffix}.json")
 
     def load_checkpoint(self, filepath: str) -> dict:
         if os.path.exists(filepath):
@@ -211,7 +213,10 @@ class KeywordMiner:
             "data": valid_data
         }
         
-        output_path = os.path.join(self.output_dir, "keyword_data.json")
+        base_name = os.path.splitext(os.path.basename(filename))[0]
+        content_out_dir = os.path.join(self.output_dir, base_name)
+        os.makedirs(content_out_dir, exist_ok=True)
+        output_path = os.path.join(content_out_dir, "keyword_data.json")
         with open(output_path, 'w', encoding='utf-8') as f:
             json.dump(output_data, f, indent=2, ensure_ascii=False)
             

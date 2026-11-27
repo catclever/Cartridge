@@ -98,8 +98,10 @@ class StyleMiner:
         logger.info(f"Total Unique Sentences Selected: {len(all_candidates)}")
         
         # Save intermediate
-        base_name = os.path.splitext(filename)[0]
-        candidate_file = os.path.join(self.output_dir, f"{base_name}_candidates.json")
+        base_name = os.path.splitext(os.path.basename(filename))[0]
+        content_out_dir = os.path.join(self.output_dir, base_name)
+        os.makedirs(content_out_dir, exist_ok=True)
+        candidate_file = os.path.join(content_out_dir, "candidates.json")
         
         with open(candidate_file, 'w', encoding='utf-8') as f:
             json.dump({
@@ -137,7 +139,9 @@ class StyleMiner:
         # Save Final
         # Save Final
         base_name = os.path.splitext(os.path.basename(source_name))[0]
-        output_file = os.path.join(self.output_dir, f"{base_name}_style_data.json") 
+        content_out_dir = os.path.join(self.output_dir, base_name)
+        os.makedirs(content_out_dir, exist_ok=True)
+        output_file = os.path.join(content_out_dir, "style_data.json") 
         # Check if we should append or overwrite. For now overwrite.
         
         output_data = {
@@ -160,8 +164,10 @@ class StyleMiner:
         if step in ["generation", "all"]:
             if step == "generation":
                 # Must determine candidate filename from input filename
-                base_name = os.path.splitext(filename)[0]
-                candidate_file = os.path.join(self.output_dir, f"{base_name}_candidates.json")
+                base_name = os.path.splitext(os.path.basename(filename))[0]
+                content_out_dir = os.path.join(self.output_dir, base_name)
+                os.makedirs(content_out_dir, exist_ok=True)
+                candidate_file = os.path.join(content_out_dir, "candidates.json")
             
             await self.run_generation(candidate_file)
 

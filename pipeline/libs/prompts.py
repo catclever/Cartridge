@@ -124,3 +124,33 @@ Output strict JSON:
   ]
 }}
 """
+
+# SAE Feature Semantic Audit Prompt (Cartridge v2 Style Filter 3)
+SAE_FEATURE_SEMANTIC_AUDIT_PROMPT = """
+You are a mechanistic interpretability researcher auditing Sparse Autoencoder (SAE) features for a cross-topic literary style steering cartridge.
+
+You will receive a JSON list of candidate SAE features, each accompanied by its Top-activating text snippets and highlighted peak tokens (`«token»`).
+
+Classify EVERY candidate feature into EXACTLY ONE of the following two categories:
+1. "COGNITION_RHETORIC_SYNTAX":
+   Abstract stylistic, rhetorical, tonal, syntactic, or cognitive patterns that transfer cleanly across ANY topic.
+   Examples: gentle melancholy, irony, emotional restraint, childlike repetition, sentence cadence, punctuation pauses, modal/discourse particles, synesthesia, narrative perspective, philosophical framing.
+2. "CONCRETE_ENTITY_TOPIC":
+   Concrete nouns, physical objects, scenery, character names, animals, plants, celestial bodies, numbers, places, or domain-bound lexical topics.
+   Examples: rose, flower, fox, desert, planet, volcano, sheep, star, crown, money.
+   CRITICAL: Even if an entity is used symbolically in the source book, classify it as "CONCRETE_ENTITY_TOPIC" so steering does not leak book-specific nouns into unrelated prompts. When uncertain, prefer "CONCRETE_ENTITY_TOPIC".
+
+Candidate SAE Features:
+{features_payload}
+
+Output strict JSON matching this exact schema (classify every input feature_id):
+{{
+  "classifications": [
+    {{
+      "feature_id": 0,
+      "category": "COGNITION_RHETORIC_SYNTAX",
+      "label": "concise 4-10 word human-readable feature summary"
+    }}
+  ]
+}}
+"""

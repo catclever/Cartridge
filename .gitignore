@@ -5,6 +5,14 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+.env
+.env.*
+!.env.example
+
+# Backups & transient logs
+*.bak
+*.bak.*
+tmp_*.log
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -26,4 +34,6 @@ __pycache__/
 # datas
 cartridges/
 pipeline/input/*
+!pipeline/input/*.txt
 pipeline/output/*
+pipeline/output/.cache/

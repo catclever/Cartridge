@@ -1,6 +1,11 @@
+# [SECURITY FIX - Credential Hygiene]
+# 1. Problem fixed: Removed hardcoded plaintext LLM API key previously committed in pipeline/config.yaml.
+# 2. Resolution: Leave api_key empty here and resolve credentials at runtime via CARTRIDGE_LLM_API_KEY /
+#    CARTRIDGE_EMBEDDING_API_KEY environment variables or local git-ignored `.env` (pipeline/libs/config_loader.py).
+# 3. Caveat: NEVER commit real API keys into this file; use `.env` or shell environment variables instead.
 llm:
   format: "anthropic" # Options: openai, anthropic, gemini
-  api_key: "bfedba7839b943b58113355ce03669e3.iOMaODSva7065Drm"
+  api_key: "" # Set via CARTRIDGE_LLM_API_KEY env var or .env
   base_url: "https://open.bigmodel.cn/api/anthropic"
   # endpoint_suffix: "/v1/messages" # Explicitly set suffix relative to base_url
   model: "glm-4.6"
@@ -9,7 +14,7 @@ llm:
 
 embedding:
   format: "openai"
-  api_key: "YOUR_API_KEY_HERE"
+  api_key: "" # Set via CARTRIDGE_EMBEDDING_API_KEY env var or .env
   base_url: "https://api.openai.com/v1"
   model: "text-embedding-3-small"
   dimensions: 1536
