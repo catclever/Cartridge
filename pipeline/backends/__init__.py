@@ -2,8 +2,10 @@
 Symmetric Dual-Backend Public API (`pipeline/backends`).
 
 Exports lazy backend resolution (`resolve_backend_name`, `create_backend`), model structural
-helpers (`get_transformer_layers`, `get_embed_tokens`, `set_embed_tokens`), and universal
-Cartridge v1/v2.0 runtime loaders (`CartridgeRuntimeConfig`, `load_cartridge_bundle`).
+helpers (`get_transformer_layers`, `get_embed_tokens`, `set_embed_tokens`), universal
+Cartridge v1/v2.0/v2.1 runtime loaders (`CartridgeRuntimeConfig`, `LayerSaeSlice`,
+`load_cartridge_bundle`), and False Free Will v2 plasticity controllers
+(`DynamicThresholdPlasticityController`, `LegacyWaterLevelController`).
 """
 
 from typing import TYPE_CHECKING, Any
@@ -11,7 +13,10 @@ from typing import TYPE_CHECKING, Any
 from pipeline.backends.base import (
     CartridgeBackend,
     CartridgeRuntimeConfig,
+    DynamicThresholdPlasticityController,
     LayerActivationItem,
+    LayerSaeSlice,
+    LegacyWaterLevelController,
     create_backend,
     get_embed_tokens,
     get_special_token_ids,
@@ -44,7 +49,10 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "CartridgeBackend",
     "CartridgeRuntimeConfig",
+    "DynamicThresholdPlasticityController",
     "LayerActivationItem",
+    "LayerSaeSlice",
+    "LegacyWaterLevelController",
     "MLXBackend",
     "TorchBackend",
     "create_backend",

@@ -10,7 +10,8 @@ Apple Silicon MLX Backend for LSA-Cartridge v2 & v2.1 (`pipeline/backends/mlx_ba
    restoring the exact original `__call__` method in `remove_hooks()`.
 3. Caveats: Supports heterogeneous layer classes (e.g., `Qwen3.5` hybrid GatedDeltaNet + Attention
    layers), multimodal wrappers (`model.language_model.model.layers`), 8-bit affine g64 in-memory
-   quantization, and v2.1 zero-softplus bidirectional multi-layer threshold-band clamping.
+   quantization, v2.1 zero-softplus bidirectional multi-layer threshold-band clamping, and
+   False Free Will v2 negative-`q85_neutral` dynamic threshold sensitization (`theta_t`).
    Always invoke `remove_hooks()` inside a `finally` block.
 """
 
@@ -46,6 +47,7 @@ class _MLXPreparedSlice:
     clamp_mode: str
     eff_alpha_pos: float
     eff_alpha_neg: float
+    is_sensitized: bool = False
     W_enc_pos_T: Optional[Any] = None
     W_dec_pos_T: Optional[Any] = None
     b_enc_pos: Optional[Any] = None
@@ -135,7 +137,7 @@ def _inspect_mlx_model_4bit(model: Any) -> Optional[str]:
 
 
 class MLXBackend(CartridgeBackend):
-    """Apple Metal MLX runtime backend implementing v1 RepE, v2.0 Soft Clamping, and v2.1 Threshold-Band Clamping."""
+    """Apple Metal MLX runtime backend implementing v1 RepE, v2.0 Soft Clamping, and v2.1 Sensitized Threshold-Band Clamping."""
 
     name: str = "mlx"
 
@@ -343,16 +345,25 @@ class MLXBackend(CartridgeBackend):
             )
 
         # Precompile per-layer v2.1 slices into MLX float32 arrays
+        warmth_s = float(config.warmth_state_s)
         prepared_by_layer: Dict[int, List[_MLXPreparedSlice]] = {}
         max_ratio_by_layer: Dict[int, float] = {}
         for l_idx, slices_l in effective_layer_slices.items():
             prep_list: List[_MLXPreparedSlice] = []
+            layer_has_sens = any(s_item.sensitivity_G_pos is not None for s_item in slices_l)
             for sl in slices_l:
                 valid_sl_mode = validate_clamp_mode(sl.clamp_mode, allow_legacy_v2_0=False)
                 if sl.role in ("style", "thought"):
                     if s_coeff <= 0.0:
                         continue
                     eff_alpha_pos = float(s_coeff) * float(
+                        config.alpha_pos_by_layer.get(l_idx, sl.alpha_pos)
+                    )
+                    eff_alpha_neg = float(config.alpha_neg_by_layer.get(l_idx, sl.alpha_neg))
+                elif sl.role == "concept":
+                    if c_coeff <= 0.0:
+                        continue
+                    eff_alpha_pos = float(c_coeff) * float(
                         config.alpha_pos_by_layer.get(l_idx, sl.alpha_pos)
                     )
                     eff_alpha_neg = float(config.alpha_neg_by_layer.get(l_idx, sl.alpha_neg))
@@ -365,18 +376,29 @@ class MLXBackend(CartridgeBackend):
                 if not has_pos and not has_neg:
                     continue
 
-                if sl.sensitivity_G_pos is not None and config.warmth_state_s != 0.0:
-                    theta_eff_np = (
-                        sl.theta_pos - float(config.warmth_state_s) * sl.sensitivity_G_pos
-                    ).astype(np.float32)
+                is_sensitized = bool(sl.sensitivity_G_pos is not None and warmth_s > 0.0)
+                if is_sensitized:
+                    theta_eff_np = (sl.theta_pos - warmth_s * sl.sensitivity_G_pos).astype(
+                        np.float32
+                    )
                 else:
                     theta_eff_np = sl.theta_pos
+
+                eff_target_levels_pos = sl.target_levels_pos
+                if l_idx in config.dynamic_c_t_override_by_layer:
+                    cand_c_t = np.asarray(
+                        config.dynamic_c_t_override_by_layer[l_idx], dtype=np.float32
+                    )
+                    if cand_c_t.shape == sl.target_levels_pos.shape:
+                        if (not layer_has_sens) or (sl.sensitivity_G_pos is not None):
+                            eff_target_levels_pos = np.ascontiguousarray(cand_c_t, dtype=np.float32)
 
                 ps = _MLXPreparedSlice(
                     role=sl.role,
                     clamp_mode=valid_sl_mode,
                     eff_alpha_pos=eff_alpha_pos,
                     eff_alpha_neg=eff_alpha_neg,
+                    is_sensitized=is_sensitized,
                 )
                 if has_pos:
                     ps.W_enc_pos_T = mx.array(
@@ -388,7 +410,7 @@ class MLXBackend(CartridgeBackend):
                     ps.b_enc_pos = mx.array(sl.b_enc_pos, dtype=mx.float32)
                     ps.theta_eff_pos = mx.array(theta_eff_np, dtype=mx.float32)
                     ps.band_width_pos = mx.array(sl.band_width_pos, dtype=mx.float32)
-                    ps.target_levels_pos = mx.array(sl.target_levels_pos, dtype=mx.float32)
+                    ps.target_levels_pos = mx.array(eff_target_levels_pos, dtype=mx.float32)
                 if has_neg:
                     ps.W_enc_neg_T = mx.array(
                         np.ascontiguousarray(sl.W_enc_neg.T), dtype=mx.float32
@@ -558,10 +580,10 @@ class MLXBackend(CartridgeBackend):
                         for sl in v21_slices:
                             if sl.W_enc_pos_T is not None and sl.eff_alpha_pos > 0.0:
                                 pre_pos = x_f32 @ sl.W_enc_pos_T + sl.b_enc_pos
-                                f_pos = mx.maximum(pre_pos, 0.0) * (
-                                    pre_pos > sl.theta_eff_pos
-                                ).astype(mx.float32)
-                                active_pos = f_pos > 0.0
+                                if sl.is_sensitized:
+                                    active_pos = pre_pos > sl.theta_eff_pos
+                                else:
+                                    active_pos = (pre_pos > sl.theta_eff_pos) & (pre_pos > 0.0)
                                 boost = sl.eff_alpha_pos * sl.target_levels_pos
 
                                 if sl.clamp_mode == "group_a_active_only":

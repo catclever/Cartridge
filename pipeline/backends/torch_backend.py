@@ -1,7 +1,7 @@
 """
 PyTorch / CUDA / MPS / CPU Backend for LSA-Cartridge v2 & v2.1 (`pipeline/backends/torch_backend.py`).
 
-[BUG FIX & PARITY NOTE - Layer Output Hooking, Multimodal Qwen3.5 & v2.1 Threshold-Band Parity]
+[BUG FIX & PARITY NOTE - Layer Output Hooking, Multimodal Qwen3.5 & v2.1 Sensitized Threshold-Band Parity]
 1. Problem fixed: Legacy `assembler_pt.py` indexed `outputs.hidden_states[layer_idx]`, which in
    HuggingFace Transformers is off-by-one relative to `layers[layer_idx]` because `hidden_states[0]`
    is the input token embedding! In addition, legacy `play_pt.py` lacked Logic Soft Prompt prefix
@@ -11,7 +11,8 @@ PyTorch / CUDA / MPS / CPU Backend for LSA-Cartridge v2 & v2.1 (`pipeline/backen
    `MLXBackend`), hooks `embed_tokens` symmetrically for first-pass Logic Soft Prompt injection and
    special-token / attention-sink mask construction, supports adaptive precision (`auto|bf16|fp16|8bit|4bit`) +
    `gradient_checkpointing`, enforces the v2.1 4-bit prohibition, and executes v2.1 zero-softplus
-   bidirectional multi-layer threshold-band clamping with per-layer gain/norm envelopes.
+   bidirectional multi-layer threshold-band clamping with False Free Will v2 negative-`q85_neutral`
+   dynamic threshold sensitization (`theta_t`).
 3. Caveats: Always invoke `remove_hooks()` in `finally` blocks so forward hook handles never leak.
 """
 
@@ -47,6 +48,7 @@ class _TorchSliceSpec:
     clamp_mode: str
     eff_alpha_pos: float
     eff_alpha_neg: float
+    is_sensitized: bool = False
     W_enc_pos_np: Optional[np.ndarray] = None
     W_dec_pos_T_np: Optional[np.ndarray] = None
     b_enc_pos_np: Optional[np.ndarray] = None
@@ -138,7 +140,7 @@ def _inspect_torch_model_4bit(model: Any) -> Optional[str]:
 
 
 class TorchBackend(CartridgeBackend):
-    """PyTorch / CUDA runtime backend implementing v1 RepE, v2.0 Soft Clamping, and v2.1 Threshold-Band Clamping."""
+    """PyTorch / CUDA runtime backend implementing v1 RepE, v2.0 Soft Clamping, and v2.1 Sensitized Threshold-Band Clamping."""
 
     name: str = "torch"
 
@@ -335,6 +337,7 @@ class TorchBackend(CartridgeBackend):
                 "clamp_mode": sp.clamp_mode,
                 "eff_alpha_pos": sp.eff_alpha_pos,
                 "eff_alpha_neg": sp.eff_alpha_neg,
+                "is_sensitized": sp.is_sensitized,
             }
             if sp.W_enc_pos_np is not None:
                 item["W_enc_pos"] = torch.from_numpy(sp.W_enc_pos_np).to(
@@ -472,16 +475,25 @@ class TorchBackend(CartridgeBackend):
             logic_np = np.ascontiguousarray(config.logic_prompt * float(l_coeff), dtype=np.float32)
 
         # Build v2.1 slice specs per layer
+        warmth_s = float(config.warmth_state_s)
         v21_specs_by_layer: Dict[int, List[_TorchSliceSpec]] = {}
         v21_max_ratio_by_layer: Dict[int, float] = {}
         for l_idx, slices_l in effective_layer_slices.items():
             spec_list: List[_TorchSliceSpec] = []
+            layer_has_sens = any(s_item.sensitivity_G_pos is not None for s_item in slices_l)
             for sl in slices_l:
                 valid_sl_mode = validate_clamp_mode(sl.clamp_mode, allow_legacy_v2_0=False)
                 if sl.role in ("style", "thought"):
                     if s_coeff <= 0.0:
                         continue
                     eff_alpha_pos = float(s_coeff) * float(
+                        config.alpha_pos_by_layer.get(l_idx, sl.alpha_pos)
+                    )
+                    eff_alpha_neg = float(config.alpha_neg_by_layer.get(l_idx, sl.alpha_neg))
+                elif sl.role == "concept":
+                    if c_coeff <= 0.0:
+                        continue
+                    eff_alpha_pos = float(c_coeff) * float(
                         config.alpha_pos_by_layer.get(l_idx, sl.alpha_pos)
                     )
                     eff_alpha_neg = float(config.alpha_neg_by_layer.get(l_idx, sl.alpha_neg))
@@ -494,19 +506,30 @@ class TorchBackend(CartridgeBackend):
                 if not has_pos and not has_neg:
                     continue
 
-                if sl.sensitivity_G_pos is not None and config.warmth_state_s != 0.0:
+                is_sensitized = bool(sl.sensitivity_G_pos is not None and warmth_s > 0.0)
+                if is_sensitized:
                     theta_eff_np = np.ascontiguousarray(
-                        sl.theta_pos - float(config.warmth_state_s) * sl.sensitivity_G_pos,
+                        sl.theta_pos - warmth_s * sl.sensitivity_G_pos,
                         dtype=np.float32,
                     )
                 else:
                     theta_eff_np = np.ascontiguousarray(sl.theta_pos, dtype=np.float32)
+
+                eff_target_levels_pos = sl.target_levels_pos
+                if l_idx in config.dynamic_c_t_override_by_layer:
+                    cand_c_t = np.asarray(
+                        config.dynamic_c_t_override_by_layer[l_idx], dtype=np.float32
+                    )
+                    if cand_c_t.shape == sl.target_levels_pos.shape:
+                        if (not layer_has_sens) or (sl.sensitivity_G_pos is not None):
+                            eff_target_levels_pos = np.ascontiguousarray(cand_c_t, dtype=np.float32)
 
                 sp = _TorchSliceSpec(
                     role=sl.role,
                     clamp_mode=valid_sl_mode,
                     eff_alpha_pos=eff_alpha_pos,
                     eff_alpha_neg=eff_alpha_neg,
+                    is_sensitized=is_sensitized,
                 )
                 if has_pos:
                     sp.W_enc_pos_np = np.ascontiguousarray(sl.W_enc_pos, dtype=np.float32)
@@ -515,7 +538,7 @@ class TorchBackend(CartridgeBackend):
                     sp.theta_eff_pos_np = theta_eff_np
                     sp.band_width_pos_np = np.ascontiguousarray(sl.band_width_pos, dtype=np.float32)
                     sp.target_levels_pos_np = np.ascontiguousarray(
-                        sl.target_levels_pos, dtype=np.float32
+                        eff_target_levels_pos, dtype=np.float32
                     )
                 if has_neg:
                     sp.W_enc_neg_np = np.ascontiguousarray(sl.W_enc_neg, dtype=np.float32)
@@ -675,8 +698,10 @@ class TorchBackend(CartridgeBackend):
                                 if "W_enc_pos" in sl and sl["eff_alpha_pos"] > 0.0:
                                     pre_pos = F.linear(x_f32, sl["W_enc_pos"], sl["b_enc_pos"])
                                     theta_eff = sl["theta_eff_pos"]
-                                    f_pos = F.relu(pre_pos) * (pre_pos > theta_eff).to(torch.float32)
-                                    active_pos = f_pos > 0.0
+                                    if sl["is_sensitized"]:
+                                        active_pos = pre_pos > theta_eff
+                                    else:
+                                        active_pos = (pre_pos > theta_eff) & (pre_pos > 0.0)
                                     boost = sl["eff_alpha_pos"] * sl["target_levels_pos"]
 
                                     if sl["clamp_mode"] == "group_a_active_only":

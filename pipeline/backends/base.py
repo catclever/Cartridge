@@ -1,15 +1,16 @@
 """
-Symmetric Dual-Backend Core Abstractions, Model Structural Resolvers, and Universal Cartridge Loader.
+Symmetric Dual-Backend Core Abstractions, Model Structural Resolvers, Plasticity Controllers,
+and Universal Cartridge Loader.
 
 Supports:
   - Cartridge v1 (`style_vector.safetensors` / `.pt`, `global_concept1_vector`, `logic_prompt`)
   - Cartridge v2.0 (`style_sae_slice.safetensors` residual-preserving Soft Clamping,
     `lexical_match_only` `keyword_patch.safetensors`, `logic_prompt.safetensors`)
   - Cartridge v2.1 (Scheme A Living Cartridge & Mother-Furnace Protocol: heterogeneous multi-layer
-    `LayerSaeSlice` for `Style`/`Thought`/`Cognition`/`Logic`, zero `softplus_floor`,
+    `LayerSaeSlice` for `Style`/`Thought`/`Cognition`/`Concept`/`Logic`, zero `softplus_floor`,
     `group_b_threshold_band` / `group_a_active_only`, bidirectional positive boost + negative
-    suppression, per-layer gain/norm envelopes, attention-sink prefix masking, and `theta_t`
-    sensitization hook fields).
+    suppression, per-layer gain/norm envelopes, attention-sink prefix masking, and False Free Will v2
+    dynamic threshold sensitization `theta_t = theta_base - s_t * G`).
 """
 
 import importlib.util
@@ -32,6 +33,9 @@ logger = logging.getLogger("cartridge.backends")
 LEGAL_V2_1_CLAMP_MODES: Tuple[str, ...] = ("group_b_threshold_band", "group_a_active_only")
 FORBIDDEN_SOFTPLUS_MODES = frozenset(
     {"softplus", "softplus_floor", "deprecated_softplus", "baseline_deprecated_softplus"}
+)
+SAE_SECTION_TYPES = frozenset(
+    {"sae_slice", "sae_soft_clamp", "sae_bidirectional", "sae_sensitized"}
 )
 
 _FORBIDDEN_4BIT_RE = re.compile(
@@ -66,7 +70,7 @@ KNOWN_CONTROL_TOKEN_STRINGS: Tuple[str, ...] = (
 def validate_clamp_mode(clamp_mode: str, allow_legacy_v2_0: bool = False) -> str:
     """
     Validate SAE clamp_mode and strictly forbid deprecated `softplus` / `softplus_floor`
-    on Cartridge v2.1 (`Style` v2.1, `Cognition`, `Logic`).
+    on Cartridge v2.1 (`Style` v2.1, `Cognition`, `Concept`, `Logic`).
     """
     mode = (clamp_mode or "").strip().lower()
     if mode in FORBIDDEN_SOFTPLUS_MODES:
@@ -117,10 +121,10 @@ class LayerActivationItem(NamedTuple):
 
 @dataclass
 class LayerSaeSlice:
-    """Per-layer v2.1 bidirectional SAE slice with threshold-band width & gain/norm envelope."""
+    """Per-layer v2.1 bidirectional SAE slice with threshold-band width, sensitization & gain/norm envelope."""
 
     layer: int
-    role: str = "style"  # "style" | "thought" | "cognition" | "logic" | "concept"
+    role: str = "style"  # "style" | "thought" | "cognition" | "logic" | "concept" | "mood"
     clamp_mode: str = "group_b_threshold_band"
     apply_b_dec_to_input: bool = False
 
@@ -133,6 +137,7 @@ class LayerSaeSlice:
     target_levels_pos: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
     pos_indices: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.int32))
     sensitivity_G_pos: Optional[np.ndarray] = None
+    q85_neutral_pos: Optional[np.ndarray] = None
 
     # Negative suppression sub-dictionary
     W_enc_neg: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
@@ -169,6 +174,27 @@ class LayerSaeSlice:
         """
         valid_mode = validate_clamp_mode(clamp_mode, allow_legacy_v2_0=False)
         role_norm = (role or "style").strip().lower()
+
+        sens_raw = (
+            tensors["sensitivity_G_pos"]
+            if "sensitivity_G_pos" in tensors
+            else tensors.get("sensitivity_G")
+        )
+        sensitivity_G_pos = (
+            np.ascontiguousarray(sens_raw, dtype=np.float32).reshape(-1)
+            if sens_raw is not None
+            else None
+        )
+        q85_raw = (
+            tensors["q85_neutral_pos"]
+            if "q85_neutral_pos" in tensors
+            else tensors.get("q85_neutral")
+        )
+        q85_neutral_pos = (
+            np.ascontiguousarray(q85_raw, dtype=np.float32).reshape(-1)
+            if q85_raw is not None
+            else None
+        )
 
         is_bidir = any(
             k in tensors for k in ("W_enc_pos", "W_enc_neg", "pos_indices", "neg_indices")
@@ -268,13 +294,6 @@ class LayerSaeSlice:
                 theta_neg = np.zeros((0,), dtype=np.float32)
                 band_width_neg = np.zeros((0,), dtype=np.float32)
                 neg_indices = np.zeros((0,), dtype=np.int32)
-
-            sens_raw = tensors.get("sensitivity_G_pos", tensors.get("sensitivity_G"))
-            sensitivity_G_pos = (
-                np.ascontiguousarray(sens_raw, dtype=np.float32).reshape(-1)
-                if sens_raw is not None
-                else None
-            )
         else:
             if "W_enc_slice" not in tensors or "W_dec_slice" not in tensors:
                 raise KeyError(
@@ -307,12 +326,6 @@ class LayerSaeSlice:
                 if idx_raw is not None
                 else np.arange(m_pos, dtype=np.int32)
             )
-            sens_raw = tensors.get("sensitivity_G_pos", tensors.get("sensitivity_G"))
-            sensitivity_G_pos = (
-                np.ascontiguousarray(sens_raw, dtype=np.float32).reshape(-1)
-                if sens_raw is not None
-                else None
-            )
 
             W_enc_neg = np.zeros((0, d_model), dtype=np.float32)
             W_dec_neg = np.zeros((d_model, 0), dtype=np.float32)
@@ -334,6 +347,7 @@ class LayerSaeSlice:
             target_levels_pos=target_levels_pos,
             pos_indices=pos_indices,
             sensitivity_G_pos=sensitivity_G_pos,
+            q85_neutral_pos=q85_neutral_pos,
             W_enc_neg=W_enc_neg,
             W_dec_neg=W_dec_neg,
             b_enc_neg=b_enc_neg,
@@ -345,6 +359,195 @@ class LayerSaeSlice:
             max_delta_ratio=float(max_delta_ratio) if max_delta_ratio is not None else None,
             skip_prefix_positions=int(skip_prefix_positions),
         )
+
+
+class DynamicThresholdPlasticityController:
+    """
+    False Free Will v2 Cross-Turn Dynamic Threshold Sensitization Controller (`theta_t`).
+
+    Maintains a bounded scalar warmth state `s_t in [0.0, 1.0]` that lowers SAE gating thresholds:
+        `theta_t = theta_base - s_t * sensitivity_G`
+    enabling subconscious post-amnesia behavioral warmth without global residual bias or `c_t` inflation.
+    """
+
+    def __init__(
+        self,
+        s_0: float = 0.0,
+        gamma: float = 0.70,
+        auto_trigger: bool = True,
+        trigger_threshold: float = 0.15,
+        shock_gain: float = 1.5,
+        min_epsilon: float = 1e-4,
+    ):
+        self.gamma = gamma
+        self.s_t: float = float(np.clip(float(s_0), 0.0, 1.0))
+        self.auto_trigger: bool = bool(auto_trigger)
+        self.trigger_threshold: float = float(trigger_threshold)
+        self.shock_gain: float = float(shock_gain)
+        self.min_epsilon: float = float(min_epsilon)
+        self.last_resonance_score: float = 0.0
+
+    @property
+    def gamma(self) -> float:
+        return self._gamma
+
+    @gamma.setter
+    def gamma(self, value: float) -> None:
+        g = float(value)
+        if not (0.0 < g < 1.0):
+            raise ValueError(f"gamma must strictly satisfy 0.0 < gamma < 1.0, got {value}.")
+        self._gamma = g
+
+    def set_warmth(self, s: float) -> float:
+        self.s_t = float(np.clip(float(s), 0.0, 1.0))
+        return self.s_t
+
+    def apply_shock(self, delta_s: float = 1.0) -> float:
+        self.s_t = float(np.clip(self.s_t + float(delta_s), 0.0, 1.0))
+        return self.s_t
+
+    def step_decay(self, steps: int = 1) -> float:
+        n_steps = int(steps)
+        if n_steps < 0:
+            raise ValueError(f"steps must be >= 0, got {steps}.")
+        if n_steps == 0:
+            return self.s_t
+        self.s_t = float(self.s_t * (self._gamma ** n_steps))
+        if self.s_t < self.min_epsilon:
+            self.s_t = 0.0
+        return self.s_t
+
+    def reset(self) -> None:
+        self.s_t = 0.0
+        self.last_resonance_score = 0.0
+
+    def effective_theta(
+        self,
+        theta_base: np.ndarray,
+        sensitivity_G: Optional[np.ndarray],
+    ) -> np.ndarray:
+        theta_arr = np.asarray(theta_base, dtype=np.float32)
+        if sensitivity_G is not None and self.s_t > 0.0:
+            g_arr = np.asarray(sensitivity_G, dtype=np.float32).reshape(theta_arr.shape)
+            return (theta_arr - float(self.s_t) * g_arr).astype(np.float32)
+        return theta_arr.copy()
+
+    def score_prompt_resonance(
+        self,
+        hidden_states: np.ndarray,
+        slices: Sequence[LayerSaeSlice],
+    ) -> float:
+        """
+        Score endogenous prompt resonance against base unshifted positive SAE features on non-sink tokens.
+
+        Computes per-token top-k (`k = max(1, M_pos // 4)`) mean relative intensity (`pre / max(c_base, 0.25)`
+        when `pre > theta_pos` and `pre > 0`) and combines 85th-percentile and max token response (`0.25 * q85 + 0.75 * max`)
+        so concrete episodic mentions in multi-token prompts strongly register (`>= 0.3-1.0`) while unrelated
+        neutral prompts remain near `0.0` (`< trigger_threshold`).
+        """
+        if not slices:
+            return 0.0
+        h_arr = np.asarray(hidden_states, dtype=np.float32)
+        if h_arr.size == 0 or h_arr.ndim < 2:
+            return 0.0
+        h_2d = h_arr.reshape(-1, h_arr.shape[-1])
+        if h_2d.shape[0] == 0:
+            return 0.0
+
+        best_resonance = 0.0
+        for sl in slices:
+            if sl.W_enc_pos.ndim != 2 or sl.W_enc_pos.shape[0] <= 0:
+                continue
+            m_pos = int(sl.W_enc_pos.shape[0])
+            pre = h_2d @ sl.W_enc_pos.T + sl.b_enc_pos
+            active = (pre > sl.theta_pos) & (pre > 0.0)
+            denom = np.maximum(sl.target_levels_pos, 0.25)
+            rel = np.where(active, np.maximum(pre, 0.0) / denom, 0.0)
+
+            k = max(1, m_pos // 4)
+            if k >= m_pos:
+                tok_scores = np.mean(rel, axis=-1)
+            else:
+                top_vals = np.partition(rel, m_pos - k, axis=-1)[:, -k:]
+                tok_scores = np.mean(top_vals, axis=-1)
+
+            q85_tok = float(np.quantile(tok_scores, 0.85))
+            max_tok = float(np.max(tok_scores))
+            sl_res = 0.25 * q85_tok + 0.75 * max_tok
+            if sl_res > best_resonance:
+                best_resonance = sl_res
+
+        return float(best_resonance)
+
+    def observe_and_update(
+        self,
+        resonance_score: float,
+        decay_first: bool = True,
+    ) -> float:
+        res = float(resonance_score)
+        self.last_resonance_score = res
+        if decay_first:
+            self.step_decay(1)
+        if self.auto_trigger and res > self.trigger_threshold:
+            delta = self.shock_gain * (res - self.trigger_threshold)
+            self.s_t = float(np.clip(self.s_t + delta, 0.0, 1.0))
+        return self.s_t
+
+
+class LegacyWaterLevelController:
+    """
+    False Free Will v1 Pure-`c_t` Water-Level Baseline Controller (for ablation/comparison).
+
+    Inflates target feature levels `c_t = c_base + eta * delta_c` while keeping gating thresholds fixed
+    at `theta_base` (which fails on neutral inputs whenever `pre < theta_base - band_width`).
+    """
+
+    def __init__(
+        self,
+        c_base: Sequence[float],
+        delta_c: Optional[Sequence[float]] = None,
+        gamma: float = 0.70,
+    ):
+        g = float(gamma)
+        if not (0.0 < g < 1.0):
+            raise ValueError(f"gamma must strictly satisfy 0.0 < gamma < 1.0, got {gamma}.")
+        self.gamma: float = g
+        self.c_base: np.ndarray = np.ascontiguousarray(c_base, dtype=np.float32).reshape(-1)
+        if delta_c is not None:
+            dc = np.ascontiguousarray(delta_c, dtype=np.float32).reshape(-1)
+            if dc.shape != self.c_base.shape:
+                raise ValueError(
+                    f"delta_c shape {dc.shape} must match c_base shape {self.c_base.shape}."
+                )
+            self.delta_c: np.ndarray = dc
+        else:
+            self.delta_c = np.maximum(self.c_base, 0.5).astype(np.float32)
+        self.c_t: np.ndarray = self.c_base.copy()
+
+    def apply_shock(self, eta: float = 2.0) -> np.ndarray:
+        self.c_t = (self.c_t + float(eta) * self.delta_c).astype(np.float32)
+        return self.c_t.copy()
+
+    def step_decay(self, steps: int = 1) -> np.ndarray:
+        n_steps = int(steps)
+        if n_steps < 0:
+            raise ValueError(f"steps must be >= 0, got {steps}.")
+        if n_steps == 0:
+            return self.c_t.copy()
+        diff = (self.gamma ** n_steps) * (self.c_t - self.c_base)
+        if float(np.linalg.norm(diff)) < 1e-4:
+            self.c_t = self.c_base.copy()
+        else:
+            self.c_t = (self.c_base + diff).astype(np.float32)
+        return self.c_t.copy()
+
+    def distance_from_base(self) -> float:
+        return float(
+            np.linalg.norm(self.c_t.astype(np.float64) - self.c_base.astype(np.float64), ord=2)
+        )
+
+    def reset(self) -> None:
+        self.c_t = self.c_base.copy()
 
 
 @dataclass
@@ -375,7 +578,7 @@ class CartridgeRuntimeConfig:
     clamp_prefill_mode: str = "non_special"       # "non_special" | "decode_or_last" | "all"
 
     # Concept steering configuration
-    concept_mode: str = "lexical_match_only"      # "none" | "global_vector" | "lexical_match_only"
+    concept_mode: str = "lexical_match_only"      # "none" | "global_vector" | "lexical_match_only" | "sae_slice" | "sae_sensitized"
     concept_layers: List[int] = field(default_factory=list)
     concept_coeff: float = 0.5
     global_concept_vector: Optional[np.ndarray] = None  # [d_model] float32
@@ -396,6 +599,13 @@ class CartridgeRuntimeConfig:
     max_delta_ratio_by_layer: Dict[int, float] = field(default_factory=dict)
     skip_prefix_positions: int = 2
     warmth_state_s: float = 0.0
+
+    # False Free Will v2 plasticity defaults & v1 ablation override
+    warmth_gamma: float = 0.70
+    warmth_auto_trigger: bool = True
+    warmth_trigger_threshold: float = 0.15
+    warmth_shock_gain: float = 1.5
+    dynamic_c_t_override_by_layer: Dict[int, np.ndarray] = field(default_factory=dict)
 
 
 def resolve_backend_name(backend: str = "auto") -> str:
@@ -776,18 +986,20 @@ def _load_sae_slice_section(
 ) -> Tuple[List[int], Optional[Dict[str, np.ndarray]]]:
     """
     Load multi-layer (`files: {layer: path}`) or single-file (`file` + `layers`) SAE slices
-    for a manifest section (`style`, `cognition`, or `logic`), strictly rejecting any softplus
-    mode on v2.1 / `cognition` / `logic` slices.
+    for a manifest section (`style`, `cognition`, `concept`, or `logic`), strictly rejecting
+    any softplus mode on v2.1 / `cognition` / `concept` / `logic` slices.
     """
     if not isinstance(section_meta, dict):
         return [], None
 
     has_files_map = isinstance(section_meta.get("files"), dict) and len(section_meta["files"]) > 0
     sec_type = str(section_meta.get("type", "")).strip().lower()
+    sec_mode = str(section_meta.get("mode", "")).strip().lower()
     has_sae_markers = (
         has_files_map
-        or "clamp_mode" in section_meta
-        or sec_type in ("sae_slice", "sae_soft_clamp", "sae_bidirectional")
+        or ("clamp_mode" in section_meta and section_meta.get("clamp_mode") is not None)
+        or sec_type in SAE_SECTION_TYPES
+        or sec_mode in ("sae_slice", "sae_sensitized")
         or (default_role == "cognition" and "file" in section_meta)
     )
     if require_explicit_sae and not has_sae_markers:
@@ -842,7 +1054,7 @@ def _load_sae_slice_section(
                 clamp_mode=eff_mode,
                 apply_b_dec_to_input=apply_b_dec,
                 alpha_pos=cfg.alpha_pos_by_layer.get(
-                    l_idx, 1.0 if default_role == "style" else sec_alpha_pos
+                    l_idx, 1.0 if default_role in ("style", "concept") else sec_alpha_pos
                 ),
                 alpha_neg=cfg.alpha_neg_by_layer.get(l_idx, sec_alpha_neg),
                 max_delta_ratio=cfg.max_delta_ratio_by_layer.get(l_idx, sec_max_ratio),
@@ -871,7 +1083,7 @@ def _load_sae_slice_section(
                     clamp_mode=eff_mode,
                     apply_b_dec_to_input=apply_b_dec,
                     alpha_pos=cfg.alpha_pos_by_layer.get(
-                        l_idx, 1.0 if default_role == "style" else sec_alpha_pos
+                        l_idx, 1.0 if default_role in ("style", "concept") else sec_alpha_pos
                     ),
                     alpha_neg=cfg.alpha_neg_by_layer.get(l_idx, sec_alpha_neg),
                     max_delta_ratio=cfg.max_delta_ratio_by_layer.get(l_idx, sec_max_ratio),
@@ -893,9 +1105,9 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
         `global_concept1_vector.safetensors`/`.pt`, `keyword_patch`, `logic_prompt`)
       - **v2.0** cartridges (`version: "2.0"`, `style.type == "sae_soft_clamp"`,
         `style_sae_slice.safetensors`, `concept.mode == "lexical_match_only"`, `logic_prompt.safetensors`)
-      - **v2.1** multi-layer Invoker/Mother-Furnace cartridges (`style.files: {"18": ..., "24": ...}`,
-        `style.clamp_mode: "group_b_threshold_band" | "group_a_active_only"`, `cognition`/`logic`
-        bidirectional SAE slices, per-layer gain & norm-cap envelopes).
+      - **v2.1** multi-layer Invoker/Mother-Furnace & False Free Will v2 cartridges
+        (`style`/`cognition`/`concept`/`logic` SAE slices, per-layer gain & norm-cap envelopes,
+        and `"plasticity"` threshold sensitization parameters).
     """
     if not os.path.isdir(cartridge_dir):
         raise FileNotFoundError(f"Cartridge directory not found: {cartridge_dir}")
@@ -926,6 +1138,29 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
     cfg.max_delta_ratio_by_layer.update(
         _parse_layer_float_map(manifest.get("max_delta_ratio_by_layer"))
     )
+
+    # Optional False Free Will v2 "plasticity" manifest section
+    plasticity_meta = manifest.get("plasticity")
+    if isinstance(plasticity_meta, dict):
+        if plasticity_meta.get("gamma") is not None:
+            gamma_val = float(plasticity_meta["gamma"])
+            if not (0.0 < gamma_val < 1.0):
+                raise ValueError(
+                    f"plasticity.gamma must strictly satisfy 0.0 < gamma < 1.0, got {gamma_val}."
+                )
+            cfg.warmth_gamma = gamma_val
+        if plasticity_meta.get("initial_warmth") is not None:
+            cfg.warmth_state_s = float(
+                np.clip(float(plasticity_meta["initial_warmth"]), 0.0, 1.0)
+            )
+        elif plasticity_meta.get("s_0") is not None:
+            cfg.warmth_state_s = float(np.clip(float(plasticity_meta["s_0"]), 0.0, 1.0))
+        if plasticity_meta.get("auto_trigger") is not None:
+            cfg.warmth_auto_trigger = bool(plasticity_meta["auto_trigger"])
+        if plasticity_meta.get("trigger_threshold") is not None:
+            cfg.warmth_trigger_threshold = float(plasticity_meta["trigger_threshold"])
+        if plasticity_meta.get("shock_gain") is not None:
+            cfg.warmth_shock_gain = float(plasticity_meta["shock_gain"])
 
     # --- 1. Style / Thought Resolution ---
     style_meta = manifest.get("style") if isinstance(manifest.get("style"), dict) else {}
@@ -1048,7 +1283,7 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
             require_explicit_sae=False,
         )
 
-    # --- 3. Concept Resolution ---
+    # --- 3. Concept Resolution (SAE Sensitized/Slice OR Lexical Patch / Global Vector) ---
     concept_meta = manifest.get("concept") if isinstance(manifest.get("concept"), dict) else {}
     if concept_meta:
         c_layers = _normalize_layer_list(
@@ -1059,39 +1294,80 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
     else:
         c_layers = _normalize_layer_list(legacy_layers.get("concept"))
     cfg.concept_layers = c_layers
-    cfg.concept_coeff = float(concept_meta.get("default_coeff", concept_meta.get("coeff", 0.5)))
 
-    kp_rel = concept_meta.get("file", "keyword_patch.safetensors")
-    for kp_cand in ([kp_rel] if "file" in concept_meta else ["keyword_patch.safetensors", "keyword_patch.pt"]):
-        kp_path = os.path.join(cartridge_dir, kp_cand)
-        if os.path.isfile(kp_path):
-            cfg.keyword_patches = {
-                k: v.reshape(-1) for k, v in _load_tensor_dict_flexible(kp_path).items()
-            }
-            break
+    concept_type_str = str(concept_meta.get("type", "")).strip().lower()
+    concept_mode_str = str(concept_meta.get("mode", "")).strip().lower()
+    has_concept_files = (
+        isinstance(concept_meta.get("files"), dict) and len(concept_meta["files"]) > 0
+    )
+    concept_is_sae = (
+        has_concept_files
+        or ("clamp_mode" in concept_meta and concept_meta.get("clamp_mode") is not None)
+        or concept_type_str in SAE_SECTION_TYPES
+        or concept_mode_str in ("sae_slice", "sae_sensitized")
+    )
 
-    for gc_cand in ("global_concept1_vector.safetensors", "global_concept1_vector.pt"):
-        gc_path = os.path.join(cartridge_dir, gc_cand)
-        if os.path.isfile(gc_path):
-            td = _load_tensor_dict_flexible(gc_path)
-            gvec = td.get("global_concept1_vector")
-            if gvec is None and td:
-                gvec = next(iter(td.values()))
-            if gvec is not None:
-                cfg.global_concept_vector = gvec.reshape(-1)
+    if concept_is_sae:
+        loaded_c_layers, _ = _load_sae_slice_section(
+            cartridge_dir=cartridge_dir,
+            section_meta=concept_meta,
+            default_role="concept",
+            cfg=cfg,
+            require_explicit_sae=False,
+        )
+        if not cfg.concept_layers and loaded_c_layers:
+            cfg.concept_layers = sorted(loaded_c_layers)
+        cfg.concept_coeff = float(
+            concept_meta.get(
+                "default_alpha",
+                concept_meta.get(
+                    "alpha",
+                    concept_meta.get("default_coeff", concept_meta.get("coeff", 1.0)),
+                ),
+            )
+        )
+        has_sensitized = any(
+            sl.role == "concept" and sl.sensitivity_G_pos is not None
+            for slices_l in cfg.layer_slices.values()
+            for sl in slices_l
+        )
+        cfg.concept_mode = "sae_sensitized" if has_sensitized else "sae_slice"
+    else:
+        cfg.concept_coeff = float(concept_meta.get("default_coeff", concept_meta.get("coeff", 0.5)))
+
+        kp_rel = concept_meta.get("file", "keyword_patch.safetensors")
+        for kp_cand in (
+            [kp_rel] if "file" in concept_meta else ["keyword_patch.safetensors", "keyword_patch.pt"]
+        ):
+            kp_path = os.path.join(cartridge_dir, kp_cand)
+            if os.path.isfile(kp_path):
+                cfg.keyword_patches = {
+                    k: v.reshape(-1) for k, v in _load_tensor_dict_flexible(kp_path).items()
+                }
                 break
 
-    if "mode" in concept_meta:
-        raw_c_mode = str(concept_meta["mode"]).strip().lower()
-        cfg.concept_mode = "none" if raw_c_mode == "disabled" else raw_c_mode
-    elif version.startswith("2"):
-        cfg.concept_mode = "lexical_match_only"
-    elif cfg.global_concept_vector is not None:
-        cfg.concept_mode = "global_vector"
-    elif cfg.keyword_patches:
-        cfg.concept_mode = "lexical_match_only"
-    else:
-        cfg.concept_mode = "none"
+        for gc_cand in ("global_concept1_vector.safetensors", "global_concept1_vector.pt"):
+            gc_path = os.path.join(cartridge_dir, gc_cand)
+            if os.path.isfile(gc_path):
+                td = _load_tensor_dict_flexible(gc_path)
+                gvec = td.get("global_concept1_vector")
+                if gvec is None and td:
+                    gvec = next(iter(td.values()))
+                if gvec is not None:
+                    cfg.global_concept_vector = gvec.reshape(-1)
+                    break
+
+        if "mode" in concept_meta:
+            raw_c_mode = str(concept_meta["mode"]).strip().lower()
+            cfg.concept_mode = "none" if raw_c_mode == "disabled" else raw_c_mode
+        elif version.startswith("2"):
+            cfg.concept_mode = "lexical_match_only"
+        elif cfg.global_concept_vector is not None:
+            cfg.concept_mode = "global_vector"
+        elif cfg.keyword_patches:
+            cfg.concept_mode = "lexical_match_only"
+        else:
+            cfg.concept_mode = "none"
 
     # --- 4. Logic Resolution (Soft Prompt Prefix AND/OR SAE Logic Slices) ---
     logic_meta = manifest.get("logic") if isinstance(manifest.get("logic"), dict) else {}
@@ -1109,7 +1385,7 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
 
     logic_type_str = str(logic_meta.get("type", "")).strip().lower()
     lp_rel = logic_meta.get("prompt_file", logic_meta.get("file", "logic_prompt.safetensors"))
-    if logic_type_str not in ("sae_slice", "sae_soft_clamp", "sae_bidirectional"):
+    if logic_type_str not in SAE_SECTION_TYPES:
         for lp_cand in (
             [lp_rel]
             if ("file" in logic_meta or "prompt_file" in logic_meta)

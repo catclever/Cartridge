@@ -5,7 +5,9 @@ Supports both Apple Silicon MLX (`mlx`) and PyTorch/CUDA/MPS/CPU (`torch`) backe
 `pipeline.backends`, and runs legacy v1 (`repe_vector` + `global_vector`), v2.0
 (`sae_soft_clamp` + `lexical_match_only` + `logic_prompt`), and v2.1 (Mother-Furnace
 multi-layer bidirectional `group_b_threshold_band` / `group_a_active_only` with per-layer
-envelopes and attention-sink protection) cartridges from a single `CartridgePlayer` interface.
+envelopes, attention-sink protection, and False Free Will v2 dynamic threshold sensitization
+`theta_t = theta_base - s_t * G` + post-amnesia warmth persistence) cartridges from a single
+`CartridgePlayer` interface.
 """
 
 import argparse
@@ -16,6 +18,8 @@ import re
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Union
 
+import numpy as np
+
 try:
     import readline  # noqa: F401
 except ImportError:
@@ -24,6 +28,8 @@ except ImportError:
 from pipeline.backends import (
     CartridgeBackend,
     CartridgeRuntimeConfig,
+    DynamicThresholdPlasticityController,
+    LayerSaeSlice,
     create_backend,
     get_transformer_layers,
     load_cartridge_bundle,
@@ -32,6 +38,7 @@ from pipeline.backends import (
 )
 from pipeline.backends.base import (
     LEGAL_V2_1_CLAMP_MODES,
+    SAE_SECTION_TYPES,
     validate_v2_1_precision,
 )
 
@@ -261,12 +268,19 @@ def _is_v2_1_cartridge(cfg: CartridgeRuntimeConfig) -> bool:
 def _manifest_is_v2_1(manifest: Dict[str, Any]) -> bool:
     style = manifest.get("style") if isinstance(manifest.get("style"), dict) else {}
     cog = manifest.get("cognition") if isinstance(manifest.get("cognition"), dict) else {}
+    concept = manifest.get("concept") if isinstance(manifest.get("concept"), dict) else {}
     logic = manifest.get("logic") if isinstance(manifest.get("logic"), dict) else {}
     if isinstance(style.get("files"), dict) and style["files"]:
         return True
     if str(style.get("clamp_mode", "")).strip().lower() in LEGAL_V2_1_CLAMP_MODES:
         return True
     if cog and ("files" in cog or "file" in cog):
+        return True
+    if isinstance(concept.get("files"), dict) and concept["files"]:
+        return True
+    if str(concept.get("clamp_mode", "")).strip().lower() in LEGAL_V2_1_CLAMP_MODES:
+        return True
+    if str(concept.get("type", "")).strip().lower() in SAE_SECTION_TYPES:
         return True
     if isinstance(logic.get("files"), dict) and logic["files"]:
         return True
@@ -316,7 +330,7 @@ class CartridgePlayer:
     Supports both programmatic generation (`player.generate(...)`) and interactive terminal
     sessions (`player.chat_loop()`), cleanly handling Cartridge v1 (`repe_vector`),
     v2.0 (`sae_soft_clamp` + `lexical_match_only` + `logic_prompt`), and v2.1 (Mother-Furnace
-    multi-layer bidirectional threshold-band clamping).
+    multi-layer bidirectional threshold-band clamping & False Free Will v2 threshold plasticity).
     """
 
     def __init__(
@@ -337,6 +351,9 @@ class CartridgePlayer:
         model: Optional[Any] = None,
         tokenizer: Optional[Any] = None,
         quiet: bool = False,
+        warmth: Optional[float] = None,
+        warmth_gamma: Optional[float] = None,
+        no_auto_warmth: bool = False,
     ):
         self.quiet = quiet
         self.precision = precision
@@ -348,6 +365,9 @@ class CartridgePlayer:
         self._style_coeff_override = float(style_coeff) if style_coeff is not None else None
         self._concept_coeff_override = float(concept_coeff) if concept_coeff is not None else None
         self._logic_coeff_override = float(logic_coeff) if logic_coeff is not None else None
+        self._warmth_override = float(warmth) if warmth is not None else None
+        self._warmth_gamma_override = float(warmth_gamma) if warmth_gamma is not None else None
+        self._no_auto_warmth_override = bool(no_auto_warmth)
 
         if isinstance(backend, CartridgeBackend):
             self.backend: CartridgeBackend = backend
@@ -425,7 +445,7 @@ class CartridgePlayer:
                 flush=True,
             )
 
-        # Runtime cartridge state
+        # Runtime cartridge & plasticity state
         self.cartridge: Optional[CartridgeRuntimeConfig] = None
         self.metadata: Dict[str, Any] = {}
         self.style_layers: List[int] = []
@@ -441,6 +461,15 @@ class CartridgePlayer:
         )
         self.step_mode: bool = False
         self._step_mode_user_toggled: bool = False
+
+        # Player-held conversation history & False Free Will v2 dynamic threshold plasticity controller
+        self.messages: List[Dict[str, str]] = []
+        self.raw_context: str = ""
+        self.plasticity = DynamicThresholdPlasticityController(
+            s_0=self._warmth_override if self._warmth_override is not None else 0.0,
+            gamma=self._warmth_gamma_override if self._warmth_gamma_override is not None else 0.70,
+            auto_trigger=not self._no_auto_warmth_override,
+        )
 
         if cartridge is not None:
             self.load_cartridge(cartridge)
@@ -491,6 +520,100 @@ class CartridgePlayer:
             or bool(self.cartridge.layer_slices)
             or (self.cartridge.clamp_mode in LEGAL_V2_1_CLAMP_MODES)
         )
+
+    def has_sensitizable_slices(self) -> bool:
+        """Return True if the active Cartridge carries any `LayerSaeSlice` with positive `sensitivity_G_pos`."""
+        if self.cartridge is None or not self.cartridge.layer_slices:
+            return False
+        for slices_l in self.cartridge.layer_slices.values():
+            for sl in slices_l:
+                if sl.sensitivity_G_pos is not None and np.any(sl.sensitivity_G_pos > 0.0):
+                    return True
+        return False
+
+    def _mean_theta_shift(self) -> float:
+        if self.cartridge is None or self.plasticity.s_t <= 0.0:
+            return 0.0
+        g_arrays = [
+            sl.sensitivity_G_pos
+            for slices_l in self.cartridge.layer_slices.values()
+            for sl in slices_l
+            if sl.sensitivity_G_pos is not None and sl.sensitivity_G_pos.size > 0
+        ]
+        if not g_arrays:
+            return 0.0
+        all_g = np.concatenate(g_arrays, axis=0)
+        return float(self.plasticity.s_t * float(np.mean(all_g)))
+
+    def set_warmth(self, s: float) -> float:
+        """Explicitly set False Free Will v2 warmth state `s_t in [0.0, 1.0]`."""
+        return self.plasticity.set_warmth(s)
+
+    def trigger_warmth(self, delta_s: float = 1.0) -> float:
+        """Apply an exogenous warmth shock `s_t = clip(s_t + delta_s, 0.0, 1.0)`."""
+        return self.plasticity.apply_shock(delta_s)
+
+    def step_warmth_decay(self, steps: int = 1) -> float:
+        """Advance exponential warmth decay `s_t <- s_t * (gamma ** steps)`."""
+        return self.plasticity.step_decay(steps)
+
+    def reset_warmth(self) -> None:
+        """Reset warmth state `s_t` to `0.0`."""
+        self.plasticity.reset()
+
+    def induce_amnesia(self) -> float:
+        """
+        Wipe explicit conversation context (`self.messages` and `self.raw_context`) while
+        strictly preserving subconscious dynamic threshold warmth `self.plasticity.s_t`.
+        """
+        self.messages.clear()
+        self.raw_context = ""
+        return float(self.plasticity.s_t)
+
+    def observe_prompt_warmth(self, user_text: str, decay_first: bool = True) -> float:
+        """
+        Measure endogenous prompt resonance across all sensitizable Cartridge layers and update `s_t`.
+        """
+        if not self.has_sensitizable_slices() or self.cartridge is None:
+            if decay_first:
+                self.plasticity.step_decay(1)
+            return float(self.plasticity.s_t)
+
+        if not user_text or not user_text.strip():
+            if decay_first:
+                self.plasticity.step_decay(1)
+            return float(self.plasticity.s_t)
+
+        self.remove_hooks()
+        skip_k = max(0, int(self.cartridge.skip_prefix_positions))
+        max_res = 0.0
+
+        for l_idx in sorted(self.cartridge.layer_slices.keys()):
+            sens_slices = [
+                sl
+                for sl in self.cartridge.layer_slices[l_idx]
+                if sl.sensitivity_G_pos is not None and np.any(sl.sensitivity_G_pos > 0.0)
+            ]
+            if not sens_slices:
+                continue
+
+            acts = self.backend.extract_layer_activations(
+                self.model,
+                self.tokenizer,
+                [user_text],
+                target_layer=l_idx,
+                exclude_special_tokens=True,
+                pooling="none",
+            )
+            if not acts:
+                continue
+            h_seq = acts[0].hidden_states
+            h_valid = h_seq[skip_k:] if (skip_k > 0 and h_seq.shape[0] > skip_k) else h_seq
+            layer_res = self.plasticity.score_prompt_resonance(h_valid, sens_slices)
+            if layer_res > max_res:
+                max_res = layer_res
+
+        return self.plasticity.observe_and_update(max_res, decay_first=decay_first)
 
     def load_cartridge(
         self,
@@ -546,6 +669,28 @@ class CartridgePlayer:
                 if self._logic_coeff_override is not None
                 else float(cfg.logic_coeff)
             )
+            eff_s0 = (
+                self._warmth_override
+                if self._warmth_override is not None
+                else float(cfg.warmth_state_s)
+            )
+            eff_gamma = (
+                self._warmth_gamma_override
+                if self._warmth_gamma_override is not None
+                else float(cfg.warmth_gamma)
+            )
+            eff_auto = (
+                False
+                if self._no_auto_warmth_override
+                else bool(cfg.warmth_auto_trigger)
+            )
+            self.plasticity = DynamicThresholdPlasticityController(
+                s_0=eff_s0,
+                gamma=eff_gamma,
+                auto_trigger=eff_auto,
+                trigger_threshold=float(cfg.warmth_trigger_threshold),
+                shock_gain=float(cfg.warmth_shock_gain),
+            )
 
         # Default to smooth full-response output on v2.0/v2.1 (prevents repetition collapse)
         if not self._step_mode_user_toggled:
@@ -598,7 +743,24 @@ class CartridgePlayer:
         else:
             lines.append("  - Style Steering    : none")
 
-        if c.concept_mode == "lexical_match_only":
+        if c.concept_mode in ("sae_sensitized", "sae_slice"):
+            c_slice_layers = sorted(
+                l_idx
+                for l_idx, sls in c.layer_slices.items()
+                for sl in sls
+                if sl.role == "concept"
+            )
+            n_c_pos = sum(
+                len(sl.pos_indices)
+                for sls in c.layer_slices.values()
+                for sl in sls
+                if sl.role == "concept"
+            )
+            lines.append(
+                f"  - Concept Steering  : {c.concept_mode} ({n_c_pos} SAE features @ layers "
+                f"{c_slice_layers or self.concept_layers}, coeff={self.concept_coeff})"
+            )
+        elif c.concept_mode == "lexical_match_only":
             lines.append(
                 f"  - Concept Steering  : lexical_match_only ({len(c.keyword_patches)} terms @ layers "
                 f"{self.concept_layers}, coeff={self.concept_coeff})"
@@ -609,6 +771,14 @@ class CartridgePlayer:
             )
         else:
             lines.append(f"  - Concept Steering  : {c.concept_mode}")
+
+        if self.has_sensitizable_slices() or self.plasticity.s_t > 0.0:
+            mean_shift = self._mean_theta_shift()
+            lines.append(
+                f"  - Plasticity (FFW-v2) : s_t={self.plasticity.s_t:.4f}, "
+                f"gamma={self.plasticity.gamma:.2f}, auto_trigger={self.plasticity.auto_trigger}, "
+                f"mean_theta_shift=-{mean_shift:.4f}"
+            )
 
         if c.logic_prompt is not None:
             n_soft = int(c.logic_prompt.shape[0])
@@ -661,6 +831,7 @@ class CartridgePlayer:
         layer_slices_copy = {
             l_idx: list(slices) for l_idx, slices in self.cartridge.layer_slices.items()
         }
+        warmth_s = float(self.plasticity.s_t)
 
         if self.cartridge.concept_mode == "lexical_match_only":
             matched_patches = (
@@ -678,6 +849,7 @@ class CartridgePlayer:
                 concept_layers=list(self.concept_layers),
                 keyword_patches=matched_patches,
                 layer_slices=layer_slices_copy,
+                warmth_state_s=warmth_s,
             )
 
         return replace(
@@ -685,6 +857,7 @@ class CartridgePlayer:
             style_layers=list(self.style_layers),
             concept_layers=list(self.concept_layers),
             layer_slices=layer_slices_copy,
+            warmth_state_s=warmth_s,
         )
 
     def generate(
@@ -698,6 +871,7 @@ class CartridgePlayer:
         max_new_tokens: Optional[int] = None,
         raw_prompt: bool = False,
         concept_text: Optional[str] = None,
+        advance_warmth: bool = False,
     ) -> str:
         """
         Generate a response with (`hooks=True`) or without (`hooks=False`) Cartridge steering.
@@ -706,6 +880,8 @@ class CartridgePlayer:
           (unless `raw_prompt=True`), or passes plain context when `self.is_instruct` is False.
         - Scopes `lexical_match_only` Concept matching strictly to `concept_text` / `user_input`
           so chat template boilerplate or prior multi-turn messages never trigger false concept patches.
+        - When `advance_warmth=True` and sensitizable slices exist, observes endogenous prompt
+          resonance (with per-turn decay) prior to compiling runtime `theta_t` hooks.
         """
         eff_max_tokens = (
             int(max_tokens)
@@ -746,6 +922,9 @@ class CartridgePlayer:
                 add_special_tokens=add_special_tokens,
             )
 
+        if advance_warmth and self.has_sensitizable_slices():
+            self.observe_prompt_warmth(eff_concept_text or user_input, decay_first=True)
+
         effective_cartridge = self._build_effective_cartridge(eff_concept_text)
         return self.backend.generate(
             self.model,
@@ -765,22 +944,23 @@ class CartridgePlayer:
         self.backend.remove_hooks(self.model)
 
     def chat_loop(self) -> None:
-        """Interactive terminal REPL supporting dynamic steering controls and v1/v2/v2.1 inspection."""
+        """Interactive terminal REPL supporting dynamic steering controls, `/warmth`, and `/amnesia`."""
         ver_str = f"v{self.cartridge.version}" if self.cartridge is not None else "Base"
         print(
             f"\n{Colors.BOLD}--- Cartridge Player Ready [{self.backend.name.upper()} | {ver_str}] ---{Colors.ENDC}"
         )
         print(
             "Commands: /style <alpha>, /concept <val>, /logic <val>, /temp <val>, "
-            "/info, /mode, /step, /clear, /exit"
+            "/warmth [val|gamma <g>|auto|reset], /amnesia, /info, /mode, /step, /clear, /exit"
         )
         print(
             f"Current Config -> Style: {self.style_coeff}, Concept: {self.concept_coeff}, "
-            f"Logic: {self.logic_coeff}, Temp: {self.temp}, MaxTokens: {self.max_tokens}"
+            f"Logic: {self.logic_coeff}, Warmth(s_t): {self.plasticity.s_t:.4f}, "
+            f"Temp: {self.temp}, MaxTokens: {self.max_tokens}"
         )
 
-        context = ""
-        messages: List[Dict[str, str]] = []
+        self.raw_context = ""
+        self.messages.clear()
         continuous_mode = False
         print(
             f"{Colors.WARNING}Mode: Single-turn | Output: "
@@ -798,9 +978,58 @@ class CartridgePlayer:
                 if cmd_lower in ("/exit", "/quit"):
                     break
                 if cmd_lower == "/clear":
-                    context = ""
-                    messages = []
-                    print(f"{Colors.WARNING}Context cleared.{Colors.ENDC}")
+                    self.raw_context = ""
+                    self.messages.clear()
+                    self.reset_warmth()
+                    print(
+                        f"{Colors.WARNING}Context and warmth cleared (s_t={self.plasticity.s_t:.4f}).{Colors.ENDC}"
+                    )
+                    continue
+                if cmd_lower == "/amnesia":
+                    rem_s = self.induce_amnesia()
+                    print(
+                        f"{Colors.WARNING}Amnesia induced: explicit context wiped, subconscious "
+                        f"warmth preserved (s_t={rem_s:.4f}, mean_theta_shift=-{self._mean_theta_shift():.4f}).{Colors.ENDC}"
+                    )
+                    continue
+                if cmd_lower == "/warmth" or cmd_lower.startswith("/warmth "):
+                    parts = user_input.split()
+                    if len(parts) == 1:
+                        print(
+                            f"{Colors.WARNING}Plasticity (FFW-v2) -> s_t={self.plasticity.s_t:.4f}, "
+                            f"gamma={self.plasticity.gamma:.2f}, auto_trigger={self.plasticity.auto_trigger}, "
+                            f"mean_theta_shift=-{self._mean_theta_shift():.4f}{Colors.ENDC}"
+                        )
+                    elif parts[1].lower() == "reset":
+                        self.reset_warmth()
+                        print(f"{Colors.WARNING}Warmth reset to s_t=0.0000{Colors.ENDC}")
+                    elif parts[1].lower() == "auto":
+                        if len(parts) >= 3 and parts[2].lower() in ("on", "true", "1", "off", "false", "0"):
+                            self.plasticity.auto_trigger = parts[2].lower() in ("on", "true", "1")
+                        else:
+                            self.plasticity.auto_trigger = not self.plasticity.auto_trigger
+                        print(
+                            f"{Colors.WARNING}Auto warmth trigger set to {self.plasticity.auto_trigger}{Colors.ENDC}"
+                        )
+                    elif parts[1].lower() == "gamma":
+                        try:
+                            self.plasticity.gamma = float(parts[2])
+                            print(
+                                f"{Colors.WARNING}Warmth decay gamma set to {self.plasticity.gamma:.2f}{Colors.ENDC}"
+                            )
+                        except (IndexError, ValueError) as g_err:
+                            print(f"Usage: /warmth gamma <0..1> ({g_err})")
+                    else:
+                        try:
+                            new_s = self.set_warmth(float(parts[1]))
+                            print(
+                                f"{Colors.WARNING}Warmth s_t set to {new_s:.4f} "
+                                f"(mean_theta_shift=-{self._mean_theta_shift():.4f}){Colors.ENDC}"
+                            )
+                        except ValueError:
+                            print(
+                                "Usage: /warmth | /warmth <0..1> | /warmth gamma <0..1> | /warmth auto | /warmth reset"
+                            )
                     continue
                 if cmd_lower == "/info":
                     print(self.format_cartridge_info())
@@ -864,36 +1093,42 @@ class CartridgePlayer:
 
                 print(
                     f"{Colors.BLUE}AI (S:{self.style_coeff} C:{self.concept_coeff} "
-                    f"L:{self.logic_coeff} T:{self.temp})...{Colors.ENDC}",
+                    f"L:{self.logic_coeff} W:{self.plasticity.s_t:.2f} T:{self.temp})...{Colors.ENDC}",
                     end="",
                     flush=True,
                 )
 
                 if self.is_instruct:
                     if continuous_mode:
-                        messages.append({"role": "user", "content": user_input})
+                        self.messages.append({"role": "user", "content": user_input})
                         resp = self.generate(
                             user_input,
                             hooks=True,
-                            messages=messages,
+                            messages=self.messages,
                             concept_text=user_input,
+                            advance_warmth=True,
                         )
                     else:
-                        resp = self.generate(user_input, hooks=True)
+                        resp = self.generate(
+                            user_input,
+                            hooks=True,
+                            advance_warmth=True,
+                        )
                 else:
                     if continuous_mode:
-                        context += f'"{user_input}"\n'
+                        self.raw_context += f'"{user_input}"\n'
                     else:
-                        context = f'"{user_input}"\n'
+                        self.raw_context = f'"{user_input}"\n'
                     resp = self.generate(
-                        context,
+                        self.raw_context,
                         hooks=True,
                         raw_prompt=True,
                         concept_text=user_input,
+                        advance_warmth=True,
                     )
 
                 clean_response = resp.strip("\r\n")
-                print("\r" + " " * 64 + "\r", end="")
+                print("\r" + " " * 72 + "\r", end="")
 
                 is_legacy_v1_repe = (
                     self.cartridge is not None and not self.is_v2_cartridge()
@@ -924,9 +1159,9 @@ class CartridgePlayer:
 
                 if continuous_mode and accepted_text.strip():
                     if self.is_instruct:
-                        messages.append({"role": "assistant", "content": accepted_text.strip()})
+                        self.messages.append({"role": "assistant", "content": accepted_text.strip()})
                     else:
-                        context += accepted_text.rstrip("\n") + "\n"
+                        self.raw_context += accepted_text.rstrip("\n") + "\n"
 
             except KeyboardInterrupt:
                 print()
@@ -1003,6 +1238,23 @@ def build_arg_parser(default_backend: str = "auto") -> argparse.ArgumentParser:
         help="Override logic soft prompt scaling coefficient",
     )
     parser.add_argument(
+        "--warmth",
+        type=float,
+        default=None,
+        help="Initial False Free Will v2 warmth s_0 in [0.0, 1.0]",
+    )
+    parser.add_argument(
+        "--warmth_gamma",
+        type=float,
+        default=None,
+        help="Per-turn exponential warmth decay gamma in (0.0, 1.0)",
+    )
+    parser.add_argument(
+        "--no_auto_warmth",
+        action="store_true",
+        help="Disable automatic endogenous prompt resonance warmth triggering",
+    )
+    parser.add_argument(
         "--max_tokens",
         type=int,
         default=256,
@@ -1037,6 +1289,9 @@ def main(
             logic_coeff=args.logic_coeff,
             max_tokens=args.max_tokens,
             temperature=args.temp,
+            warmth=args.warmth,
+            warmth_gamma=args.warmth_gamma,
+            no_auto_warmth=args.no_auto_warmth,
         )
     except ValueError as err:
         print(f"{Colors.FAIL}✘ {err}{Colors.ENDC}")

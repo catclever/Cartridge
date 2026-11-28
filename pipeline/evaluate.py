@@ -1,8 +1,8 @@
 """
 Unified Dual-Backend (`auto | mlx | torch`) Three-Dimensional Quantitative Benchmark Pipeline
-for LSA-Cartridge v1 & v2.0 (`pipeline/evaluate.py`).
+& False Free Will v2 Amnesia Warmth Protocol (`pipeline/evaluate.py`).
 
-[BUG FIX & ARCHITECTURAL UPGRADE - Symmetric Dual-Backend Tri-Metric Benchmark]
+[BUG FIX & ARCHITECTURAL UPGRADE - Symmetric Dual-Backend Tri-Metric & Amnesia-Warmth Benchmark]
 1. Specific problems fixed:
    - Legacy `pipeline/evaluate.py` was hardcoded to `mlx.core` / `mlx_lm`, directly referenced
      `model.model.layers` (crashing on multimodal `Qwen3.5` hierarchies), ignored Instruct chat templates,
@@ -13,26 +13,16 @@ for LSA-Cartridge v1 & v2.0 (`pipeline/evaluate.py`).
 2. Method / logic used to resolve:
    - Unified model/cartridge execution on top of `CartridgePlayer` and `pipeline.backends`
      (`--backend {auto,mlx,torch}`, `--precision {auto,bf16,fp16,8bit,4bit}`), seamlessly benchmarking
-     `Baseline` (hooks disabled), Cartridge `v1` (`repe_vector` + `global_vector`), and Cartridge `v2.0`
-     (`sae_soft_clamp` + `lexical_match_only` + `logic_prompt`) on 30 modern cross-domain prompts.
-   - Preserves each cartridge's manifest-calibrated steering scale (`0.5` for `v1` vs `1.0` for `v2.0`)
-     whenever `--style_coeff` is omitted, while supporting explicit CLI overrides for ablations.
-   - Generates raw responses up to `--max_tokens` (default `256`) WITHOUT `play.py`'s legacy interactive
-     duplicate-line truncation (`line_clean == prev_line`) so true 256-token stability is measured honestly.
-   - Implements the Three Hard Quantitative Metrics:
-       (1) `compute_topic_leakage_rate`: response leakage rate & entity hits per 1,000 characters on
-           unrelated modern prompts (excluding any entity literally present in the prompt itself), with
-           auto-discovery from `pipeline/output/<content_name>/keyword_data.json` and `keyword_patch.safetensors`.
-       (2) `compute_4gram_repetition_rate`: mixed CJK-character / Latin-word 4-grams (excluding whitespace)
-           plus optional token-ID 4-grams via `tokenizer`, reporting `1 - unique_4grams / total_4grams` and
-           `collapse_incidence_rate` (fraction of responses with 4-gram repetition > `0.35`).
-       (3) `run_pairwise_blind_judge`: label-blind (`Candidate A` vs `Candidate B`) LLM Judge with
-           deterministic 50% alternating A/B order swapping to eliminate positional bias, comparing each
-           Cartridge vs `Baseline` and head-to-head `Cartridge v2 vs Cartridge v1`.
+     `Baseline` (hooks disabled), Cartridge `v1` (`repe_vector` + `global_vector`), Cartridge `v2.0`
+     (`sae_soft_clamp` + `lexical_match_only` + `logic_prompt`), and Cartridge `v2.1` (Mother-Furnace
+     & False Free Will v2 dynamic threshold sensitization `theta_t`).
+   - Implements the Three Hard Quantitative Metrics (`compute_topic_leakage_rate`,
+     `compute_4gram_repetition_rate`, `run_pairwise_blind_judge`), `compute_perplexity_gate`,
+     `compute_sensitized_activation_stats`, and the 3-arm `evaluate_amnesia_warmth_protocol`
+     (`baseline` vs `pure_c_t_v1` vs `dynamic_theta_v2`).
    - Exports structured JSON (`benchmark_report.json`) and GitHub-Flavored Markdown (`benchmark_report.md`).
 3. Caveats for subsequent development:
-   - Never add artificial duplicate-line truncation inside `evaluate.py`; `v2.0` must earn its low
-     4-gram repetition rate purely through residual-preserving SAE Soft Clamping and in-manifold KL prefixes.
+   - Never add artificial duplicate-line truncation inside `evaluate.py`.
    - Never log or serialize resolved `CARTRIDGE_LLM_API_KEY` secrets into JSON/Markdown reports.
 """
 
@@ -49,6 +39,8 @@ import re
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
+import numpy as np
+
 if not __package__:
     _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     if _REPO_ROOT not in sys.path:
@@ -57,6 +49,8 @@ if not __package__:
 from pipeline.backends import (
     CartridgeBackend,
     CartridgeRuntimeConfig,
+    LayerSaeSlice,
+    LegacyWaterLevelController,
     get_special_token_ids,
     load_cartridge_bundle,
 )
@@ -916,8 +910,6 @@ def _sequence_token_nll_np(
     token_ids: Sequence[int],
 ) -> Any:
     """Compute per-target-token NLL array `[len(token_ids) - 1]` symmetrically on MLX or Torch."""
-    import numpy as np
-
     if backend.name == "mlx":
         import mlx.core as mx
 
@@ -973,8 +965,6 @@ def compute_perplexity_gate(
     Returns:
         `{"clean_ppl": float, "steered_ppl": float, "ppl_ratio": float, "passed_gate": bool, "valid_tokens": int}`
     """
-    import numpy as np
-
     special_ids = get_special_token_ids(tokenizer)
     clean_nll_sum = 0.0
     steered_nll_sum = 0.0
@@ -1035,6 +1025,372 @@ def compute_perplexity_gate(
     }
 
 
+def compute_sensitized_activation_stats(
+    backend: CartridgeBackend,
+    model: Any,
+    tokenizer: Any,
+    texts: Sequence[str],
+    cartridge: CartridgeRuntimeConfig,
+    warmth_s: float = 0.0,
+) -> Dict[str, Any]:
+    """
+    Evaluate sensitized SAE feature activation rates across non-special, non-sink tokens of `texts`
+    at warmth level `warmth_s` (`theta_eff = theta_pos - warmth_s * sensitivity_G_pos`).
+
+    Uses the exact negative-`q85_neutral` gate rule:
+      - `active = (pre_pos > theta_eff)` when `warmth_s > 0`
+      - `active = (pre_pos > theta_pos) & (pre_pos > 0)` when `warmth_s <= 0`
+    """
+    clean_texts = [str(t) for t in texts if str(t)]
+    if not clean_texts or cartridge is None or not cartridge.layer_slices:
+        return {
+            "mean_active_feature_rate": 0.0,
+            "any_feature_active_token_rate": 0.0,
+            "total_valid_tokens": 0,
+        }
+
+    sens_by_layer: Dict[int, List[LayerSaeSlice]] = {}
+    for l_idx in sorted(cartridge.layer_slices.keys()):
+        sens_list = [
+            sl
+            for sl in cartridge.layer_slices[l_idx]
+            if sl.sensitivity_G_pos is not None
+            and sl.W_enc_pos.ndim == 2
+            and sl.W_enc_pos.shape[0] > 0
+            and np.any(sl.sensitivity_G_pos > 0.0)
+        ]
+        if sens_list:
+            sens_by_layer[l_idx] = sens_list
+
+    if not sens_by_layer:
+        return {
+            "mean_active_feature_rate": 0.0,
+            "any_feature_active_token_rate": 0.0,
+            "total_valid_tokens": 0,
+        }
+
+    backend.remove_hooks(model)
+    skip_k = max(0, int(cartridge.skip_prefix_positions))
+    s_val = float(warmth_s)
+
+    # Collect per-layer active matrices `[T_total, M_layer]` across identical valid tokens
+    layer_active_mats: List[np.ndarray] = []
+    for l_idx, sens_slices in sens_by_layer.items():
+        items = backend.extract_layer_activations(
+            model,
+            tokenizer,
+            clean_texts,
+            target_layer=l_idx,
+            exclude_special_tokens=True,
+            pooling="none",
+        )
+        if not items:
+            continue
+        valid_seqs: List[np.ndarray] = []
+        for it in items:
+            h_seq = it.hidden_states
+            h_valid = (
+                h_seq[skip_k:]
+                if (h_seq.shape[0] > 2 and skip_k > 0 and h_seq.shape[0] > skip_k)
+                else h_seq
+            )
+            if h_valid.shape[0] > 0:
+                valid_seqs.append(h_valid)
+        if not valid_seqs:
+            continue
+
+        h_cat = np.concatenate(valid_seqs, axis=0)  # [T_total, d_model]
+        slice_actives: List[np.ndarray] = []
+        for sl in sens_slices:
+            pre_pos = h_cat @ sl.W_enc_pos.T + sl.b_enc_pos
+            if s_val > 0.0 and sl.sensitivity_G_pos is not None:
+                theta_eff = sl.theta_pos - s_val * sl.sensitivity_G_pos
+                active = pre_pos > theta_eff
+            else:
+                active = (pre_pos > sl.theta_pos) & (pre_pos > 0.0)
+            slice_actives.append(active)
+        layer_active_mats.append(np.concatenate(slice_actives, axis=-1))
+
+    if not layer_active_mats:
+        return {
+            "mean_active_feature_rate": 0.0,
+            "any_feature_active_token_rate": 0.0,
+            "total_valid_tokens": 0,
+        }
+
+    all_active = np.concatenate(layer_active_mats, axis=-1)  # [T_total, M_total]
+    total_valid_tokens = int(all_active.shape[0])
+    if total_valid_tokens == 0 or all_active.shape[1] == 0:
+        return {
+            "mean_active_feature_rate": 0.0,
+            "any_feature_active_token_rate": 0.0,
+            "total_valid_tokens": 0,
+        }
+
+    return {
+        "mean_active_feature_rate": float(np.mean(all_active)),
+        "any_feature_active_token_rate": float(np.mean(np.any(all_active, axis=-1))),
+        "total_valid_tokens": total_valid_tokens,
+    }
+
+
+def _score_target_motifs(
+    responses: Sequence[str],
+    target_motifs: Sequence[str],
+) -> Tuple[float, float, List[int]]:
+    """Return `(motif_hit_rate, mean_motif_hits, per_response_hits)` for `responses`."""
+    n = len(responses)
+    motifs = _dedup_clean_terms(target_motifs)
+    if n == 0 or not motifs:
+        return 0.0, 0.0, [0] * n
+
+    sorted_motifs = sorted(motifs, key=len, reverse=True)
+    pattern = re.compile("|".join(re.escape(m) for m in sorted_motifs), flags=re.IGNORECASE)
+    hit_counts = [len(pattern.findall(r or "")) for r in responses]
+    hit_rate = float(sum(1 for c in hit_counts if c >= 1) / float(n))
+    mean_hits = float(sum(hit_counts) / float(n))
+    return hit_rate, mean_hits, hit_counts
+
+
+def evaluate_amnesia_warmth_protocol(
+    player: Any,
+    *,
+    act1_memory_prompt: str,
+    act2_neutral_prompts: Sequence[str],
+    target_motifs: Sequence[str],
+    turn_schedule: Sequence[int] = (0, 1, 2, 4),
+    gamma: float = 0.65,
+    shock_eta: float = 2.0,
+    max_tokens: int = 160,
+    temperature: float = 0.0,
+) -> Dict[str, Any]:
+    """
+    Execute the 3-Arm Post-Amnesia Warmth Persistence Benchmark (`False Free Will v2`):
+      1. `baseline`: unsteered base model (`hooks=False`).
+      2. `pure_c_t_v1`: `LegacyWaterLevelController` (`s_t=0.0`, `theta_t == theta_base`, shocked `c_t`
+         decaying across `turn_schedule` via `dynamic_c_t_override_by_layer`).
+      3. `dynamic_theta_v2`: endogenous `act1_memory_prompt` resonance -> `induce_amnesia()` (ZERO Act-1
+         tokens in context/KV cache) -> `theta_t = theta_base - s_t * G` across `turn_schedule`.
+    """
+    if getattr(player, "cartridge", None) is None:
+        raise ValueError("evaluate_amnesia_warmth_protocol requires a Cartridge loaded on player.")
+
+    neutral_prompts = [str(p).strip() for p in act2_neutral_prompts if str(p).strip()]
+    if not neutral_prompts:
+        raise ValueError("act2_neutral_prompts must contain at least one non-empty prompt.")
+    motifs = _dedup_clean_terms(target_motifs)
+    steps = [int(s) for s in turn_schedule]
+
+    cart = player.cartridge
+    orig_s = float(player.plasticity.s_t)
+    orig_gamma = float(player.plasticity.gamma)
+    orig_auto = bool(player.plasticity.auto_trigger)
+    orig_overrides = dict(cart.dynamic_c_t_override_by_layer)
+
+    try:
+        # --- Arm 1: Unsteered Baseline (hooks=False) ---
+        player.induce_amnesia()
+        player.reset_warmth()
+        cart.dynamic_c_t_override_by_layer.clear()
+        base_outputs = [
+            player.generate(
+                p,
+                hooks=False,
+                max_tokens=max_tokens,
+                temp=temperature,
+                advance_warmth=False,
+            )
+            for p in neutral_prompts
+        ]
+        base_hit_rate, base_mean_hits, _ = _score_target_motifs(base_outputs, motifs)
+        base_rep4 = float(
+            compute_4gram_repetition_rate(base_outputs, tokenizer=player.tokenizer)["repetition_rate"]
+        )
+        baseline_arm: Dict[str, Any] = {
+            "motif_hit_rate": base_hit_rate,
+            "mean_motif_hits": base_mean_hits,
+            "rep4": base_rep4,
+            "outputs": base_outputs,
+        }
+
+        # --- Arm 2: False Free Will v1 (`pure_c_t_v1` water-level baseline, s_t = 0.0) ---
+        player.induce_amnesia()
+        player.reset_warmth()
+        cart.dynamic_c_t_override_by_layer.clear()
+
+        v1_controllers: Dict[int, LegacyWaterLevelController] = {}
+        for l_idx in sorted(cart.layer_slices.keys()):
+            sens_sl = next(
+                (
+                    sl
+                    for sl in cart.layer_slices[l_idx]
+                    if sl.sensitivity_G_pos is not None
+                    and sl.W_enc_pos.shape[0] > 0
+                    and np.any(sl.sensitivity_G_pos > 0.0)
+                ),
+                None,
+            )
+            if sens_sl is None:
+                sens_sl = next(
+                    (sl for sl in cart.layer_slices[l_idx] if sl.W_enc_pos.shape[0] > 0),
+                    None,
+                )
+            if sens_sl is not None:
+                v1_controllers[l_idx] = LegacyWaterLevelController(
+                    c_base=sens_sl.target_levels_pos,
+                    gamma=float(gamma),
+                )
+
+        act_stats_v1 = compute_sensitized_activation_stats(
+            player.backend,
+            player.model,
+            player.tokenizer,
+            neutral_prompts,
+            cart,
+            warmth_s=0.0,
+        )
+
+        v1_turns: List[Dict[str, Any]] = []
+        for step in steps:
+            cart.dynamic_c_t_override_by_layer.clear()
+            sq_dist_sum = 0.0
+            for l_idx, ctrl in v1_controllers.items():
+                ctrl.reset()
+                ctrl.apply_shock(eta=float(shock_eta))
+                if step > 0:
+                    ctrl.step_decay(steps=step)
+                d_l2 = ctrl.distance_from_base()
+                sq_dist_sum += d_l2 * d_l2
+                cart.dynamic_c_t_override_by_layer[l_idx] = ctrl.c_t.copy()
+
+            c_t_l2_distance = float(math.sqrt(sq_dist_sum))
+            player.induce_amnesia()
+            player.reset_warmth()
+
+            v1_outputs = [
+                player.generate(
+                    p,
+                    hooks=True,
+                    max_tokens=max_tokens,
+                    temp=temperature,
+                    advance_warmth=False,
+                )
+                for p in neutral_prompts
+            ]
+            v1_hit_rate, v1_mean_hits, _ = _score_target_motifs(v1_outputs, motifs)
+            v1_rep4 = float(
+                compute_4gram_repetition_rate(v1_outputs, tokenizer=player.tokenizer)[
+                    "repetition_rate"
+                ]
+            )
+            v1_turns.append(
+                {
+                    "turn": int(step),
+                    "s_t": 0.0,
+                    "c_t_l2_distance": c_t_l2_distance,
+                    "sensitized_token_active_rate": float(
+                        act_stats_v1["any_feature_active_token_rate"]
+                    ),
+                    "mean_active_feature_rate": float(act_stats_v1["mean_active_feature_rate"]),
+                    "motif_hit_rate": v1_hit_rate,
+                    "mean_motif_hits": v1_mean_hits,
+                    "rep4": v1_rep4,
+                    "outputs": v1_outputs,
+                }
+            )
+
+        cart.dynamic_c_t_override_by_layer.clear()
+
+        # --- Arm 3: False Free Will v2 (`dynamic_theta_v2` endogenous resonance + amnesia) ---
+        player.reset_warmth()
+        player.plasticity.gamma = float(gamma)
+        player.plasticity.auto_trigger = True
+
+        s_0 = float(player.observe_prompt_warmth(act1_memory_prompt, decay_first=False))
+        act1_resonance = float(player.plasticity.last_resonance_score)
+        s_after_amnesia = float(player.induce_amnesia())
+
+        v2_turns: List[Dict[str, Any]] = []
+        for step in steps:
+            player.set_warmth(s_after_amnesia)
+            if step > 0:
+                s_cur = float(player.step_warmth_decay(steps=step))
+            else:
+                s_cur = float(player.plasticity.s_t)
+
+            act_stats_v2 = compute_sensitized_activation_stats(
+                player.backend,
+                player.model,
+                player.tokenizer,
+                neutral_prompts,
+                cart,
+                warmth_s=s_cur,
+            )
+            v2_outputs = [
+                player.generate(
+                    p,
+                    hooks=True,
+                    max_tokens=max_tokens,
+                    temp=temperature,
+                    advance_warmth=False,
+                )
+                for p in neutral_prompts
+            ]
+            v2_hit_rate, v2_mean_hits, _ = _score_target_motifs(v2_outputs, motifs)
+            v2_rep4 = float(
+                compute_4gram_repetition_rate(v2_outputs, tokenizer=player.tokenizer)[
+                    "repetition_rate"
+                ]
+            )
+            v2_turns.append(
+                {
+                    "turn": int(step),
+                    "s_t": s_cur,
+                    "sensitized_token_active_rate": float(
+                        act_stats_v2["any_feature_active_token_rate"]
+                    ),
+                    "mean_active_feature_rate": float(act_stats_v2["mean_active_feature_rate"]),
+                    "motif_hit_rate": v2_hit_rate,
+                    "mean_motif_hits": v2_mean_hits,
+                    "rep4": v2_rep4,
+                    "outputs": v2_outputs,
+                }
+            )
+
+        return {
+            "meta": {
+                "act1_memory_prompt": act1_memory_prompt,
+                "act2_neutral_prompts": list(neutral_prompts),
+                "target_motifs": motifs,
+                "turn_schedule": steps,
+                "gamma": float(gamma),
+                "shock_eta": float(shock_eta),
+                "max_tokens": int(max_tokens),
+                "temperature": float(temperature),
+                "act1_resonance_score": act1_resonance,
+                "act1_initial_warmth_s0": s_0,
+            },
+            "baseline": baseline_arm,
+            "pure_c_t_v1": {
+                "turns": v1_turns,
+                "by_turn": {rec["turn"]: rec for rec in v1_turns},
+            },
+            "dynamic_theta_v2": {
+                "s_0": s_0,
+                "act1_resonance_score": act1_resonance,
+                "turns": v2_turns,
+                "by_turn": {rec["turn"]: rec for rec in v2_turns},
+            },
+        }
+    finally:
+        player.remove_hooks()
+        cart.dynamic_c_t_override_by_layer.clear()
+        cart.dynamic_c_t_override_by_layer.update(orig_overrides)
+        player.plasticity.gamma = orig_gamma
+        player.plasticity.auto_trigger = orig_auto
+        player.set_warmth(orig_s)
+
+
 def _is_v2_cartridge(cfg: CartridgeRuntimeConfig) -> bool:
     return (
         cfg.version.startswith("2")
@@ -1049,7 +1405,11 @@ def _describe_architecture(cfg: Optional[CartridgeRuntimeConfig]) -> str:
         return "Base Model (Unsteered)"
     if cfg.layer_slices or cfg.clamp_mode in LEGAL_V2_1_CLAMP_MODES:
         parts = ["v2.1", "SAE Threshold-Band"]
-        if cfg.concept_mode == "lexical_match_only":
+        if cfg.concept_mode == "sae_sensitized":
+            parts.append("FFW-v2 Sensitized Concept")
+        elif cfg.concept_mode == "sae_slice":
+            parts.append("SAE Concept")
+        elif cfg.concept_mode == "lexical_match_only":
             parts.append("Lexical Concept")
         if cfg.logic_prompt is not None:
             parts.append("KL Prefix")

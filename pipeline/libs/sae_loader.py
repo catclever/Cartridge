@@ -1,5 +1,5 @@
 """
-Cross-platform Pretrained Sparse Autoencoder (SAE) Loader & Sub-dictionary Slicer.
+Cross-platform Pretrained Sparse Autoencoder (SAE) Loader, Sub-dictionary Slicer & Sensitizer.
 
 Supports off-the-shelf pretrained SAEs with ZERO dependency on `sae_lens`:
   1. Official `Qwen-Scope` `.pt` dictionaries (`layer{L}.sae.pt`, `Qwen/SAE-Res-*`):
@@ -12,7 +12,8 @@ Supports off-the-shelf pretrained SAEs with ZERO dependency on `sae_lens`:
      `W_dec [d_sae, d_model]` -> `[d_model, d_sae]`), and JumpReLU `threshold` / `theta`.
   3. Exact offline single-polarity (`slice_subdictionary`) & bidirectional (`slice_bidirectional_subdictionary`)
      sub-dictionary slicing with unit-norm decoder columns, conditional `-W_enc_slice @ b_dec` centering fold,
-     and strict `PP-MSAE B_delta` guard for Cognition/Logic/Worldview slices.
+     strict `PP-MSAE B_delta` guard for Cognition/Concept/Logic/Worldview/Mood slices, and False Free Will v2
+     neutral quantile (`q85_neutral`) + threshold sensitivity (`sensitivity_G`) calibration.
 """
 
 import json
@@ -40,6 +41,8 @@ REQUIRED_SLICE_KEYS = (
 )
 
 _INTEGER_SLICE_KEYS = frozenset({"feature_indices", "pos_indices", "neg_indices"})
+
+_B_CONTENT_GUARDED_ROLES = frozenset({"cognition", "concept", "logic", "worldview", "mood"})
 
 _SAE_DIR_CONFIG_KEYS = frozenset(
     {
@@ -379,6 +382,37 @@ def _resolve_sae_file(
         f"Failed to resolve SAE weights from '{path_or_repo}' (layer={layer}, filename={filename}). "
         f"Details: {'; '.join(tried_errors[:3])}"
     )
+
+
+def calibrate_neutral_q85_and_sensitivity_G(
+    pre_acts_neutral: np.ndarray,
+    feature_indices: Sequence[int],
+    theta_base: Sequence[float],
+    quantile: float = 0.85,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Calibrate neutral pre-activation quantile `q_neutral` (e.g., 85th percentile, which may lawfully
+    be negative due to negative SAE `b_enc`) and non-negative threshold sensitivity `G`:
+        `G = max(theta_base - q_neutral, 0.0)`
+    """
+    idx = np.asarray(feature_indices, dtype=np.int64).reshape(-1)
+    theta_arr = np.asarray(theta_base, dtype=np.float32).reshape(-1)
+    if theta_arr.shape[0] != idx.shape[0]:
+        raise ValueError(
+            f"theta_base length ({theta_arr.shape[0]}) must match feature_indices ({idx.shape[0]})."
+        )
+    if idx.size == 0:
+        return np.zeros((0,), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+
+    pre_arr = np.asarray(pre_acts_neutral, dtype=np.float32)
+    pre_2d = pre_arr.reshape(-1, pre_arr.shape[-1])
+    if pre_2d.shape[0] == 0:
+        q_neutral = np.zeros(idx.shape[0], dtype=np.float32)
+    else:
+        q_neutral = np.quantile(pre_2d[:, idx], float(quantile), axis=0).astype(np.float32)
+
+    G = np.maximum(theta_arr - q_neutral, 0.0).astype(np.float32)
+    return np.ascontiguousarray(q_neutral, dtype=np.float32), np.ascontiguousarray(G, dtype=np.float32)
 
 
 class PretrainedSAE:
@@ -951,6 +985,28 @@ class PretrainedSAE:
         stds = np.std(pre_2d[:, idx], axis=0)
         return np.maximum(float(band_sigma) * stds, float(min_bw)).astype(np.float32)
 
+    def calibrate_neutral_q85_and_sensitivity_G(
+        self,
+        pre_acts_neutral: np.ndarray,
+        feature_indices: Sequence[int],
+        theta_base: Optional[Sequence[float]] = None,
+        quantile: float = 0.85,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Convenience method delegating to `calibrate_neutral_q85_and_sensitivity_G`."""
+        idx = np.asarray(feature_indices, dtype=np.int64).reshape(-1)
+        if theta_base is None:
+            if self.threshold is None:
+                raise ValueError("theta_base must be provided when SAE has no native threshold.")
+            theta_eff: Sequence[float] = self.threshold[idx]
+        else:
+            theta_eff = theta_base
+        return calibrate_neutral_q85_and_sensitivity_G(
+            pre_acts_neutral=pre_acts_neutral,
+            feature_indices=idx,
+            theta_base=theta_eff,
+            quantile=quantile,
+        )
+
     def slice_subdictionary(
         self,
         feature_indices: Sequence[int],
@@ -959,6 +1015,10 @@ class PretrainedSAE:
         band_width_slice: Optional[Sequence[float]] = None,
         dtype: str = "float32",
         scale_stats_by_dec_norm: bool = True,
+        sensitivity_G: Optional[Sequence[float]] = None,
+        q85_neutral: Optional[Sequence[float]] = None,
+        sensitivity_G_pos: Optional[Sequence[float]] = None,
+        q85_neutral_pos: Optional[Sequence[float]] = None,
     ) -> Dict[str, np.ndarray]:
         """
         Slice `M` selected features into a compact runtime sub-dictionary.
@@ -966,8 +1026,9 @@ class PretrainedSAE:
         Mathematical invariants guaranteed:
         1. `W_dec_slice` (`[d_model, M]`) has unit-L2-norm columns (`||W_dec_slice[:, j]||_2 == 1`).
         2. Original decoder column norms `col_norms` (`[M]`) are absorbed into `W_enc_slice` and `b_enc_slice`
-           (and into `theta_slice`, `target_levels`, and optional `band_width_slice` when
-           `scale_stats_by_dec_norm=True`).
+           (and into `theta_slice`, `target_levels`, `band_width_slice`, `q85_neutral`, and `sensitivity_G`
+           when `scale_stats_by_dec_norm=True` so `theta_pos - s_t * sensitivity_G_pos` is in exact
+           unit-decoder coordinates).
         3. When `self.apply_b_dec_to_input` is True, `- W_enc_slice @ b_dec` is folded offline into
            `b_enc_slice`. When `self.apply_b_dec_to_input` is False (e.g. `PP-MSAE` / `Qwen-Scope`
            on `Qwen3-8B`), `b_dec` is NEVER subtracted or folded (`pre = x @ W_enc.T + b_enc`).
@@ -1038,6 +1099,30 @@ class PretrainedSAE:
             bw_slice_f64 = bw_raw * col_norms if scale_stats_by_dec_norm else bw_raw
             out["band_width_slice"] = np.ascontiguousarray(bw_slice_f64, dtype=out_dtype)
 
+        eff_sens = sensitivity_G if sensitivity_G is not None else sensitivity_G_pos
+        if eff_sens is not None:
+            g_raw = np.asarray(eff_sens, dtype=np.float64).reshape(-1)
+            if g_raw.shape[0] != m_count:
+                raise ValueError(
+                    f"sensitivity_G length ({g_raw.shape[0]}) must match M ({m_count})."
+                )
+            g_scaled = g_raw * col_norms if scale_stats_by_dec_norm else g_raw
+            g_f32 = np.ascontiguousarray(g_scaled, dtype=np.float32)
+            out["sensitivity_G"] = g_f32
+            out["sensitivity_G_pos"] = g_f32.copy()
+
+        eff_q85 = q85_neutral if q85_neutral is not None else q85_neutral_pos
+        if eff_q85 is not None:
+            q_raw = np.asarray(eff_q85, dtype=np.float64).reshape(-1)
+            if q_raw.shape[0] != m_count:
+                raise ValueError(
+                    f"q85_neutral length ({q_raw.shape[0]}) must match M ({m_count})."
+                )
+            q_scaled = q_raw * col_norms if scale_stats_by_dec_norm else q_raw
+            q_f32 = np.ascontiguousarray(q_scaled, dtype=np.float32)
+            out["q85_neutral"] = q_f32
+            out["q85_neutral_pos"] = q_f32.copy()
+
         return out
 
     def slice_bidirectional_subdictionary(
@@ -1052,14 +1137,18 @@ class PretrainedSAE:
         role: str = "cognition",
         dtype: str = "float32",
         scale_stats_by_dec_norm: bool = True,
+        sensitivity_G_pos: Optional[Sequence[float]] = None,
+        q85_neutral_pos: Optional[Sequence[float]] = None,
+        sensitivity_G: Optional[Sequence[float]] = None,
+        q85_neutral: Optional[Sequence[float]] = None,
     ) -> Dict[str, np.ndarray]:
         """
         Slice positive boost and negative suppression feature sets into canonical bidirectional
         v2.1 sub-dictionary arrays.
 
         Enforces the PP-MSAE `B_delta` guard: raises `ValueError` if `role in
-        ("cognition", "logic", "worldview")` attempts to slice indices inside `[d_content, d_sae)`
-        when `0 < self.d_content < self.d_sae`.
+        ("cognition", "concept", "logic", "worldview", "mood")` attempts to slice indices inside
+        `[d_content, d_sae)` when `0 < self.d_content < self.d_sae`.
         """
         pos_list = [int(i) for i in pos_indices]
         neg_list = [int(i) for i in neg_indices] if neg_indices is not None else []
@@ -1068,13 +1157,16 @@ class PretrainedSAE:
             raise ValueError("At least one of pos_indices or neg_indices must be non-empty.")
 
         role_norm = (role or "style").strip().lower()
-        if role_norm in ("cognition", "logic", "worldview") and 0 < self.d_content < self.d_sae:
+        if role_norm in _B_CONTENT_GUARDED_ROLES and 0 < self.d_content < self.d_sae:
             forbidden = [i for i in (pos_list + neg_list) if self.d_content <= i < self.d_sae]
             if forbidden:
                 raise ValueError(
                     f"PP-MSAE B_delta guard: role='{role}' is strictly forbidden from slicing "
                     f"B_delta indices in [{self.d_content}, {self.d_sae}): {forbidden[:5]}"
                 )
+
+        eff_sens_pos = sensitivity_G_pos if sensitivity_G_pos is not None else sensitivity_G
+        eff_q85_pos = q85_neutral_pos if q85_neutral_pos is not None else q85_neutral
 
         out_dtype = np.dtype(dtype)
         out: Dict[str, np.ndarray] = {}
@@ -1087,6 +1179,8 @@ class PretrainedSAE:
                 band_width_slice=band_width_pos,
                 dtype=dtype,
                 scale_stats_by_dec_norm=scale_stats_by_dec_norm,
+                sensitivity_G=eff_sens_pos,
+                q85_neutral=eff_q85_pos,
             )
             out["W_enc_pos"] = pos_sliced["W_enc_slice"]
             out["W_dec_pos"] = pos_sliced["W_dec_slice"]
@@ -1098,6 +1192,14 @@ class PretrainedSAE:
             )
             out["target_levels_pos"] = pos_sliced["target_levels"]
             out["pos_indices"] = pos_sliced["feature_indices"]
+            if "sensitivity_G_pos" in pos_sliced:
+                out["sensitivity_G_pos"] = np.ascontiguousarray(
+                    pos_sliced["sensitivity_G_pos"], dtype=np.float32
+                )
+            if "q85_neutral_pos" in pos_sliced:
+                out["q85_neutral_pos"] = np.ascontiguousarray(
+                    pos_sliced["q85_neutral_pos"], dtype=np.float32
+                )
         else:
             out["W_enc_pos"] = np.zeros((0, self.d_model), dtype=out_dtype)
             out["W_dec_pos"] = np.zeros((self.d_model, 0), dtype=out_dtype)
@@ -1134,6 +1236,225 @@ class PretrainedSAE:
             out["neg_indices"] = np.zeros((0,), dtype=np.int32)
 
         return out
+
+
+def mine_sensitized_cognition_slice(
+    sae: PretrainedSAE,
+    pos_acts: np.ndarray,
+    neutral_acts: np.ndarray,
+    *,
+    layer: int,
+    role: str = "concept",
+    num_pos: int = 24,
+    num_neg: int = 0,
+    band_sigma: float = 1.0,
+    neutral_quantile: float = 0.85,
+    min_pos_rate: float = 0.10,
+    max_neutral_rate: float = 0.15,
+    min_selectivity: float = 1.8,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
+    """
+    Offline differential feature miner & False Free Will v2 threshold sensitizer (`G_j` + `q85_neutral`).
+
+    Enforces the PP-MSAE `B_content` partition guard (`[0, sae.d_content)`) whenever
+    `0 < sae.d_content < sae.d_sae` and `role` is in `("cognition", "concept", "logic", "worldview", "mood")`.
+    """
+    pos_arr = np.asarray(pos_acts, dtype=np.float32)
+    neu_arr = np.asarray(neutral_acts, dtype=np.float32)
+    if pos_arr.ndim < 2 or pos_arr.shape[-1] != sae.d_model:
+        raise ValueError(f"Expected pos_acts (..., {sae.d_model}), got {pos_arr.shape}")
+    if neu_arr.ndim < 2 or neu_arr.shape[-1] != sae.d_model:
+        raise ValueError(f"Expected neutral_acts (..., {sae.d_model}), got {neu_arr.shape}")
+
+    pos_2d = pos_arr.reshape(-1, sae.d_model)
+    neu_2d = neu_arr.reshape(-1, sae.d_model)
+    if pos_2d.shape[0] == 0 or neu_2d.shape[0] == 0:
+        raise ValueError("pos_acts and neutral_acts must contain at least one token activation.")
+
+    role_norm = (role or "concept").strip().lower()
+    if 0 < sae.d_content < sae.d_sae and role_norm in _B_CONTENT_GUARDED_ROLES:
+        end_idx = int(sae.d_content)
+        partition_name = "B_content"
+    else:
+        end_idx = int(sae.d_sae)
+        partition_name = "full"
+
+    f_pos, pre_pos = sae.encode(pos_2d, return_pre_acts=True, return_numpy=True)
+    f_neu, pre_neu = sae.encode(neu_2d, return_pre_acts=True, return_numpy=True)
+
+    if sae.threshold is not None:
+        theta_full = sae.threshold[:end_idx].astype(np.float32).copy()
+    else:
+        theta_full = sae.calibrate_empirical_thresholds(
+            np.concatenate([f_pos, f_neu], axis=0),
+            np.arange(end_idx, dtype=np.int64),
+            quantile=0.05,
+        )
+
+    pre_p_sub = pre_pos[:, :end_idx]
+    pre_n_sub = pre_neu[:, :end_idx]
+    fp = np.maximum(pre_p_sub, 0.0) * (pre_p_sub > theta_full[None, :]).astype(np.float32)
+    fn = np.maximum(pre_n_sub, 0.0) * (pre_n_sub > theta_full[None, :]).astype(np.float32)
+
+    mean_fp = np.mean(fp, axis=0)
+    mean_fn = np.mean(fn, axis=0)
+    std_fn = np.std(fn, axis=0)
+    pos_rate = np.mean(fp > 1e-6, axis=0)
+    neu_rate = np.mean(fn > 1e-6, axis=0)
+    selectivity = (pos_rate + 1e-4) / (neu_rate + 1e-4)
+    diff = mean_fp - mean_fn
+
+    pos_scores = (diff / (std_fn + 1e-6)) * np.log1p(selectivity)
+
+    n_pos_target = max(0, min(int(num_pos), end_idx))
+    pos_indices_list: List[int] = []
+    num_strict_pos = 0
+    if n_pos_target > 0:
+        strict_mask = (
+            (diff > 0.0)
+            & (pos_rate >= float(min_pos_rate))
+            & (neu_rate <= float(max_neutral_rate))
+            & (selectivity >= float(min_selectivity))
+        )
+        strict_cands = np.flatnonzero(strict_mask)
+        if strict_cands.size > 0:
+            strict_order = strict_cands[np.argsort(-pos_scores[strict_cands], kind="stable")]
+            chosen_strict = strict_order[:n_pos_target].tolist()
+            pos_indices_list.extend(int(i) for i in chosen_strict)
+            num_strict_pos = len(pos_indices_list)
+
+        if len(pos_indices_list) < n_pos_target:
+            backfill_mask = (diff > 0.0) & (~strict_mask)
+            backfill_cands = np.flatnonzero(backfill_mask)
+            if backfill_cands.size > 0:
+                bf_order = backfill_cands[np.argsort(-pos_scores[backfill_cands], kind="stable")]
+                need = n_pos_target - len(pos_indices_list)
+                pos_indices_list.extend(int(i) for i in bf_order[:need].tolist())
+
+        if not pos_indices_list:
+            # Degenerate fallback: rank by raw pre-activation mean difference within allowed partition
+            pre_diff = np.mean(pre_p_sub, axis=0) - np.mean(pre_n_sub, axis=0)
+            fallback_order = np.argsort(-pre_diff, kind="stable")[:n_pos_target]
+            pos_indices_list.extend(int(i) for i in fallback_order.tolist())
+
+    pos_set = set(pos_indices_list)
+    n_neg_target = max(0, min(int(num_neg), end_idx - len(pos_indices_list)))
+    neg_indices_list: List[int] = []
+    if n_neg_target > 0:
+        std_fp = np.std(fp, axis=0)
+        neg_diff = mean_fn - mean_fp
+        neg_sel = (neu_rate + 1e-4) / (pos_rate + 1e-4)
+        neg_scores = (neg_diff / (std_fp + 1e-6)) * np.log1p(neg_sel)
+        neg_cands = [int(i) for i in np.flatnonzero(neg_diff > 0.0) if int(i) not in pos_set]
+        if neg_cands:
+            neg_arr = np.asarray(neg_cands, dtype=np.int64)
+            neg_order = neg_arr[np.argsort(-neg_scores[neg_arr], kind="stable")]
+            neg_indices_list.extend(int(i) for i in neg_order[:n_neg_target].tolist())
+
+    if not pos_indices_list and not neg_indices_list:
+        raise ValueError("mine_sensitized_cognition_slice requires num_pos > 0 or num_neg > 0.")
+
+    pos_idx_arr = np.asarray(pos_indices_list, dtype=np.int64)
+    target_levels_pos = np.zeros(len(pos_indices_list), dtype=np.float32)
+    for out_i, fid in enumerate(pos_indices_list):
+        col = fp[:, fid]
+        active_vals = col[col > 1e-6]
+        if active_vals.size > 0:
+            target_levels_pos[out_i] = max(float(np.quantile(active_vals, 0.75)), 0.25)
+        else:
+            target_levels_pos[out_i] = 0.25
+
+    if len(pos_indices_list) > 0:
+        band_width_pos = sae.calibrate_band_widths(
+            pre_neu, pos_idx_arr, band_sigma=float(band_sigma)
+        )
+        q85_neu, G_pos = calibrate_neutral_q85_and_sensitivity_G(
+            pre_neu,
+            pos_idx_arr,
+            theta_full[pos_idx_arr],
+            quantile=float(neutral_quantile),
+        )
+        emp_theta_pos = theta_full[pos_idx_arr]
+    else:
+        band_width_pos = None
+        q85_neu = None
+        G_pos = None
+        emp_theta_pos = None
+
+    if len(neg_indices_list) > 0:
+        neg_idx_arr = np.asarray(neg_indices_list, dtype=np.int64)
+        band_width_neg = sae.calibrate_band_widths(
+            pre_neu, neg_idx_arr, band_sigma=float(band_sigma)
+        )
+        emp_theta_neg = theta_full[neg_idx_arr]
+    else:
+        band_width_neg = None
+        emp_theta_neg = None
+
+    slice_tensors = sae.slice_bidirectional_subdictionary(
+        pos_indices=pos_indices_list,
+        target_levels_pos=target_levels_pos,
+        neg_indices=neg_indices_list if neg_indices_list else None,
+        empirical_thresholds_pos=emp_theta_pos,
+        empirical_thresholds_neg=emp_theta_neg,
+        band_width_pos=band_width_pos,
+        band_width_neg=band_width_neg,
+        role=role_norm,
+        dtype="float32",
+        scale_stats_by_dec_norm=True,
+        sensitivity_G_pos=G_pos,
+        q85_neutral_pos=q85_neu,
+    )
+
+    # Single-polarity aliases when num_neg == 0 so both single-polarity and bidirectional consumers work
+    if int(num_neg) == 0 and len(neg_indices_list) == 0 and len(pos_indices_list) > 0:
+        slice_tensors["W_enc_slice"] = slice_tensors["W_enc_pos"]
+        slice_tensors["W_dec_slice"] = slice_tensors["W_dec_pos"]
+        slice_tensors["b_enc_slice"] = slice_tensors["b_enc_pos"]
+        slice_tensors["theta_slice"] = slice_tensors["theta_pos"]
+        slice_tensors["band_width_slice"] = slice_tensors["band_width_pos"]
+        slice_tensors["target_levels"] = slice_tensors["target_levels_pos"]
+        slice_tensors["feature_indices"] = slice_tensors["pos_indices"]
+        if "sensitivity_G_pos" in slice_tensors:
+            slice_tensors["sensitivity_G"] = slice_tensors["sensitivity_G_pos"]
+        if "q85_neutral_pos" in slice_tensors:
+            slice_tensors["q85_neutral"] = slice_tensors["q85_neutral_pos"]
+
+    pos_feature_records: List[Dict[str, Any]] = []
+    for out_i, fid in enumerate(pos_indices_list):
+        pos_feature_records.append(
+            {
+                "feature_id": int(fid),
+                "rank": out_i + 1,
+                "score": float(pos_scores[fid]),
+                "pos_rate": float(pos_rate[fid]),
+                "neutral_rate": float(neu_rate[fid]),
+                "selectivity": float(selectivity[fid]),
+                "theta_unit": float(slice_tensors["theta_pos"][out_i]),
+                "q85_neutral_unit": float(slice_tensors["q85_neutral_pos"][out_i]),
+                "sensitivity_G_unit": float(slice_tensors["sensitivity_G_pos"][out_i]),
+                "target_level_unit": float(slice_tensors["target_levels_pos"][out_i]),
+                "band_width_unit": float(slice_tensors["band_width_pos"][out_i]),
+            }
+        )
+
+    report: Dict[str, Any] = {
+        "layer": int(layer),
+        "role": role_norm,
+        "partition": partition_name,
+        "candidate_pool_size": int(end_idx),
+        "d_sae": int(sae.d_sae),
+        "d_content": int(sae.d_content),
+        "apply_b_dec_to_input": bool(sae.apply_b_dec_to_input),
+        "neutral_quantile": float(neutral_quantile),
+        "num_pos_selected": len(pos_indices_list),
+        "num_strict_pos": int(num_strict_pos),
+        "num_neg_selected": len(neg_indices_list),
+        "pos_indices": [int(i) for i in pos_indices_list],
+        "neg_indices": [int(i) for i in neg_indices_list],
+        "pos_features": pos_feature_records,
+    }
+    return slice_tensors, report
 
 
 def load_pretrained_sae(
@@ -1185,9 +1506,9 @@ def save_sae_slice_safetensors(
             clean_tensors[k] = np.ascontiguousarray(arr, dtype=target_int)
         else:
             arr = np.asarray(v)
-            if arr.dtype == np.float64:
+            if arr.dtype != np.float32:
                 arr = arr.astype(np.float32)
-            clean_tensors[k] = np.ascontiguousarray(arr)
+            clean_tensors[k] = np.ascontiguousarray(arr, dtype=np.float32)
 
     save_safetensors_numpy(clean_tensors, path, metadata=metadata)
 
