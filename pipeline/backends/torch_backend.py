@@ -1,37 +1,63 @@
 """
-PyTorch / CUDA / MPS / CPU Backend for LSA-Cartridge v2 (`pipeline/backends/torch_backend.py`).
+PyTorch / CUDA / MPS / CPU Backend for LSA-Cartridge v2 & v2.1 (`pipeline/backends/torch_backend.py`).
 
-[BUG FIX & PARITY NOTE - Layer Output Hooking & Multimodal Qwen3.5 Support]
+[BUG FIX & PARITY NOTE - Layer Output Hooking, Multimodal Qwen3.5 & v2.1 Threshold-Band Parity]
 1. Problem fixed: Legacy `assembler_pt.py` indexed `outputs.hidden_states[layer_idx]`, which in
    HuggingFace Transformers is off-by-one relative to `layers[layer_idx]` because `hidden_states[0]`
    is the input token embedding! In addition, legacy `play_pt.py` lacked Logic Soft Prompt prefix
    injection and multimodal `Qwen3.5` backbone resolution.
 2. Method / logic used: `TorchBackend` hooks `layers[layer_idx]` directly via `register_forward_hook`
-   for both activation extraction and runtime Soft Clamping (achieving 100% layer-index parity with
+   for both activation extraction and runtime steering (achieving < 1e-5 numerical parity with
    `MLXBackend`), hooks `embed_tokens` symmetrically for first-pass Logic Soft Prompt injection and
-   special-token mask construction, and supports adaptive precision (`auto|bf16|fp16|8bit|4bit`) +
-   `gradient_checkpointing`.
+   special-token / attention-sink mask construction, supports adaptive precision (`auto|bf16|fp16|8bit|4bit`) +
+   `gradient_checkpointing`, enforces the v2.1 4-bit prohibition, and executes v2.1 zero-softplus
+   bidirectional multi-layer threshold-band clamping with per-layer gain/norm envelopes.
 3. Caveats: Always invoke `remove_hooks()` in `finally` blocks so forward hook handles never leak.
 """
 
+import json
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
 from pipeline.backends.base import (
+    LEGAL_V2_1_CLAMP_MODES,
     CartridgeBackend,
     CartridgeRuntimeConfig,
     LayerActivationItem,
+    LayerSaeSlice,
     get_embed_tokens,
     get_special_token_ids,
     get_transformer_layers,
     match_lexical_concept_vector,
     resolve_model_path,
+    validate_clamp_mode,
+    validate_v2_1_precision,
 )
 
 logger = logging.getLogger("cartridge.backends.torch")
+
+
+@dataclass
+class _TorchSliceSpec:
+    role: str
+    clamp_mode: str
+    eff_alpha_pos: float
+    eff_alpha_neg: float
+    W_enc_pos_np: Optional[np.ndarray] = None
+    W_dec_pos_T_np: Optional[np.ndarray] = None
+    b_enc_pos_np: Optional[np.ndarray] = None
+    theta_eff_pos_np: Optional[np.ndarray] = None
+    band_width_pos_np: Optional[np.ndarray] = None
+    target_levels_pos_np: Optional[np.ndarray] = None
+    W_enc_neg_np: Optional[np.ndarray] = None
+    W_dec_neg_T_np: Optional[np.ndarray] = None
+    b_enc_neg_np: Optional[np.ndarray] = None
+    theta_neg_np: Optional[np.ndarray] = None
+    band_width_neg_np: Optional[np.ndarray] = None
 
 
 @dataclass
@@ -40,11 +66,18 @@ class _TorchHookState:
     style_coeff: float
     style_vec_np: Optional[np.ndarray] = None
 
-    # v2 SAE Soft Clamping numpy backing + lazy per-device float32 tensor cache
+    # v2.0 legacy SAE Soft Clamping numpy backing + lazy per-device float32 tensor cache
     slice_np: Dict[str, np.ndarray] = field(default_factory=dict)
     beta: float = 4.0
     max_delta_ratio: float = 0.25
     clamp_prefill_mode: str = "non_special"
+
+    # v2.1 flags & per-layer compiled specs
+    is_v2_1: bool = False
+    skip_prefix_positions: int = 2
+    v21_specs_by_layer: Dict[int, List[_TorchSliceSpec]] = field(default_factory=dict)
+    v21_max_ratio_by_layer: Dict[int, float] = field(default_factory=dict)
+    v21_device_cache: Dict[Tuple[int, str], List[Dict[str, Any]]] = field(default_factory=dict)
 
     # Concept steering
     concept_mode: str = "lexical_match_only"
@@ -67,8 +100,45 @@ class _TorchHookState:
     device_cache: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
+def _inspect_torch_model_4bit(model: Any) -> Optional[str]:
+    """Return descriptive reason if `model` appears to be 4-bit quantized, else None."""
+    if getattr(model, "is_loaded_in_4bit", False):
+        return "Model reports is_loaded_in_4bit=True."
+
+    for attr in ("name_or_path", "model_path"):
+        val = getattr(model, attr, None)
+        if val:
+            try:
+                validate_v2_1_precision(str(val))
+            except ValueError as err:
+                return str(err)
+
+    cfg = getattr(model, "config", None)
+    if cfg is not None:
+        if getattr(cfg, "is_loaded_in_4bit", False):
+            return "Model config reports is_loaded_in_4bit=True."
+        q_cfg = getattr(cfg, "quantization_config", None)
+        if q_cfg is not None:
+            if isinstance(q_cfg, dict):
+                if q_cfg.get("load_in_4bit") or q_cfg.get("bits") == 4:
+                    return "Model quantization_config specifies 4-bit."
+            else:
+                if getattr(q_cfg, "load_in_4bit", False) or getattr(q_cfg, "bits", None) == 4:
+                    return "Model quantization_config specifies 4-bit."
+
+    if hasattr(model, "modules") and callable(model.modules):
+        try:
+            for mod in model.modules():
+                cls_name = type(mod).__name__.lower()
+                if "4bit" in cls_name or getattr(mod, "bits", None) == 4:
+                    return f"4-bit quantized module detected ({type(mod).__name__})."
+        except Exception:
+            pass
+    return None
+
+
 class TorchBackend(CartridgeBackend):
-    """PyTorch / CUDA runtime backend implementing v1 RepE and v2 Residual-Preserving Soft Clamping."""
+    """PyTorch / CUDA runtime backend implementing v1 RepE, v2.0 Soft Clamping, and v2.1 Threshold-Band Clamping."""
 
     name: str = "torch"
 
@@ -76,6 +146,8 @@ class TorchBackend(CartridgeBackend):
         super().__init__(precision=precision, **kwargs)
         self.device_map = device_map
         self._hook_handles: List[Any] = []
+        self._loaded_precision: str = precision
+        self._loaded_model_path: str = ""
 
     def _resolve_torch_dtype_and_quant(self, precision: str) -> Tuple[Any, Optional[Any]]:
         import torch
@@ -124,12 +196,37 @@ class TorchBackend(CartridgeBackend):
         precision: Optional[str] = None,
         device_map: Optional[str] = None,
         gradient_checkpointing: bool = False,
+        v2_1: bool = False,
         trust_remote_code: bool = True,
         **kwargs: Any,
     ) -> Tuple[Any, Any]:
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
+        eff_prec = (precision or self.precision or "auto").strip().lower()
+        if v2_1:
+            validate_v2_1_precision(eff_prec)
+            validate_v2_1_precision(model_path)
+
         resolved_path = resolve_model_path(model_path, auto_download=auto_download)
+        if v2_1:
+            validate_v2_1_precision(resolved_path)
+            cfg_file = os.path.join(resolved_path, "config.json")
+            if os.path.isfile(cfg_file):
+                try:
+                    with open(cfg_file, "r", encoding="utf-8") as f:
+                        mcfg = json.load(f)
+                    q_info = mcfg.get("quantization_config") or mcfg.get("quantization")
+                    if isinstance(q_info, dict) and (
+                        q_info.get("load_in_4bit") or q_info.get("bits") == 4
+                    ):
+                        raise ValueError(
+                            f"4-bit checkpoint '{resolved_path}' is strictly forbidden for Cartridge v2.1!"
+                        )
+                except ValueError:
+                    raise
+                except Exception:
+                    pass
+
         tokenizer = AutoTokenizer.from_pretrained(
             resolved_path,
             trust_remote_code=trust_remote_code,
@@ -138,7 +235,6 @@ class TorchBackend(CartridgeBackend):
         if tokenizer.pad_token is None and tokenizer.eos_token is not None:
             tokenizer.pad_token = tokenizer.eos_token
 
-        eff_prec = precision or self.precision
         eff_dev_map = device_map if device_map is not None else self.device_map
         torch_dtype, quant_cfg = self._resolve_torch_dtype_and_quant(eff_prec)
 
@@ -170,6 +266,9 @@ class TorchBackend(CartridgeBackend):
             model.gradient_checkpointing_enable()
         else:
             model.eval()
+
+        self._loaded_precision = eff_prec
+        self._loaded_model_path = resolved_path
 
         return model, tokenizer
 
@@ -218,6 +317,65 @@ class TorchBackend(CartridgeBackend):
         state.device_cache[dev_key] = entry
         return entry
 
+    @staticmethod
+    def _get_v21_layer_device_slices(
+        state: _TorchHookState, layer_idx: int, device: Any
+    ) -> List[Dict[str, Any]]:
+        import torch
+
+        cache_key = (layer_idx, str(device))
+        if cache_key in state.v21_device_cache:
+            return state.v21_device_cache[cache_key]
+
+        specs = state.v21_specs_by_layer.get(layer_idx, [])
+        compiled: List[Dict[str, Any]] = []
+        for sp in specs:
+            item: Dict[str, Any] = {
+                "role": sp.role,
+                "clamp_mode": sp.clamp_mode,
+                "eff_alpha_pos": sp.eff_alpha_pos,
+                "eff_alpha_neg": sp.eff_alpha_neg,
+            }
+            if sp.W_enc_pos_np is not None:
+                item["W_enc_pos"] = torch.from_numpy(sp.W_enc_pos_np).to(
+                    device=device, dtype=torch.float32
+                )
+                item["W_dec_pos_T"] = torch.from_numpy(sp.W_dec_pos_T_np).to(
+                    device=device, dtype=torch.float32
+                )
+                item["b_enc_pos"] = torch.from_numpy(sp.b_enc_pos_np).to(
+                    device=device, dtype=torch.float32
+                )
+                item["theta_eff_pos"] = torch.from_numpy(sp.theta_eff_pos_np).to(
+                    device=device, dtype=torch.float32
+                )
+                item["band_width_pos"] = torch.from_numpy(sp.band_width_pos_np).to(
+                    device=device, dtype=torch.float32
+                )
+                item["target_levels_pos"] = torch.from_numpy(sp.target_levels_pos_np).to(
+                    device=device, dtype=torch.float32
+                )
+            if sp.W_enc_neg_np is not None:
+                item["W_enc_neg"] = torch.from_numpy(sp.W_enc_neg_np).to(
+                    device=device, dtype=torch.float32
+                )
+                item["W_dec_neg_T"] = torch.from_numpy(sp.W_dec_neg_T_np).to(
+                    device=device, dtype=torch.float32
+                )
+                item["b_enc_neg"] = torch.from_numpy(sp.b_enc_neg_np).to(
+                    device=device, dtype=torch.float32
+                )
+                item["theta_neg"] = torch.from_numpy(sp.theta_neg_np).to(
+                    device=device, dtype=torch.float32
+                )
+                item["band_width_neg"] = torch.from_numpy(sp.band_width_neg_np).to(
+                    device=device, dtype=torch.float32
+                )
+            compiled.append(item)
+
+        state.v21_device_cache[cache_key] = compiled
+        return compiled
+
     def attach_cartridge(
         self,
         model: Any,
@@ -234,12 +392,60 @@ class TorchBackend(CartridgeBackend):
 
         self.remove_hooks(model)
 
+        # Validate clamp_mode and 4-bit prohibition for v2.1 cartridges
+        validate_clamp_mode(config.clamp_mode, allow_legacy_v2_0=True)
+        is_v2_1 = (
+            bool(config.layer_slices)
+            or (config.clamp_mode in LEGAL_V2_1_CLAMP_MODES)
+        )
+        if is_v2_1:
+            validate_v2_1_precision(self.precision)
+            validate_v2_1_precision(self._loaded_precision)
+            validate_v2_1_precision(self._loaded_model_path)
+            err_4bit = _inspect_torch_model_4bit(model)
+            if err_4bit is not None:
+                raise ValueError(
+                    f"4-bit quantized model is strictly forbidden for Cartridge v2.1: {err_4bit}"
+                )
+
         layers = get_transformer_layers(model)
         embed = get_embed_tokens(model)
 
         s_coeff = config.style_coeff if style_coeff is None else float(style_coeff)
         c_coeff = config.concept_coeff if concept_coeff is None else float(concept_coeff)
         l_coeff = config.logic_coeff if logic_coeff is None else float(logic_coeff)
+
+        # Build effective v2.1 per-layer slices (including single-slice v2.1 fallback)
+        effective_layer_slices: Dict[int, List[LayerSaeSlice]] = dict(config.layer_slices)
+        if not effective_layer_slices and config.clamp_mode in LEGAL_V2_1_CLAMP_MODES:
+            if config.style_type == "sae_soft_clamp" and config.W_enc_slice is not None:
+                base_tensors: Dict[str, np.ndarray] = {
+                    "W_enc_slice": config.W_enc_slice,
+                    "W_dec_slice": config.W_dec_slice,
+                    "b_enc_slice": config.b_enc_slice,
+                    "theta_slice": config.theta_slice,
+                    "target_levels": config.target_levels,
+                    "feature_indices": (
+                        config.feature_indices
+                        if config.feature_indices is not None
+                        else np.arange(config.W_enc_slice.shape[0], dtype=np.int32)
+                    ),
+                }
+                for l_idx in config.style_layers:
+                    effective_layer_slices[l_idx] = [
+                        LayerSaeSlice.from_slice_tensors(
+                            tensors=base_tensors,
+                            layer=l_idx,
+                            role="style",
+                            clamp_mode=config.clamp_mode,
+                            alpha_pos=config.alpha_pos_by_layer.get(l_idx, 1.0),
+                            alpha_neg=config.alpha_neg_by_layer.get(l_idx, 1.0),
+                            max_delta_ratio=config.max_delta_ratio_by_layer.get(
+                                l_idx, config.max_delta_ratio
+                            ),
+                            skip_prefix_positions=config.skip_prefix_positions,
+                        )
+                    ]
 
         merged_special: Set[int] = set(config.special_token_ids)
         merged_special.update(get_special_token_ids(tokenizer, extra_special_ids=special_token_ids))
@@ -252,7 +458,7 @@ class TorchBackend(CartridgeBackend):
                 active_concept_np = match_lexical_concept_vector(prompt_text, config.keyword_patches)
 
         slice_np: Dict[str, np.ndarray] = {}
-        if config.style_type == "sae_soft_clamp" and config.W_enc_slice is not None:
+        if not is_v2_1 and config.style_type == "sae_soft_clamp" and config.W_enc_slice is not None:
             slice_np = {
                 "W_enc_slice": np.ascontiguousarray(config.W_enc_slice, dtype=np.float32),
                 "W_dec_slice": np.ascontiguousarray(config.W_dec_slice, dtype=np.float32),
@@ -264,6 +470,73 @@ class TorchBackend(CartridgeBackend):
         logic_np = None
         if config.logic_prompt is not None and l_coeff > 0.0:
             logic_np = np.ascontiguousarray(config.logic_prompt * float(l_coeff), dtype=np.float32)
+
+        # Build v2.1 slice specs per layer
+        v21_specs_by_layer: Dict[int, List[_TorchSliceSpec]] = {}
+        v21_max_ratio_by_layer: Dict[int, float] = {}
+        for l_idx, slices_l in effective_layer_slices.items():
+            spec_list: List[_TorchSliceSpec] = []
+            for sl in slices_l:
+                valid_sl_mode = validate_clamp_mode(sl.clamp_mode, allow_legacy_v2_0=False)
+                if sl.role in ("style", "thought"):
+                    if s_coeff <= 0.0:
+                        continue
+                    eff_alpha_pos = float(s_coeff) * float(
+                        config.alpha_pos_by_layer.get(l_idx, sl.alpha_pos)
+                    )
+                    eff_alpha_neg = float(config.alpha_neg_by_layer.get(l_idx, sl.alpha_neg))
+                else:
+                    eff_alpha_pos = float(config.alpha_pos_by_layer.get(l_idx, sl.alpha_pos))
+                    eff_alpha_neg = float(config.alpha_neg_by_layer.get(l_idx, sl.alpha_neg))
+
+                has_pos = sl.W_enc_pos.shape[0] > 0 and eff_alpha_pos > 0.0
+                has_neg = sl.W_enc_neg.shape[0] > 0 and eff_alpha_neg > 0.0
+                if not has_pos and not has_neg:
+                    continue
+
+                if sl.sensitivity_G_pos is not None and config.warmth_state_s != 0.0:
+                    theta_eff_np = np.ascontiguousarray(
+                        sl.theta_pos - float(config.warmth_state_s) * sl.sensitivity_G_pos,
+                        dtype=np.float32,
+                    )
+                else:
+                    theta_eff_np = np.ascontiguousarray(sl.theta_pos, dtype=np.float32)
+
+                sp = _TorchSliceSpec(
+                    role=sl.role,
+                    clamp_mode=valid_sl_mode,
+                    eff_alpha_pos=eff_alpha_pos,
+                    eff_alpha_neg=eff_alpha_neg,
+                )
+                if has_pos:
+                    sp.W_enc_pos_np = np.ascontiguousarray(sl.W_enc_pos, dtype=np.float32)
+                    sp.W_dec_pos_T_np = np.ascontiguousarray(sl.W_dec_pos.T, dtype=np.float32)
+                    sp.b_enc_pos_np = np.ascontiguousarray(sl.b_enc_pos, dtype=np.float32)
+                    sp.theta_eff_pos_np = theta_eff_np
+                    sp.band_width_pos_np = np.ascontiguousarray(sl.band_width_pos, dtype=np.float32)
+                    sp.target_levels_pos_np = np.ascontiguousarray(
+                        sl.target_levels_pos, dtype=np.float32
+                    )
+                if has_neg:
+                    sp.W_enc_neg_np = np.ascontiguousarray(sl.W_enc_neg, dtype=np.float32)
+                    sp.W_dec_neg_T_np = np.ascontiguousarray(sl.W_dec_neg.T, dtype=np.float32)
+                    sp.b_enc_neg_np = np.ascontiguousarray(sl.b_enc_neg, dtype=np.float32)
+                    sp.theta_neg_np = np.ascontiguousarray(sl.theta_neg, dtype=np.float32)
+                    sp.band_width_neg_np = np.ascontiguousarray(sl.band_width_neg, dtype=np.float32)
+                spec_list.append(sp)
+
+            if spec_list:
+                v21_specs_by_layer[l_idx] = spec_list
+                sl_max_ratio = next(
+                    (sl.max_delta_ratio for sl in slices_l if sl.max_delta_ratio is not None),
+                    None,
+                )
+                v21_max_ratio_by_layer[l_idx] = float(
+                    config.max_delta_ratio_by_layer.get(
+                        l_idx,
+                        sl_max_ratio if sl_max_ratio is not None else config.max_delta_ratio,
+                    )
+                )
 
         state = _TorchHookState(
             style_type=config.style_type,
@@ -277,6 +550,10 @@ class TorchBackend(CartridgeBackend):
             beta=float(config.beta),
             max_delta_ratio=float(config.max_delta_ratio),
             clamp_prefill_mode=config.clamp_prefill_mode,
+            is_v2_1=is_v2_1,
+            skip_prefix_positions=int(config.skip_prefix_positions),
+            v21_specs_by_layer=v21_specs_by_layer,
+            v21_max_ratio_by_layer=v21_max_ratio_by_layer,
             concept_mode=config.concept_mode,
             concept_coeff=c_coeff,
             active_concept_np=active_concept_np,
@@ -288,7 +565,7 @@ class TorchBackend(CartridgeBackend):
             special_ids_sorted=sorted(merged_special),
         )
 
-        # 1. Register embedding forward hook (Logic prefix replacement + special-token clamp mask)
+        # 1. Register embedding forward hook (Logic prefix replacement + special-token / sink clamp mask)
         def embed_hook(module: Any, args: Tuple[Any, ...], output: Any) -> Any:
             if not args or not isinstance(args[0], torch.Tensor):
                 return output
@@ -347,6 +624,12 @@ class TorchBackend(CartridgeBackend):
                 mask = mask.clone()
                 mask[:, :num_soft_replaced, :] = 0.0
 
+            # v2.1 Attention Sink protection: mask positions < skip_prefix_positions when seq_len > 2
+            if state.is_v2_1 and state.skip_prefix_positions > 0 and seq_len > 2:
+                n_skip = min(state.skip_prefix_positions, seq_len)
+                mask = mask.clone()
+                mask[:, :n_skip, :] = 0.0
+
             if state.clamp_prefill_mode == "decode_or_last" and seq_len > 1:
                 mask = mask.clone()
                 mask[:, :-1, :] = 0.0
@@ -359,15 +642,17 @@ class TorchBackend(CartridgeBackend):
         # 2. Register unified layer forward hooks on target layers
         style_set = set(config.style_layers)
         concept_set = set(config.concept_layers)
+        slice_set = set(v21_specs_by_layer.keys())
         target_indices = sorted(
-            idx for idx in (style_set | concept_set) if 0 <= idx < len(layers)
+            idx for idx in (style_set | concept_set | slice_set) if 0 <= idx < len(layers)
         )
 
         for idx in target_indices:
             is_style = idx in style_set
             is_concept = idx in concept_set
+            has_v21 = idx in slice_set
 
-            def _make_layer_hook(do_style: bool, do_concept: bool) -> Any:
+            def _make_layer_hook(layer_idx: int, do_style: bool, do_concept: bool, do_v21: bool) -> Any:
                 def layer_hook(module: Any, args: Tuple[Any, ...], output: Any) -> Any:
                     is_tuple = isinstance(output, tuple)
                     h = output[0] if is_tuple else output
@@ -380,7 +665,102 @@ class TorchBackend(CartridgeBackend):
                     else:
                         mask_eff = mask.to(device=h.device, dtype=torch.float32)
 
-                    if do_style and state.style_coeff > 0.0:
+                    if do_v21:
+                        v21_slices = self._get_v21_layer_device_slices(state, layer_idx, h.device)
+                        if v21_slices:
+                            x_f32 = h.to(torch.float32)
+                            delta_x_raw: Optional[Any] = None
+
+                            for sl in v21_slices:
+                                if "W_enc_pos" in sl and sl["eff_alpha_pos"] > 0.0:
+                                    pre_pos = F.linear(x_f32, sl["W_enc_pos"], sl["b_enc_pos"])
+                                    theta_eff = sl["theta_eff_pos"]
+                                    f_pos = F.relu(pre_pos) * (pre_pos > theta_eff).to(torch.float32)
+                                    active_pos = f_pos > 0.0
+                                    boost = sl["eff_alpha_pos"] * sl["target_levels_pos"]
+
+                                    if sl["clamp_mode"] == "group_a_active_only":
+                                        delta_f_pos = torch.where(
+                                            active_pos, boost, torch.zeros_like(pre_pos)
+                                        )
+                                    else:
+                                        bw = torch.clamp(sl["band_width_pos"], min=1e-6)
+                                        in_band = (
+                                            (~active_pos)
+                                            & (pre_pos >= (theta_eff - bw))
+                                            & (pre_pos <= theta_eff)
+                                        )
+                                        band_pos = torch.clamp(
+                                            (pre_pos - (theta_eff - bw)) / bw, 0.0, 1.0
+                                        )
+                                        soft_floor = boost * (0.25 + 0.75 * band_pos)
+                                        delta_f_pos = torch.where(
+                                            active_pos,
+                                            boost,
+                                            torch.where(
+                                                in_band, soft_floor, torch.zeros_like(pre_pos)
+                                            ),
+                                        )
+
+                                    d_pos = (delta_f_pos * mask_eff) @ sl["W_dec_pos_T"]
+                                    delta_x_raw = (
+                                        d_pos if delta_x_raw is None else (delta_x_raw + d_pos)
+                                    )
+
+                                if "W_enc_neg" in sl and sl["eff_alpha_neg"] > 0.0:
+                                    pre_neg = F.linear(x_f32, sl["W_enc_neg"], sl["b_enc_neg"])
+                                    theta_neg = sl["theta_neg"]
+                                    f_neg = F.relu(pre_neg) * (pre_neg > theta_neg).to(torch.float32)
+                                    active_neg = f_neg > 0.0
+                                    eff_a_neg = sl["eff_alpha_neg"]
+
+                                    if eff_a_neg <= 1.0:
+                                        delta_f_neg = torch.where(
+                                            active_neg,
+                                            -eff_a_neg * f_neg,
+                                            torch.zeros_like(pre_neg),
+                                        )
+                                    else:
+                                        bw_neg = torch.clamp(sl["band_width_neg"], min=1e-6)
+                                        in_band_neg = (
+                                            (~active_neg)
+                                            & (pre_neg >= (theta_neg - bw_neg))
+                                            & (pre_neg <= theta_neg)
+                                        )
+                                        band_coef = min(eff_a_neg - 1.0, 1.0)
+                                        band_atten = -band_coef * F.relu(pre_neg)
+                                        delta_f_neg = torch.where(
+                                            active_neg,
+                                            -1.0 * f_neg,
+                                            torch.where(
+                                                in_band_neg,
+                                                band_atten,
+                                                torch.zeros_like(pre_neg),
+                                            ),
+                                        )
+
+                                    d_neg = (delta_f_neg * mask_eff) @ sl["W_dec_neg_T"]
+                                    delta_x_raw = (
+                                        d_neg if delta_x_raw is None else (delta_x_raw + d_neg)
+                                    )
+
+                            if delta_x_raw is not None:
+                                layer_max_ratio = state.v21_max_ratio_by_layer.get(
+                                    layer_idx, state.max_delta_ratio
+                                )
+                                norm_x = torch.linalg.vector_norm(
+                                    x_f32, ord=2, dim=-1, keepdim=True
+                                )
+                                norm_dx = torch.linalg.vector_norm(
+                                    delta_x_raw, ord=2, dim=-1, keepdim=True
+                                )
+                                scale = torch.where(
+                                    norm_dx > layer_max_ratio * norm_x,
+                                    (layer_max_ratio * norm_x) / torch.clamp(norm_dx, min=1e-12),
+                                    torch.ones_like(norm_dx),
+                                )
+                                h = h + (delta_x_raw * scale).to(orig_dtype)
+                    elif not state.is_v2_1 and do_style and state.style_coeff > 0.0:
                         if state.style_type == "repe_vector" and "style_vec" in dev_tensors:
                             h = h + (state.style_coeff * dev_tensors["style_vec"]).to(orig_dtype)
                         elif state.style_type == "sae_soft_clamp" and "W_enc_slice" in dev_tensors:
@@ -417,7 +797,9 @@ class TorchBackend(CartridgeBackend):
 
                 return layer_hook
 
-            handle = layers[idx].register_forward_hook(_make_layer_hook(is_style, is_concept))
+            handle = layers[idx].register_forward_hook(
+                _make_layer_hook(idx, is_style, is_concept, has_v21)
+            )
             self._hook_handles.append(handle)
 
     def remove_hooks(self, model: Optional[Any] = None) -> None:

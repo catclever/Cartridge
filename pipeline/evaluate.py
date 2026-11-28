@@ -43,6 +43,7 @@ from datetime import datetime, timezone
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -56,8 +57,10 @@ if not __package__:
 from pipeline.backends import (
     CartridgeBackend,
     CartridgeRuntimeConfig,
+    get_special_token_ids,
     load_cartridge_bundle,
 )
+from pipeline.backends.base import LEGAL_V2_1_CLAMP_MODES
 from pipeline.libs.config_loader import is_placeholder_secret, load_pipeline_config
 from pipeline.libs.llm_client import LLMClient
 from play import CartridgePlayer
@@ -907,13 +910,150 @@ def run_pairwise_blind_judge(
         return pool.submit(asyncio.run, coro).result()
 
 
+def _sequence_token_nll_np(
+    backend: CartridgeBackend,
+    model: Any,
+    token_ids: Sequence[int],
+) -> Any:
+    """Compute per-target-token NLL array `[len(token_ids) - 1]` symmetrically on MLX or Torch."""
+    import numpy as np
+
+    if backend.name == "mlx":
+        import mlx.core as mx
+
+        input_arr = mx.array([list(token_ids)], dtype=mx.int32)
+        out = model(input_arr)
+        logits = out.logits if hasattr(out, "logits") else out
+        logits_f32 = logits[0, :-1, :].astype(mx.float32)
+        log_probs = logits_f32 - mx.logsumexp(logits_f32, axis=-1, keepdims=True)
+        targets_mx = mx.array(list(token_ids[1:]), dtype=mx.int32)
+        nll = -mx.take_along_axis(log_probs, targets_mx[:, None], axis=-1)[:, 0]
+        mx.eval(nll)
+        return np.array(nll, dtype=np.float64)
+
+    import torch
+    import torch.nn.functional as F
+
+    if hasattr(backend, "_infer_model_device"):
+        dev = backend._infer_model_device(model)
+    elif hasattr(model, "device"):
+        dev = model.device
+    else:
+        try:
+            dev = next(model.parameters()).device
+        except StopIteration:
+            dev = torch.device("cpu")
+
+    with torch.no_grad():
+        input_ids = torch.tensor([list(token_ids)], dtype=torch.long, device=dev)
+        try:
+            out = model(input_ids=input_ids)
+        except TypeError:
+            out = model(input_ids)
+        logits = out.logits if hasattr(out, "logits") else out
+        logits_f32 = logits[0, :-1, :].to(torch.float32)
+        targets_pt = torch.tensor(list(token_ids[1:]), dtype=torch.long, device=logits_f32.device)
+        nll = F.cross_entropy(logits_f32, targets_pt, reduction="none")
+        return nll.detach().cpu().numpy().astype(np.float64)
+
+
+def compute_perplexity_gate(
+    backend: CartridgeBackend,
+    model: Any,
+    tokenizer: Any,
+    texts: Sequence[str],
+    cartridge: Optional[CartridgeRuntimeConfig] = None,
+    style_coeff: Optional[float] = None,
+    max_ppl_ratio: float = 1.25,
+) -> Dict[str, Any]:
+    """
+    Compute clean vs. steered token-level Cross-Entropy / Perplexity across `texts`
+    (masking positions `< 2` and `special_token_ids`) symmetrically on `MLXBackend` and `TorchBackend`.
+
+    Returns:
+        `{"clean_ppl": float, "steered_ppl": float, "ppl_ratio": float, "passed_gate": bool, "valid_tokens": int}`
+    """
+    import numpy as np
+
+    special_ids = get_special_token_ids(tokenizer)
+    clean_nll_sum = 0.0
+    steered_nll_sum = 0.0
+    valid_tokens = 0
+
+    for text in texts:
+        token_ids = list(tokenizer.encode(text))
+        if len(token_ids) < 3:
+            continue
+
+        valid_mask = np.array(
+            [(t >= 2 and token_ids[t] not in special_ids) for t in range(1, len(token_ids))],
+            dtype=bool,
+        )
+        n_valid = int(np.sum(valid_mask))
+        if n_valid == 0:
+            continue
+
+        clean_nll = _sequence_token_nll_np(backend, model, token_ids)
+        clean_nll_sum += float(np.sum(clean_nll[valid_mask]))
+        valid_tokens += n_valid
+
+        if cartridge is not None:
+            try:
+                backend.attach_cartridge(
+                    model=model,
+                    config=cartridge,
+                    tokenizer=tokenizer,
+                    prompt_text=text,
+                    style_coeff=style_coeff,
+                )
+                steered_nll = _sequence_token_nll_np(backend, model, token_ids)
+                steered_nll_sum += float(np.sum(steered_nll[valid_mask]))
+            finally:
+                backend.remove_hooks(model)
+
+    if valid_tokens == 0:
+        return {
+            "clean_ppl": 1.0,
+            "steered_ppl": 1.0,
+            "ppl_ratio": 1.0,
+            "passed_gate": True,
+            "valid_tokens": 0,
+        }
+
+    clean_ppl = float(math.exp(min(clean_nll_sum / float(valid_tokens), 50.0)))
+    if cartridge is None:
+        steered_ppl = clean_ppl
+    else:
+        steered_ppl = float(math.exp(min(steered_nll_sum / float(valid_tokens), 50.0)))
+    ppl_ratio = float(steered_ppl / max(clean_ppl, 1e-12))
+    return {
+        "clean_ppl": clean_ppl,
+        "steered_ppl": steered_ppl,
+        "ppl_ratio": ppl_ratio,
+        "passed_gate": bool(ppl_ratio <= float(max_ppl_ratio)),
+        "valid_tokens": int(valid_tokens),
+    }
+
+
 def _is_v2_cartridge(cfg: CartridgeRuntimeConfig) -> bool:
-    return cfg.version.startswith("2") or cfg.style_type == "sae_soft_clamp"
+    return (
+        cfg.version.startswith("2")
+        or cfg.style_type == "sae_soft_clamp"
+        or bool(cfg.layer_slices)
+        or (cfg.clamp_mode in LEGAL_V2_1_CLAMP_MODES)
+    )
 
 
 def _describe_architecture(cfg: Optional[CartridgeRuntimeConfig]) -> str:
     if cfg is None:
         return "Base Model (Unsteered)"
+    if cfg.layer_slices or cfg.clamp_mode in LEGAL_V2_1_CLAMP_MODES:
+        parts = ["v2.1", "SAE Threshold-Band"]
+        if cfg.concept_mode == "lexical_match_only":
+            parts.append("Lexical Concept")
+        if cfg.logic_prompt is not None:
+            parts.append("KL Prefix")
+        return " + ".join(parts)
     if _is_v2_cartridge(cfg):
         parts = ["v2.0", "SAE Slice"]
         if cfg.concept_mode == "lexical_match_only":

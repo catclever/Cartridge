@@ -2,9 +2,10 @@
 Unified Dual-Backend Interactive Cartridge Player (`play.py`).
 
 Supports both Apple Silicon MLX (`mlx`) and PyTorch/CUDA/MPS/CPU (`torch`) backends via
-`pipeline.backends`, and runs both legacy v1 (`repe_vector` + `global_vector`) and v2.0
-(`sae_soft_clamp` Residual-Preserving Soft Clamping + `lexical_match_only` + `logic_prompt`)
-cartridges from a single unified `CartridgePlayer` interface.
+`pipeline.backends`, and runs legacy v1 (`repe_vector` + `global_vector`), v2.0
+(`sae_soft_clamp` + `lexical_match_only` + `logic_prompt`), and v2.1 (Mother-Furnace
+multi-layer bidirectional `group_b_threshold_band` / `group_a_active_only` with per-layer
+envelopes and attention-sink protection) cartridges from a single `CartridgePlayer` interface.
 """
 
 import argparse
@@ -28,6 +29,10 @@ from pipeline.backends import (
     load_cartridge_bundle,
     parse_layers,
     resolve_model_path,
+)
+from pipeline.backends.base import (
+    LEGAL_V2_1_CLAMP_MODES,
+    validate_v2_1_precision,
 )
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -128,7 +133,8 @@ def find_model_from_cache(
 ) -> Optional[str]:
     """
     Locate a model from a local path or HuggingFace Hub cache directories
-    (`/Users/kael/workbench/HF/hub`, `$HF_HUB_CACHE`, `~/.cache/huggingface/hub`).
+    (`/Users/kael/Library/XDG/data/ai-models/HF/hub`, `/Users/kael/workbench/HF/hub`,
+     `$HF_HUB_CACHE`, `~/.cache/huggingface/hub`).
     """
     if not model_name_or_path:
         return None
@@ -152,6 +158,8 @@ def find_model_from_cache(
             roots.append(os.path.join(os.path.expanduser(hf_home), "hub"))
         roots.extend(
             [
+                "/Users/kael/Library/XDG/data/ai-models/HF/hub",
+                "/Users/kael/Library/XDG/data/ai-models/HF",
                 "/Users/kael/workbench/HF/hub",
                 os.path.expanduser("~/.cache/huggingface/hub"),
             ]
@@ -242,13 +250,73 @@ def infer_model_path_from_cartridge(
     return find_model_from_cache(base_model, search_roots=search_roots, quiet=quiet)
 
 
+def _is_v2_1_cartridge(cfg: CartridgeRuntimeConfig) -> bool:
+    return (cfg.clamp_mode in LEGAL_V2_1_CLAMP_MODES) or any(
+        sl.clamp_mode in LEGAL_V2_1_CLAMP_MODES
+        for slices in cfg.layer_slices.values()
+        for sl in slices
+    )
+
+
+def _manifest_is_v2_1(manifest: Dict[str, Any]) -> bool:
+    style = manifest.get("style") if isinstance(manifest.get("style"), dict) else {}
+    cog = manifest.get("cognition") if isinstance(manifest.get("cognition"), dict) else {}
+    logic = manifest.get("logic") if isinstance(manifest.get("logic"), dict) else {}
+    if isinstance(style.get("files"), dict) and style["files"]:
+        return True
+    if str(style.get("clamp_mode", "")).strip().lower() in LEGAL_V2_1_CLAMP_MODES:
+        return True
+    if cog and ("files" in cog or "file" in cog):
+        return True
+    if isinstance(logic.get("files"), dict) and logic["files"]:
+        return True
+    if str(logic.get("clamp_mode", "")).strip().lower() in LEGAL_V2_1_CLAMP_MODES:
+        return True
+    return False
+
+
+def _check_loaded_model_not_4bit(model: Any) -> None:
+    if model is None:
+        return
+    if getattr(model, "is_loaded_in_4bit", False):
+        raise ValueError("4-bit quantized model is strictly forbidden for Cartridge v2.1!")
+    for cfg_attr in ("config", "args"):
+        cfg_obj = getattr(model, cfg_attr, None)
+        if cfg_obj is None:
+            continue
+        if isinstance(cfg_obj, dict):
+            q_info = cfg_obj.get("quantization") or cfg_obj.get("quantization_config")
+            if isinstance(q_info, dict) and (q_info.get("bits") == 4 or q_info.get("load_in_4bit")):
+                raise ValueError("4-bit quantized model is strictly forbidden for Cartridge v2.1!")
+        else:
+            q_info = getattr(cfg_obj, "quantization", None) or getattr(
+                cfg_obj, "quantization_config", None
+            )
+            if isinstance(q_info, dict) and (q_info.get("bits") == 4 or q_info.get("load_in_4bit")):
+                raise ValueError("4-bit quantized model is strictly forbidden for Cartridge v2.1!")
+            if getattr(q_info, "load_in_4bit", False) or getattr(q_info, "bits", None) == 4:
+                raise ValueError("4-bit quantized model is strictly forbidden for Cartridge v2.1!")
+    if hasattr(model, "modules") and callable(model.modules):
+        try:
+            for mod in model.modules():
+                if getattr(mod, "bits", None) == 4 or "4bit" in type(mod).__name__.lower():
+                    raise ValueError(
+                        f"4-bit quantized layer ({type(mod).__name__}) is strictly forbidden for Cartridge v2.1!"
+                    )
+        except ValueError:
+            raise
+        except Exception:
+            pass
+
+
 class CartridgePlayer:
     """
     Unified Dual-Backend (`auto | mlx | torch`) Cartridge Runtime Player.
 
     Supports both programmatic generation (`player.generate(...)`) and interactive terminal
-    sessions (`player.chat_loop()`), cleanly handling Cartridge v1 (`repe_vector`) and
-    Cartridge v2.0 (`sae_soft_clamp` + `lexical_match_only` + `logic_prompt`).
+    sessions (`player.chat_loop()`), cleanly handling Cartridge v1 (`repe_vector`),
+    v2.0 (`sae_soft_clamp` + `lexical_match_only` + `logic_prompt`), and v2.1 (Mother-Furnace
+    multi-layer bidirectional threshold-band clamping).
     """
 
     def __init__(
@@ -289,21 +357,31 @@ class CartridgePlayer:
                 backend_kwargs["device_map"] = device_map
             self.backend = create_backend(backend, precision=precision, **backend_kwargs)
 
-        # Resolve model_path if omitted and inferable from cartridge manifest
+        # Resolve model_path and detect v2.1 constraints prior to loading weights
         base_model_hint = ""
+        precheck_v2_1 = False
         if isinstance(cartridge, CartridgeRuntimeConfig):
             base_model_hint = cartridge.base_model
+            precheck_v2_1 = _is_v2_1_cartridge(cartridge)
         elif isinstance(cartridge, str) and os.path.isfile(os.path.join(cartridge, "manifest.json")):
             try:
                 with open(os.path.join(cartridge, "manifest.json"), "r", encoding="utf-8") as f:
-                    base_model_hint = str(json.load(f).get("base_model", ""))
+                    raw_manifest = json.load(f)
+                base_model_hint = str(raw_manifest.get("base_model", ""))
+                precheck_v2_1 = _manifest_is_v2_1(raw_manifest)
             except Exception:
                 base_model_hint = ""
+
+        if precheck_v2_1:
+            validate_v2_1_precision(self.precision)
 
         if model is not None and tokenizer is not None:
             self.model = model
             self.tokenizer = tokenizer
             self.model_path = model_path or base_model_hint or "in-memory-model"
+            if precheck_v2_1:
+                validate_v2_1_precision(self.model_path)
+                _check_loaded_model_not_4bit(self.model)
         else:
             resolved_path = model_path
             if not resolved_path and isinstance(cartridge, str):
@@ -320,6 +398,9 @@ class CartridgePlayer:
             cached = find_model_from_cache(resolved_path, quiet=True)
             self.model_path = cached if cached is not None else resolved_path
 
+            if precheck_v2_1:
+                validate_v2_1_precision(self.model_path)
+
             if not self.quiet:
                 print(
                     f"{Colors.BLUE}Loading Base Model [{self.backend.name.upper()} | precision={self.precision}]: "
@@ -329,6 +410,7 @@ class CartridgePlayer:
             self.model, self.tokenizer = self.backend.load_model_and_tokenizer(
                 self.model_path,
                 auto_download=auto_download,
+                precision=self.precision,
             )
 
         self.is_instruct = self._configure_instruct_and_template(
@@ -403,8 +485,11 @@ class CartridgePlayer:
     def is_v2_cartridge(self) -> bool:
         if self.cartridge is None:
             return True
-        return self.cartridge.version.startswith("2") or (
-            self.cartridge.style_type == "sae_soft_clamp"
+        return (
+            self.cartridge.version.startswith("2")
+            or (self.cartridge.style_type == "sae_soft_clamp")
+            or bool(self.cartridge.layer_slices)
+            or (self.cartridge.clamp_mode in LEGAL_V2_1_CLAMP_MODES)
         )
 
     def load_cartridge(
@@ -412,11 +497,17 @@ class CartridgePlayer:
         cartridge_or_dir: Union[str, CartridgeRuntimeConfig],
         use_cartridge_defaults: bool = True,
     ) -> CartridgeRuntimeConfig:
-        """Load a v1 or v2.0 Cartridge directory (or bind an in-memory `CartridgeRuntimeConfig`)."""
+        """Load a v1, v2.0, or v2.1 Cartridge directory (or bind an in-memory `CartridgeRuntimeConfig`)."""
         if isinstance(cartridge_or_dir, CartridgeRuntimeConfig):
             cfg = cartridge_or_dir
         else:
             cfg = load_cartridge_bundle(cartridge_or_dir)
+
+        if _is_v2_1_cartridge(cfg):
+            validate_v2_1_precision(self.precision)
+            if self.model_path and self.model_path != "in-memory-model":
+                validate_v2_1_precision(self.model_path)
+            _check_loaded_model_not_4bit(self.model)
 
         # Warn gently if cartridge base_model clearly mismatches loaded model_path
         if (
@@ -456,7 +547,7 @@ class CartridgePlayer:
                 else float(cfg.logic_coeff)
             )
 
-        # Default to smooth full-response output on v2.0 (Soft Clamping prevents repetition collapse)
+        # Default to smooth full-response output on v2.0/v2.1 (prevents repetition collapse)
         if not self._step_mode_user_toggled:
             self.step_mode = False
 
@@ -476,12 +567,29 @@ class CartridgePlayer:
             f"  - Base Model Target : {c.base_model or 'unspecified'}",
         ]
 
-        if c.style_type == "sae_soft_clamp" and c.W_enc_slice is not None:
+        if c.layer_slices:
+            slot_descs: List[str] = []
+            for l_idx in sorted(c.layer_slices.keys()):
+                for sl in c.layer_slices[l_idx]:
+                    a_pos = c.alpha_pos_by_layer.get(l_idx, sl.alpha_pos)
+                    a_neg = c.alpha_neg_by_layer.get(l_idx, sl.alpha_neg)
+                    max_r = c.max_delta_ratio_by_layer.get(
+                        l_idx, sl.max_delta_ratio if sl.max_delta_ratio is not None else c.max_delta_ratio
+                    )
+                    slot_descs.append(
+                        f"L{l_idx}({sl.role}:+{len(sl.pos_indices)}/-{len(sl.neg_indices)}, "
+                        f"{sl.clamp_mode}, a+={a_pos}, a-={a_neg}, cap={max_r})"
+                    )
+            lines.append(
+                f"  - v2.1 SAE Slices   : {'; '.join(slot_descs)} "
+                f"[style_coeff={self.style_coeff}, skip_prefix={c.skip_prefix_positions}]"
+            )
+        elif c.style_type == "sae_soft_clamp" and c.W_enc_slice is not None:
             m_feats = int(c.W_enc_slice.shape[0])
             lines.append(
                 f"  - Style Steering    : sae_soft_clamp ({m_feats} SAE features @ layers {self.style_layers}, "
                 f"alpha={self.style_coeff}, beta={c.beta}, max_delta_ratio={c.max_delta_ratio}, "
-                f"prefill={c.clamp_prefill_mode})"
+                f"prefill={c.clamp_prefill_mode}, mode={c.clamp_mode})"
             )
         elif c.style_type == "repe_vector":
             lines.append(
@@ -525,12 +633,20 @@ class CartridgePlayer:
                     messages,
                     tokenize=False,
                     add_generation_prompt=True,
+                    enable_thinking=False,
                 )
             except TypeError:
-                return self.tokenizer.apply_chat_template(
-                    messages,
-                    tokenize=False,
-                )
+                try:
+                    return self.tokenizer.apply_chat_template(
+                        messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                except TypeError:
+                    return self.tokenizer.apply_chat_template(
+                        messages,
+                        tokenize=False,
+                    )
         # Fallback if `--instruct true` was forced on a tokenizer without `chat_template`
         rendered = "".join(
             f"{m.get('role', 'user').title()}: {m.get('content', '')}\n" for m in messages
@@ -540,6 +656,11 @@ class CartridgePlayer:
     def _build_effective_cartridge(self, concept_text: Optional[str]) -> Optional[CartridgeRuntimeConfig]:
         if self.cartridge is None:
             return None
+
+        # Preserve multi-layer v2.1 layer_slices & per-layer envelopes intact
+        layer_slices_copy = {
+            l_idx: list(slices) for l_idx, slices in self.cartridge.layer_slices.items()
+        }
 
         if self.cartridge.concept_mode == "lexical_match_only":
             matched_patches = (
@@ -556,12 +677,14 @@ class CartridgePlayer:
                 style_layers=list(self.style_layers),
                 concept_layers=list(self.concept_layers),
                 keyword_patches=matched_patches,
+                layer_slices=layer_slices_copy,
             )
 
         return replace(
             self.cartridge,
             style_layers=list(self.style_layers),
             concept_layers=list(self.concept_layers),
+            layer_slices=layer_slices_copy,
         )
 
     def generate(
@@ -642,7 +765,7 @@ class CartridgePlayer:
         self.backend.remove_hooks(self.model)
 
     def chat_loop(self) -> None:
-        """Interactive terminal REPL supporting dynamic steering controls and v1/v2 inspection."""
+        """Interactive terminal REPL supporting dynamic steering controls and v1/v2/v2.1 inspection."""
         ver_str = f"v{self.cartridge.version}" if self.cartridge is not None else "Base"
         print(
             f"\n{Colors.BOLD}--- Cartridge Player Ready [{self.backend.name.upper()} | {ver_str}] ---{Colors.ENDC}"
@@ -772,19 +895,6 @@ class CartridgePlayer:
                 clean_response = resp.strip("\r\n")
                 print("\r" + " " * 64 + "\r", end="")
 
-                # [ARCHITECTURE NOTE - v2 Soft Clamping vs v1 Repetition-Collapse Truncation]
-                # 1. Why v1 needed manual line truncation: Legacy v1 (`repe_vector`) added a dense
-                #    style vector `s_coeff * v_style` unconditionally at every token step, even when
-                #    style features were already saturated or on special control tokens (`<|im_end|>`),
-                #    causing activation norm blow-up and severe line-by-line repetition collapse.
-                # 2. How v2 resolves it: Cartridge v2.0 (`sae_soft_clamp`) applies residual-preserving
-                #    SAE Soft Clamping `delta_f = alpha * softplus(beta * (c - f)) / beta` (which
-                #    decays smoothly to 0 once feature activation `f >= c`), masks special control
-                #    tokens to exact 0.0, and enforces `||delta_x||_2 <= max_delta_ratio * ||x||_2`.
-                # 3. Runtime policy: `v2.0` outputs the full smooth response directly by default without
-                #    forced duplicate-line truncation. The `line_clean == prev_line` break is kept only
-                #    as a safeguard for legacy `v1` (`repe_vector`) cartridges, while `/step` remains
-                #    available as an opt-in interactive reading mode.
                 is_legacy_v1_repe = (
                     self.cartridge is not None and not self.is_v2_cartridge()
                 )
@@ -846,7 +956,7 @@ def build_arg_parser(default_backend: str = "auto") -> argparse.ArgumentParser:
         type=str,
         choices=["auto", "bf16", "fp16", "8bit", "4bit"],
         default="auto",
-        help="Model loading precision (used primarily by PyTorch/CUDA backend)",
+        help="Model loading precision (used by PyTorch/CUDA and MLX 8bit in-memory quantization)",
     )
     parser.add_argument(
         "--model_path",

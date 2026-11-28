@@ -5,19 +5,24 @@ Supports off-the-shelf pretrained SAEs with ZERO dependency on `sae_lens`:
   1. Official `Qwen-Scope` `.pt` dictionaries (`layer{L}.sae.pt`, `Qwen/SAE-Res-*`):
      Keys `W_enc [d_sae, d_model]`, `W_dec [d_model, d_sae]`, `b_enc [d_sae]`, `b_dec [d_model]`,
      `sae_type="topk"` with `top_k` auto-inferred from `L0_(\\d+)` / `topk(\\d+)` (default 50).
-  2. `Gemma Scope` / generic `.safetensors` and `.npz` checkpoints:
-     Automatically normalizes transposed weights (`W_enc [d_model, d_sae]` -> `[d_sae, d_model]`,
-     `W_dec [d_sae, d_model]` -> `[d_model, d_sae]`) and JumpReLU `threshold` / `theta`.
-  3. Exact offline sub-dictionary slicing (`slice_subdictionary`) with unit-norm decoder columns
-     and `-W_enc_slice @ b_dec` folded directly into `b_enc_slice` for zero centering overhead at runtime.
+  2. `Gemma Scope` / `PP-MSAE` / generic `.safetensors` and `.npz` checkpoints:
+     Automatically parses companion `_config.json` / `.safetensors` header metadata for
+     `apply_b_dec_to_input`, `d_content`, `d_coarse`, `level`, and `theta_solidified`,
+     normalizes transposed weights (`W_enc [d_model, d_sae]` -> `[d_sae, d_model]`,
+     `W_dec [d_sae, d_model]` -> `[d_model, d_sae]`), and JumpReLU `threshold` / `theta`.
+  3. Exact offline single-polarity (`slice_subdictionary`) & bidirectional (`slice_bidirectional_subdictionary`)
+     sub-dictionary slicing with unit-norm decoder columns, conditional `-W_enc_slice @ b_dec` centering fold,
+     and strict `PP-MSAE B_delta` guard for Cognition/Logic/Worldview slices.
 """
 
+import json
 import logging
 import os
 import re
-from typing import Any, Dict, Iterator, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+from safetensors import safe_open
 from safetensors.numpy import load_file as load_safetensors_numpy
 from safetensors.numpy import save_file as save_safetensors_numpy
 
@@ -34,6 +39,20 @@ REQUIRED_SLICE_KEYS = (
     "feature_indices",
 )
 
+_INTEGER_SLICE_KEYS = frozenset({"feature_indices", "pos_indices", "neg_indices"})
+
+_SAE_DIR_CONFIG_KEYS = frozenset(
+    {
+        "d_sae",
+        "apply_b_dec_to_input",
+        "k_total",
+        "theta_solidified",
+        "d_content",
+        "d_coarse",
+        "top_k",
+    }
+)
+
 
 def infer_top_k_from_path(path_or_repo: str) -> Optional[int]:
     """Extract `top_k` / `L0` integer from repo ID or file path (e.g. `L0_50`, `topk64`)."""
@@ -45,6 +64,106 @@ def infer_top_k_from_path(path_or_repo: str) -> Optional[int]:
         if val > 0:
             return val
     return None
+
+
+def _parse_optional_bool(val: Any) -> Optional[bool]:
+    """Parse boolean or string `'true'/'false'` values into `Optional[bool]`."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, np.integer)):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("true", "1", "yes", "on"):
+            return True
+        if s in ("false", "0", "no", "off"):
+            return False
+    return None
+
+
+def _parse_optional_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, float):
+        return int(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if s and (s.isdigit() or (s.startswith("-") and s[1:].isdigit())):
+            return int(s)
+    return None
+
+
+def _read_json_dict(path: str) -> Optional[Dict[str, Any]]:
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except Exception as e:
+        logger.debug(f"Could not parse JSON config '{path}': {e}")
+    return None
+
+
+def _discover_companion_sae_config(resolved_file: str) -> Dict[str, Any]:
+    """
+    Inspect companion JSON configs and `.safetensors` header metadata for an SAE checkpoint.
+
+    Checks (from lowest to highest priority):
+      1. `<dir>/config.json` (only if it contains SAE keys such as `d_sae`, `apply_b_dec_to_input`,
+         `k_total`, `theta_solidified`)
+      2. `<dir>/sae_config.json` (only if it contains SAE keys)
+      3. `.safetensors` header metadata via `safetensors.safe_open`
+      4. `<stem>.config.json`
+      5. `<stem>_config.json`
+    """
+    if not resolved_file:
+        return {}
+
+    merged: Dict[str, Any] = {}
+    parent_dir = os.path.dirname(os.path.abspath(resolved_file))
+    stem, ext = os.path.splitext(resolved_file)
+
+    # 1 & 2. Directory-level SAE config files (only if dict contains SAE-specific keys)
+    for dir_cfg_name in ("config.json", "sae_config.json"):
+        dir_cfg = _read_json_dict(os.path.join(parent_dir, dir_cfg_name))
+        if dir_cfg is not None and any(k in dir_cfg for k in _SAE_DIR_CONFIG_KEYS):
+            merged.update(dir_cfg)
+
+    # 3. Embedded safetensors header metadata
+    if ext.lower() == ".safetensors" and os.path.isfile(resolved_file):
+        try:
+            with safe_open(resolved_file, framework="np") as st_f:
+                st_meta = st_f.metadata()
+            if isinstance(st_meta, dict):
+                for k, v in st_meta.items():
+                    if k not in merged or merged[k] is None:
+                        merged[k] = v
+                    else:
+                        merged[k] = v
+        except Exception as e:
+            logger.debug(f"Could not read safetensors metadata from '{resolved_file}': {e}")
+
+    # 4 & 5. Stem-specific companion config files
+    stem_candidates = [f"{stem}.config.json", f"{stem}_config.json"]
+    if stem.endswith(".sae"):
+        base_stem = stem[: -len(".sae")]
+        stem_candidates = [
+            f"{base_stem}.config.json",
+            f"{base_stem}_config.json",
+        ] + stem_candidates
+
+    for cand_path in stem_candidates:
+        comp = _read_json_dict(cand_path)
+        if comp is not None:
+            merged.update(comp)
+
+    return merged
 
 
 def _to_float32_numpy(arr: Any) -> np.ndarray:
@@ -96,6 +215,33 @@ def _load_safetensors_any_dtype(path: str) -> Dict[str, np.ndarray]:
     return {k: _to_float32_numpy(v) for k, v in raw_mx.items()}
 
 
+def _default_hf_cache_roots() -> List[str]:
+    roots: List[str] = []
+    for env_key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        val = os.environ.get(env_key)
+        if val:
+            roots.append(os.path.expanduser(val))
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home:
+        roots.append(os.path.join(os.path.expanduser(hf_home), "hub"))
+    roots.extend(
+        [
+            "/Users/kael/Library/XDG/data/ai-models/HF/hub",
+            "/Users/kael/Library/XDG/data/ai-models/HF",
+            "/Users/kael/workbench/HF/hub",
+            os.path.expanduser("~/.cache/huggingface/hub"),
+        ]
+    )
+    deduped: List[str] = []
+    seen = set()
+    for r in roots:
+        abs_r = os.path.abspath(r)
+        if abs_r not in seen:
+            seen.add(abs_r)
+            deduped.append(abs_r)
+    return deduped
+
+
 def _resolve_sae_file(
     path_or_repo: str,
     layer: Optional[int] = None,
@@ -107,27 +253,31 @@ def _resolve_sae_file(
     if os.path.isfile(path_or_repo):
         return path_or_repo
 
-    candidate_names = []
+    candidate_names: List[str] = []
     if filename:
         candidate_names.append(filename)
     if layer is not None:
-        candidate_names.extend([
-            f"layer{layer}.sae.pt",
-            f"layer_{layer}.sae.pt",
-            f"layers.{layer}.sae.pt",
-            f"layer{layer}.safetensors",
-            f"layer_{layer}.safetensors",
-            f"layer_{layer}/sae.safetensors",
-            f"layer_{layer}/params.npz",
-            f"layer{layer}/params.npz",
-            f"layers.{layer}/sae.safetensors",
-        ])
-    candidate_names.extend([
-        "sae.safetensors",
-        "sae_weights.safetensors",
-        "params.npz",
-        "sae.pt",
-    ])
+        candidate_names.extend(
+            [
+                f"layer{layer}.sae.pt",
+                f"layer_{layer}.sae.pt",
+                f"layers.{layer}.sae.pt",
+                f"layer{layer}.safetensors",
+                f"layer_{layer}.safetensors",
+                f"layer_{layer}/sae.safetensors",
+                f"layer_{layer}/params.npz",
+                f"layer{layer}/params.npz",
+                f"layers.{layer}/sae.safetensors",
+            ]
+        )
+    candidate_names.extend(
+        [
+            "sae.safetensors",
+            "sae_weights.safetensors",
+            "params.npz",
+            "sae.pt",
+        ]
+    )
 
     if os.path.isdir(path_or_repo):
         for rel in candidate_names:
@@ -145,6 +295,42 @@ def _resolve_sae_file(
         raise FileNotFoundError(
             f"Could not locate SAE weight file in directory '{path_or_repo}' (layer={layer}, filename={filename})."
         )
+
+    # Check local HuggingFace Hub cache directories before hitting huggingface_hub network/cache APIs
+    if cache_dir is None:
+        repo_norm = path_or_repo.strip().rstrip("/\\")
+        repo_hf_dir = f"models--{repo_norm.replace('/', '--')}" if "/" in repo_norm else None
+        repo_leaf = repo_norm.split("/")[-1]
+        for root in _default_hf_cache_roots():
+            if not os.path.isdir(root):
+                continue
+            search_dirs: List[str] = []
+            if repo_hf_dir:
+                hf_repo_path = os.path.join(root, repo_hf_dir)
+                snaps_dir = os.path.join(hf_repo_path, "snapshots")
+                if os.path.isdir(snaps_dir):
+                    for snap in sorted(os.listdir(snaps_dir)):
+                        if not snap.startswith("."):
+                            snap_path = os.path.join(snaps_dir, snap)
+                            if os.path.isdir(snap_path):
+                                search_dirs.append(snap_path)
+            leaf_dir = os.path.join(root, repo_leaf)
+            if os.path.isdir(leaf_dir):
+                search_dirs.append(leaf_dir)
+
+            for sdir in search_dirs:
+                for rel in candidate_names:
+                    full = os.path.join(sdir, rel)
+                    if os.path.isfile(full):
+                        return full
+                if layer is not None:
+                    pat = re.compile(rf"(?:^|/|_|layer|\.)0*{layer}(?:\D|$)", re.IGNORECASE)
+                    for dirpath, _, filenames in os.walk(sdir):
+                        for fn in sorted(filenames):
+                            if fn.endswith((".pt", ".safetensors", ".npz")):
+                                rel_p = os.path.relpath(os.path.join(dirpath, fn), sdir)
+                                if pat.search(rel_p):
+                                    return os.path.join(dirpath, fn)
 
     # Treat as HuggingFace Hub repo_id
     from huggingface_hub import hf_hub_download, list_repo_files
@@ -198,7 +384,7 @@ def _resolve_sae_file(
 class PretrainedSAE:
     """
     Framework-agnostic off-the-shelf Pretrained SAE container supporting canonical encoding
-    and exact sub-dictionary slicing for runtime Soft Clamping.
+    and exact sub-dictionary slicing for runtime Soft Clamping & v2.1 Threshold-Band Clamping.
 
     Canonical internal shapes:
         - `W_enc`: `[d_sae, d_model]` (float32)
@@ -219,6 +405,10 @@ class PretrainedSAE:
         top_k: int = 0,
         apply_b_dec_to_input: bool = True,
         source_path: str = "",
+        d_content: int = 0,
+        d_coarse: int = 0,
+        level: str = "",
+        theta_solidified: bool = False,
     ):
         self.W_enc = _to_float32_numpy(W_enc)
         self.W_dec = _to_float32_numpy(W_dec)
@@ -268,6 +458,10 @@ class PretrainedSAE:
         self.sae_type = sae_type_norm
         self.apply_b_dec_to_input = bool(apply_b_dec_to_input)
         self.source_path = source_path
+        self.d_content = int(d_content or 0)
+        self.d_coarse = int(d_coarse or 0)
+        self.level = str(level or "")
+        self.theta_solidified = bool(theta_solidified)
 
         # Lazy device caches for fast repeated encoding without re-converting weights
         self._torch_cache: Dict[str, Dict[str, Any]] = {}
@@ -281,10 +475,12 @@ class PretrainedSAE:
         top_k: Optional[int] = None,
         d_model: Optional[int] = None,
         default_topk_if_unspecified: bool = False,
-        apply_b_dec_to_input: bool = True,
+        apply_b_dec_to_input: Optional[bool] = None,
         source_path: str = "",
+        companion_config: Optional[Dict[str, Any]] = None,
     ) -> "PretrainedSAE":
-        """Normalize an arbitrary checkpoint dict (Qwen-Scope, Gemma-Scope, etc.) into `PretrainedSAE`."""
+        """Normalize an arbitrary checkpoint dict (Qwen-Scope, Gemma-Scope, PP-MSAE, etc.) into `PretrainedSAE`."""
+        comp = companion_config or {}
         state = raw_dict
         for wrapper_key in ("state_dict", "model_state_dict", "sae", "params", "weights"):
             if wrapper_key in state and isinstance(state[wrapper_key], dict):
@@ -295,17 +491,28 @@ class PretrainedSAE:
         inferred_k = top_k
         if inferred_k is None:
             for meta_key in ("top_k", "k", "l0"):
-                if meta_key in raw_dict and isinstance(raw_dict[meta_key], (int, float)):
-                    inferred_k = int(raw_dict[meta_key])
-                    break
+                if meta_key in raw_dict:
+                    parsed_k = _parse_optional_int(raw_dict[meta_key])
+                    if parsed_k is not None:
+                        inferred_k = parsed_k
+                        break
             if inferred_k is None:
                 for cfg_key in ("cfg", "config", "hyperparameters"):
                     cfg_obj = raw_dict.get(cfg_key)
                     if isinstance(cfg_obj, dict):
                         for mk in ("top_k", "k", "l0"):
-                            if mk in cfg_obj and isinstance(cfg_obj[mk], (int, float)):
-                                inferred_k = int(cfg_obj[mk])
-                                break
+                            if mk in cfg_obj:
+                                parsed_k = _parse_optional_int(cfg_obj[mk])
+                                if parsed_k is not None:
+                                    inferred_k = parsed_k
+                                    break
+            if inferred_k is None and comp:
+                for mk in ("top_k", "k_total", "k", "l0"):
+                    if mk in comp:
+                        parsed_k = _parse_optional_int(comp[mk])
+                        if parsed_k is not None and parsed_k > 0:
+                            inferred_k = parsed_k
+                            break
 
         w_enc_raw = _lookup_key(state, ("W_enc", "w_enc", "encoder.weight", "W_e"))
         w_dec_raw = _lookup_key(state, ("W_dec", "w_dec", "decoder.weight", "W_d"))
@@ -334,8 +541,14 @@ class PretrainedSAE:
             )
 
         # Infer canonical (d_sae, d_model)
+        comp_d_model = _parse_optional_int(comp.get("d_model"))
         if d_model is not None:
             target_d_model = int(d_model)
+            target_d_sae = (
+                W_enc.shape[0] if W_enc.shape[1] == target_d_model else W_enc.shape[1]
+            )
+        elif comp_d_model is not None and comp_d_model in W_enc.shape:
+            target_d_model = int(comp_d_model)
             target_d_sae = (
                 W_enc.shape[0] if W_enc.shape[1] == target_d_model else W_enc.shape[1]
             )
@@ -364,6 +577,50 @@ class PretrainedSAE:
         if W_dec.shape == (target_d_sae, target_d_model) and target_d_sae != target_d_model:
             W_dec = np.ascontiguousarray(W_dec.T)
 
+        # Resolve `apply_b_dec_to_input` priority:
+        #   explicit bool arg -> raw_dict["apply_b_dec_to_input"] -> companion JSON / safetensors metadata -> True
+        resolved_apply_b_dec: Optional[bool] = None
+        if apply_b_dec_to_input is not None:
+            resolved_apply_b_dec = bool(apply_b_dec_to_input)
+        elif "apply_b_dec_to_input" in raw_dict:
+            resolved_apply_b_dec = _parse_optional_bool(raw_dict["apply_b_dec_to_input"])
+        if resolved_apply_b_dec is None:
+            for cfg_key in ("cfg", "config", "hyperparameters"):
+                cfg_obj = raw_dict.get(cfg_key)
+                if isinstance(cfg_obj, dict) and "apply_b_dec_to_input" in cfg_obj:
+                    resolved_apply_b_dec = _parse_optional_bool(cfg_obj["apply_b_dec_to_input"])
+                    if resolved_apply_b_dec is not None:
+                        break
+        if resolved_apply_b_dec is None and comp and "apply_b_dec_to_input" in comp:
+            resolved_apply_b_dec = _parse_optional_bool(comp["apply_b_dec_to_input"])
+        if resolved_apply_b_dec is None:
+            resolved_apply_b_dec = True
+
+        # Extract PP-MSAE / companion structural metadata
+        d_content_val = _parse_optional_int(
+            raw_dict.get("d_content") if "d_content" in raw_dict else comp.get("d_content")
+        ) or 0
+        d_coarse_val = _parse_optional_int(
+            raw_dict.get("d_coarse") if "d_coarse" in raw_dict else comp.get("d_coarse")
+        ) or 0
+        level_val = str(
+            raw_dict.get("level") if "level" in raw_dict else (comp.get("level") or "")
+        )
+        theta_solidified_val = _parse_optional_bool(
+            raw_dict.get("theta_solidified")
+            if "theta_solidified" in raw_dict
+            else comp.get("theta_solidified")
+        )
+        theta_solidified_flag = bool(theta_solidified_val) if theta_solidified_val is not None else False
+
+        comp_activation = str(comp.get("activation", raw_dict.get("activation", "")) or "").strip().lower()
+        eff_sae_type = sae_type
+        if eff_sae_type is None:
+            if comp_activation == "jumprelu" or (theta_solidified_flag and threshold is not None):
+                eff_sae_type = "jumprelu"
+            elif comp_activation in ("topk", "relu"):
+                eff_sae_type = comp_activation
+
         if inferred_k is None and threshold is None and default_topk_if_unspecified:
             inferred_k = 50
 
@@ -373,10 +630,14 @@ class PretrainedSAE:
             b_enc=b_enc,
             b_dec=b_dec,
             threshold=threshold,
-            sae_type=sae_type,
+            sae_type=eff_sae_type,
             top_k=inferred_k or 0,
-            apply_b_dec_to_input=apply_b_dec_to_input,
+            apply_b_dec_to_input=resolved_apply_b_dec,
             source_path=source_path,
+            d_content=d_content_val,
+            d_coarse=d_coarse_val,
+            level=level_val,
+            theta_solidified=theta_solidified_flag,
         )
 
     @classmethod
@@ -388,7 +649,7 @@ class PretrainedSAE:
         sae_type: Optional[str] = None,
         top_k: Optional[int] = None,
         d_model: Optional[int] = None,
-        apply_b_dec_to_input: bool = True,
+        apply_b_dec_to_input: Optional[bool] = None,
         local_files_only: bool = False,
         cache_dir: Optional[str] = None,
     ) -> "PretrainedSAE":
@@ -400,6 +661,8 @@ class PretrainedSAE:
             local_files_only=local_files_only,
             cache_dir=cache_dir,
         )
+
+        companion_config = _discover_companion_sae_config(resolved_file)
 
         inferred_k = top_k
         if inferred_k is None:
@@ -431,6 +694,7 @@ class PretrainedSAE:
             default_topk_if_unspecified=is_pt,
             apply_b_dec_to_input=apply_b_dec_to_input,
             source_path=resolved_file,
+            companion_config=companion_config,
         )
 
     def _encode_chunk_numpy(self, x_chunk: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -667,27 +931,46 @@ class PretrainedSAE:
                 thetas[pos] = float(np.quantile(active_vals, quantile))
         return thetas
 
+    def calibrate_band_widths(
+        self,
+        pre_acts: np.ndarray,
+        feature_indices: Sequence[int],
+        band_sigma: float = 1.0,
+        min_bw: float = 0.05,
+    ) -> np.ndarray:
+        """
+        Calibrate per-feature threshold-band widths from pre-activation standard deviations:
+            `band_width = max(band_sigma * std(pre_acts[:, idx]), min_bw)`
+        """
+        idx = np.asarray(feature_indices, dtype=np.int64).reshape(-1)
+        if idx.size == 0:
+            return np.zeros((0,), dtype=np.float32)
+        pre_2d = np.asarray(pre_acts, dtype=np.float32).reshape(-1, pre_acts.shape[-1])
+        if pre_2d.shape[0] == 0:
+            return np.full(idx.shape[0], float(min_bw), dtype=np.float32)
+        stds = np.std(pre_2d[:, idx], axis=0)
+        return np.maximum(float(band_sigma) * stds, float(min_bw)).astype(np.float32)
+
     def slice_subdictionary(
         self,
         feature_indices: Sequence[int],
         target_levels: Sequence[float],
         empirical_thresholds: Optional[Sequence[float]] = None,
+        band_width_slice: Optional[Sequence[float]] = None,
         dtype: str = "float32",
         scale_stats_by_dec_norm: bool = True,
     ) -> Dict[str, np.ndarray]:
         """
-        Slice `M` selected style features into a compact runtime Soft Clamping sub-dictionary.
+        Slice `M` selected features into a compact runtime sub-dictionary.
 
         Mathematical invariants guaranteed:
         1. `W_dec_slice` (`[d_model, M]`) has unit-L2-norm columns (`||W_dec_slice[:, j]||_2 == 1`).
         2. Original decoder column norms `col_norms` (`[M]`) are absorbed into `W_enc_slice` and `b_enc_slice`
-           (and into `theta_slice` & `target_levels` when `scale_stats_by_dec_norm=True` because those
-           statistics were measured on raw `encode(x)` activations in unnormalized feature units).
-           This guarantees exact physical equivalence:
-               `f_scaled @ W_dec_slice.T == f_raw @ W_dec_sub.T`.
-        3. Decoder centering bias `b_dec` is folded offline into `b_enc_slice`:
-               `b_enc_slice = b_enc_scaled - (W_enc_slice @ b_dec)`
-           so runtime computes `z = x @ W_enc_slice.T + b_enc_slice` with zero `b_dec` overhead!
+           (and into `theta_slice`, `target_levels`, and optional `band_width_slice` when
+           `scale_stats_by_dec_norm=True`).
+        3. When `self.apply_b_dec_to_input` is True, `- W_enc_slice @ b_dec` is folded offline into
+           `b_enc_slice`. When `self.apply_b_dec_to_input` is False (e.g. `PP-MSAE` / `Qwen-Scope`
+           on `Qwen3-8B`), `b_dec` is NEVER subtracted or folded (`pre = x @ W_enc.T + b_enc`).
         """
         idx = np.asarray(feature_indices, dtype=np.int32).reshape(-1)
         m_count = idx.shape[0]
@@ -717,7 +1000,7 @@ class PretrainedSAE:
         W_enc_scaled = W_enc_sub * col_norms[:, None]                    # [M, d_model]
         b_enc_scaled = b_enc_sub * col_norms                             # [M]
 
-        # Fold `- W_enc_scaled @ b_dec` into `b_enc_slice`
+        # Fold `- W_enc_scaled @ b_dec` into `b_enc_slice` ONLY when apply_b_dec_to_input is True
         b_enc_slice_f64 = b_enc_scaled - (W_enc_scaled @ b_dec_f64)      # [M]
 
         # Resolve and scale thresholds & target_levels
@@ -737,7 +1020,7 @@ class PretrainedSAE:
         target_slice_f64 = target_arr * col_norms if scale_stats_by_dec_norm else target_arr
 
         out_dtype = np.dtype(dtype)
-        return {
+        out: Dict[str, np.ndarray] = {
             "W_enc_slice": np.ascontiguousarray(W_enc_scaled, dtype=out_dtype),
             "W_dec_slice": np.ascontiguousarray(W_dec_slice_f64, dtype=out_dtype),
             "b_enc_slice": np.ascontiguousarray(b_enc_slice_f64, dtype=out_dtype),
@@ -745,6 +1028,112 @@ class PretrainedSAE:
             "target_levels": np.ascontiguousarray(target_slice_f64, dtype=out_dtype),
             "feature_indices": np.ascontiguousarray(idx, dtype=np.int32),
         }
+
+        if band_width_slice is not None:
+            bw_raw = np.asarray(band_width_slice, dtype=np.float64).reshape(-1)
+            if bw_raw.shape[0] != m_count:
+                raise ValueError(
+                    f"band_width_slice length ({bw_raw.shape[0]}) must match M ({m_count})."
+                )
+            bw_slice_f64 = bw_raw * col_norms if scale_stats_by_dec_norm else bw_raw
+            out["band_width_slice"] = np.ascontiguousarray(bw_slice_f64, dtype=out_dtype)
+
+        return out
+
+    def slice_bidirectional_subdictionary(
+        self,
+        pos_indices: Sequence[int],
+        target_levels_pos: Sequence[float],
+        neg_indices: Optional[Sequence[int]] = None,
+        empirical_thresholds_pos: Optional[Sequence[float]] = None,
+        empirical_thresholds_neg: Optional[Sequence[float]] = None,
+        band_width_pos: Optional[Sequence[float]] = None,
+        band_width_neg: Optional[Sequence[float]] = None,
+        role: str = "cognition",
+        dtype: str = "float32",
+        scale_stats_by_dec_norm: bool = True,
+    ) -> Dict[str, np.ndarray]:
+        """
+        Slice positive boost and negative suppression feature sets into canonical bidirectional
+        v2.1 sub-dictionary arrays.
+
+        Enforces the PP-MSAE `B_delta` guard: raises `ValueError` if `role in
+        ("cognition", "logic", "worldview")` attempts to slice indices inside `[d_content, d_sae)`
+        when `0 < self.d_content < self.d_sae`.
+        """
+        pos_list = [int(i) for i in pos_indices]
+        neg_list = [int(i) for i in neg_indices] if neg_indices is not None else []
+
+        if not pos_list and not neg_list:
+            raise ValueError("At least one of pos_indices or neg_indices must be non-empty.")
+
+        role_norm = (role or "style").strip().lower()
+        if role_norm in ("cognition", "logic", "worldview") and 0 < self.d_content < self.d_sae:
+            forbidden = [i for i in (pos_list + neg_list) if self.d_content <= i < self.d_sae]
+            if forbidden:
+                raise ValueError(
+                    f"PP-MSAE B_delta guard: role='{role}' is strictly forbidden from slicing "
+                    f"B_delta indices in [{self.d_content}, {self.d_sae}): {forbidden[:5]}"
+                )
+
+        out_dtype = np.dtype(dtype)
+        out: Dict[str, np.ndarray] = {}
+
+        if pos_list:
+            pos_sliced = self.slice_subdictionary(
+                feature_indices=pos_list,
+                target_levels=target_levels_pos,
+                empirical_thresholds=empirical_thresholds_pos,
+                band_width_slice=band_width_pos,
+                dtype=dtype,
+                scale_stats_by_dec_norm=scale_stats_by_dec_norm,
+            )
+            out["W_enc_pos"] = pos_sliced["W_enc_slice"]
+            out["W_dec_pos"] = pos_sliced["W_dec_slice"]
+            out["b_enc_pos"] = pos_sliced["b_enc_slice"]
+            out["theta_pos"] = pos_sliced["theta_slice"]
+            out["band_width_pos"] = pos_sliced.get(
+                "band_width_slice",
+                np.full(len(pos_list), 0.05, dtype=out_dtype),
+            )
+            out["target_levels_pos"] = pos_sliced["target_levels"]
+            out["pos_indices"] = pos_sliced["feature_indices"]
+        else:
+            out["W_enc_pos"] = np.zeros((0, self.d_model), dtype=out_dtype)
+            out["W_dec_pos"] = np.zeros((self.d_model, 0), dtype=out_dtype)
+            out["b_enc_pos"] = np.zeros((0,), dtype=out_dtype)
+            out["theta_pos"] = np.zeros((0,), dtype=out_dtype)
+            out["band_width_pos"] = np.zeros((0,), dtype=out_dtype)
+            out["target_levels_pos"] = np.zeros((0,), dtype=out_dtype)
+            out["pos_indices"] = np.zeros((0,), dtype=np.int32)
+
+        if neg_list:
+            neg_sliced = self.slice_subdictionary(
+                feature_indices=neg_list,
+                target_levels=np.zeros(len(neg_list), dtype=np.float64),
+                empirical_thresholds=empirical_thresholds_neg,
+                band_width_slice=band_width_neg,
+                dtype=dtype,
+                scale_stats_by_dec_norm=scale_stats_by_dec_norm,
+            )
+            out["W_enc_neg"] = neg_sliced["W_enc_slice"]
+            out["W_dec_neg"] = neg_sliced["W_dec_slice"]
+            out["b_enc_neg"] = neg_sliced["b_enc_slice"]
+            out["theta_neg"] = neg_sliced["theta_slice"]
+            out["band_width_neg"] = neg_sliced.get(
+                "band_width_slice",
+                np.full(len(neg_list), 0.05, dtype=out_dtype),
+            )
+            out["neg_indices"] = neg_sliced["feature_indices"]
+        else:
+            out["W_enc_neg"] = np.zeros((0, self.d_model), dtype=out_dtype)
+            out["W_dec_neg"] = np.zeros((self.d_model, 0), dtype=out_dtype)
+            out["b_enc_neg"] = np.zeros((0,), dtype=out_dtype)
+            out["theta_neg"] = np.zeros((0,), dtype=out_dtype)
+            out["band_width_neg"] = np.zeros((0,), dtype=out_dtype)
+            out["neg_indices"] = np.zeros((0,), dtype=np.int32)
+
+        return out
 
 
 def load_pretrained_sae(
@@ -754,6 +1143,7 @@ def load_pretrained_sae(
     sae_type: Optional[str] = None,
     top_k: Optional[int] = None,
     d_model: Optional[int] = None,
+    apply_b_dec_to_input: Optional[bool] = None,
     local_files_only: bool = False,
     cache_dir: Optional[str] = None,
 ) -> PretrainedSAE:
@@ -765,6 +1155,7 @@ def load_pretrained_sae(
         sae_type=sae_type,
         top_k=top_k,
         d_model=d_model,
+        apply_b_dec_to_input=apply_b_dec_to_input,
         local_files_only=local_files_only,
         cache_dir=cache_dir,
     )
@@ -775,9 +1166,11 @@ def save_sae_slice_safetensors(
     slice_dict: Dict[str, np.ndarray],
     metadata: Optional[Dict[str, str]] = None,
 ) -> None:
-    """Save a sliced SAE sub-dictionary (`style_sae_slice.safetensors`) via `safetensors.numpy`."""
-    missing = [k for k in REQUIRED_SLICE_KEYS if k not in slice_dict]
-    if missing:
+    """Save a sliced SAE sub-dictionary (`style_sae_slice.safetensors` or bidirectional v2.1 slice)."""
+    is_single = all(k in slice_dict for k in REQUIRED_SLICE_KEYS)
+    is_bidir = any(k in slice_dict for k in ("W_enc_pos", "W_enc_neg", "pos_indices", "neg_indices"))
+    if not is_single and not is_bidir:
+        missing = [k for k in REQUIRED_SLICE_KEYS if k not in slice_dict]
         raise ValueError(f"slice_dict missing required keys: {missing}")
 
     parent = os.path.dirname(os.path.abspath(path))
@@ -786,8 +1179,10 @@ def save_sae_slice_safetensors(
 
     clean_tensors: Dict[str, np.ndarray] = {}
     for k, v in slice_dict.items():
-        if k == "feature_indices":
-            clean_tensors[k] = np.ascontiguousarray(v, dtype=np.int32)
+        if k in _INTEGER_SLICE_KEYS:
+            arr = np.asarray(v)
+            target_int = arr.dtype if arr.dtype in (np.int32, np.int64) else np.int32
+            clean_tensors[k] = np.ascontiguousarray(arr, dtype=target_int)
         else:
             arr = np.asarray(v)
             if arr.dtype == np.float64:
@@ -798,7 +1193,7 @@ def save_sae_slice_safetensors(
 
 
 def load_sae_slice_safetensors(path: str) -> Dict[str, np.ndarray]:
-    """Load `style_sae_slice.safetensors` into canonical numpy arrays."""
+    """Load single-polarity or bidirectional SAE slice `.safetensors` preserving integer index dtypes."""
     raw = _load_safetensors_any_dtype(path)
     try:
         raw_np = load_safetensors_numpy(path)
@@ -806,9 +1201,10 @@ def load_sae_slice_safetensors(path: str) -> Dict[str, np.ndarray]:
         raw_np = {}
     out: Dict[str, np.ndarray] = {}
     for k, v in raw.items():
-        if k == "feature_indices":
+        if k in _INTEGER_SLICE_KEYS:
             src = raw_np[k] if k in raw_np else v
-            out[k] = np.ascontiguousarray(src, dtype=np.int32)
+            target_int = src.dtype if getattr(src, "dtype", None) in (np.int32, np.int64) else np.int32
+            out[k] = np.ascontiguousarray(src, dtype=target_int)
         else:
             out[k] = np.ascontiguousarray(v, dtype=np.float32)
     return out

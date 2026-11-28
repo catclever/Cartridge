@@ -1,16 +1,22 @@
 """
 Symmetric Dual-Backend Core Abstractions, Model Structural Resolvers, and Universal Cartridge Loader.
 
-Supports both:
+Supports:
   - Cartridge v1 (`style_vector.safetensors` / `.pt`, `global_concept1_vector`, `logic_prompt`)
   - Cartridge v2.0 (`style_sae_slice.safetensors` residual-preserving Soft Clamping,
-    `lexical_match_only` `keyword_patch.safetensors`, `logic_prompt.safetensors`).
+    `lexical_match_only` `keyword_patch.safetensors`, `logic_prompt.safetensors`)
+  - Cartridge v2.1 (Scheme A Living Cartridge & Mother-Furnace Protocol: heterogeneous multi-layer
+    `LayerSaeSlice` for `Style`/`Thought`/`Cognition`/`Logic`, zero `softplus_floor`,
+    `group_b_threshold_band` / `group_a_active_only`, bidirectional positive boost + negative
+    suppression, per-layer gain/norm envelopes, attention-sink prefix masking, and `theta_t`
+    sensitization hook fields).
 """
 
 import importlib.util
 import json
 import logging
 import os
+import re
 import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -22,6 +28,16 @@ from safetensors.numpy import load_file as load_safetensors_numpy
 from pipeline.libs.sae_loader import load_sae_slice_safetensors
 
 logger = logging.getLogger("cartridge.backends")
+
+LEGAL_V2_1_CLAMP_MODES: Tuple[str, ...] = ("group_b_threshold_band", "group_a_active_only")
+FORBIDDEN_SOFTPLUS_MODES = frozenset(
+    {"softplus", "softplus_floor", "deprecated_softplus", "baseline_deprecated_softplus"}
+)
+
+_FORBIDDEN_4BIT_RE = re.compile(
+    r"(?:^|[-_/\s])(?:4-?bit|int4|nf4|fp4)(?:$|[-_/\s])",
+    flags=re.IGNORECASE,
+)
 
 # Common chat/template control token strings across Qwen2/Qwen3/Qwen3.5, Llama, Gemma
 KNOWN_CONTROL_TOKEN_STRINGS: Tuple[str, ...] = (
@@ -47,6 +63,51 @@ KNOWN_CONTROL_TOKEN_STRINGS: Tuple[str, ...] = (
 )
 
 
+def validate_clamp_mode(clamp_mode: str, allow_legacy_v2_0: bool = False) -> str:
+    """
+    Validate SAE clamp_mode and strictly forbid deprecated `softplus` / `softplus_floor`
+    on Cartridge v2.1 (`Style` v2.1, `Cognition`, `Logic`).
+    """
+    mode = (clamp_mode or "").strip().lower()
+    if mode in FORBIDDEN_SOFTPLUS_MODES:
+        raise ValueError(
+            f"Forbidden deprecated softplus clamp_mode '{clamp_mode}'! "
+            f"Cartridge v2.1 strictly requires one of {LEGAL_V2_1_CLAMP_MODES}."
+        )
+    if mode in LEGAL_V2_1_CLAMP_MODES:
+        return mode
+    if allow_legacy_v2_0 and mode == "legacy_v2_0_softplus":
+        return mode
+    raise ValueError(
+        f"Unsupported clamp_mode '{clamp_mode}'. Expected one of {LEGAL_V2_1_CLAMP_MODES}."
+    )
+
+
+def validate_v2_1_precision(model_id_or_precision: str) -> None:
+    """
+    Reject 4-bit quantized runtimes/checkpoints (`4bit`, `4-bit`, `int4`, `nf4`, `fp4`)
+    when Cartridge v2.1 (`group_b_threshold_band` / `group_a_active_only`) is active.
+    """
+    if not model_id_or_precision:
+        return
+    raw = str(model_id_or_precision).strip()
+    if raw.lower() in ("4bit", "4-bit", "int4", "nf4", "fp4") or _FORBIDDEN_4BIT_RE.search(raw):
+        raise ValueError(
+            f"4-bit quantization ('{model_id_or_precision}') is strictly forbidden for Cartridge v2.1! "
+            f"Use '8bit' MLX (affine g64) or 'bf16' Torch instead."
+        )
+
+
+def _parse_layer_float_map(raw: Any) -> Dict[int, float]:
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[int, float] = {}
+    for k, v in raw.items():
+        if v is not None:
+            out[int(k)] = float(v)
+    return out
+
+
 class LayerActivationItem(NamedTuple):
     """Per-text sequence activation record returned by `extract_layer_activations(..., pooling='none')`."""
 
@@ -55,8 +116,240 @@ class LayerActivationItem(NamedTuple):
 
 
 @dataclass
+class LayerSaeSlice:
+    """Per-layer v2.1 bidirectional SAE slice with threshold-band width & gain/norm envelope."""
+
+    layer: int
+    role: str = "style"  # "style" | "thought" | "cognition" | "logic" | "concept"
+    clamp_mode: str = "group_b_threshold_band"
+    apply_b_dec_to_input: bool = False
+
+    # Positive boost sub-dictionary
+    W_enc_pos: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
+    W_dec_pos: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
+    b_enc_pos: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    theta_pos: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    band_width_pos: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    target_levels_pos: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    pos_indices: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.int32))
+    sensitivity_G_pos: Optional[np.ndarray] = None
+
+    # Negative suppression sub-dictionary
+    W_enc_neg: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
+    W_dec_neg: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
+    b_enc_neg: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    theta_neg: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    band_width_neg: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    neg_indices: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.int32))
+
+    # Envelope parameters
+    alpha_pos: float = 1.0
+    alpha_neg: float = 1.0
+    max_delta_ratio: Optional[float] = None
+    skip_prefix_positions: int = 2
+
+    @classmethod
+    def from_slice_tensors(
+        cls,
+        tensors: Dict[str, np.ndarray],
+        layer: int,
+        role: str = "style",
+        clamp_mode: str = "group_b_threshold_band",
+        apply_b_dec_to_input: bool = False,
+        alpha_pos: float = 1.0,
+        alpha_neg: float = 1.0,
+        max_delta_ratio: Optional[float] = None,
+        skip_prefix_positions: int = 2,
+    ) -> "LayerSaeSlice":
+        """
+        Construct `LayerSaeSlice` from either:
+          - Invoker single-polarity tensors (`W_enc_slice`, `W_dec_slice`, `b_enc_slice`,
+            `theta_slice`, `band_width_slice`, `target_levels`, `feature_indices`)
+          - Bidirectional tensors (`W_enc_pos` / `W_enc_neg`, etc.)
+        """
+        valid_mode = validate_clamp_mode(clamp_mode, allow_legacy_v2_0=False)
+        role_norm = (role or "style").strip().lower()
+
+        is_bidir = any(
+            k in tensors for k in ("W_enc_pos", "W_enc_neg", "pos_indices", "neg_indices")
+        )
+
+        if is_bidir:
+            d_model = 0
+            for key_2d, is_enc in (
+                ("W_enc_pos", True),
+                ("W_enc_neg", True),
+                ("W_dec_pos", False),
+                ("W_dec_neg", False),
+            ):
+                if key_2d in tensors and tensors[key_2d].ndim == 2 and tensors[key_2d].size > 0:
+                    d_model = int(tensors[key_2d].shape[1] if is_enc else tensors[key_2d].shape[0])
+                    break
+            if d_model == 0:
+                for key_2d, is_enc in (
+                    ("W_enc_pos", True),
+                    ("W_enc_neg", True),
+                    ("W_dec_pos", False),
+                    ("W_dec_neg", False),
+                ):
+                    if key_2d in tensors and tensors[key_2d].ndim == 2:
+                        cand_d = int(
+                            tensors[key_2d].shape[1] if is_enc else tensors[key_2d].shape[0]
+                        )
+                        if cand_d > 0:
+                            d_model = cand_d
+                            break
+
+            if "W_enc_pos" in tensors and tensors["W_enc_pos"].shape[0] > 0:
+                W_enc_pos = np.ascontiguousarray(tensors["W_enc_pos"], dtype=np.float32)
+                m_pos = int(W_enc_pos.shape[0])
+                W_dec_pos = np.ascontiguousarray(tensors["W_dec_pos"], dtype=np.float32)
+                b_enc_pos = np.ascontiguousarray(
+                    tensors.get("b_enc_pos", np.zeros((m_pos,), dtype=np.float32)),
+                    dtype=np.float32,
+                ).reshape(m_pos)
+                theta_pos = np.ascontiguousarray(
+                    tensors.get("theta_pos", np.zeros((m_pos,), dtype=np.float32)),
+                    dtype=np.float32,
+                ).reshape(m_pos)
+                bw_pos_raw = tensors.get("band_width_pos")
+                band_width_pos = (
+                    np.ascontiguousarray(bw_pos_raw, dtype=np.float32).reshape(m_pos)
+                    if bw_pos_raw is not None
+                    else np.full((m_pos,), 0.05, dtype=np.float32)
+                )
+                target_levels_pos = np.ascontiguousarray(
+                    tensors.get("target_levels_pos", np.ones((m_pos,), dtype=np.float32)),
+                    dtype=np.float32,
+                ).reshape(m_pos)
+                pos_idx_raw = tensors.get("pos_indices")
+                pos_indices = (
+                    np.ascontiguousarray(pos_idx_raw, dtype=np.int32).reshape(m_pos)
+                    if pos_idx_raw is not None
+                    else np.arange(m_pos, dtype=np.int32)
+                )
+            else:
+                W_enc_pos = np.zeros((0, d_model), dtype=np.float32)
+                W_dec_pos = np.zeros((d_model, 0), dtype=np.float32)
+                b_enc_pos = np.zeros((0,), dtype=np.float32)
+                theta_pos = np.zeros((0,), dtype=np.float32)
+                band_width_pos = np.zeros((0,), dtype=np.float32)
+                target_levels_pos = np.zeros((0,), dtype=np.float32)
+                pos_indices = np.zeros((0,), dtype=np.int32)
+
+            if "W_enc_neg" in tensors and tensors["W_enc_neg"].shape[0] > 0:
+                W_enc_neg = np.ascontiguousarray(tensors["W_enc_neg"], dtype=np.float32)
+                m_neg = int(W_enc_neg.shape[0])
+                W_dec_neg = np.ascontiguousarray(tensors["W_dec_neg"], dtype=np.float32)
+                b_enc_neg = np.ascontiguousarray(
+                    tensors.get("b_enc_neg", np.zeros((m_neg,), dtype=np.float32)),
+                    dtype=np.float32,
+                ).reshape(m_neg)
+                theta_neg = np.ascontiguousarray(
+                    tensors.get("theta_neg", np.zeros((m_neg,), dtype=np.float32)),
+                    dtype=np.float32,
+                ).reshape(m_neg)
+                bw_neg_raw = tensors.get("band_width_neg")
+                band_width_neg = (
+                    np.ascontiguousarray(bw_neg_raw, dtype=np.float32).reshape(m_neg)
+                    if bw_neg_raw is not None
+                    else np.full((m_neg,), 0.05, dtype=np.float32)
+                )
+                neg_idx_raw = tensors.get("neg_indices")
+                neg_indices = (
+                    np.ascontiguousarray(neg_idx_raw, dtype=np.int32).reshape(m_neg)
+                    if neg_idx_raw is not None
+                    else np.arange(m_neg, dtype=np.int32)
+                )
+            else:
+                W_enc_neg = np.zeros((0, d_model), dtype=np.float32)
+                W_dec_neg = np.zeros((d_model, 0), dtype=np.float32)
+                b_enc_neg = np.zeros((0,), dtype=np.float32)
+                theta_neg = np.zeros((0,), dtype=np.float32)
+                band_width_neg = np.zeros((0,), dtype=np.float32)
+                neg_indices = np.zeros((0,), dtype=np.int32)
+
+            sens_raw = tensors.get("sensitivity_G_pos", tensors.get("sensitivity_G"))
+            sensitivity_G_pos = (
+                np.ascontiguousarray(sens_raw, dtype=np.float32).reshape(-1)
+                if sens_raw is not None
+                else None
+            )
+        else:
+            if "W_enc_slice" not in tensors or "W_dec_slice" not in tensors:
+                raise KeyError(
+                    "Single-polarity slice tensors must include 'W_enc_slice' and 'W_dec_slice'."
+                )
+            W_enc_pos = np.ascontiguousarray(tensors["W_enc_slice"], dtype=np.float32)
+            W_dec_pos = np.ascontiguousarray(tensors["W_dec_slice"], dtype=np.float32)
+            m_pos, d_model = int(W_enc_pos.shape[0]), int(W_enc_pos.shape[1])
+            b_enc_pos = np.ascontiguousarray(
+                tensors.get("b_enc_slice", np.zeros((m_pos,), dtype=np.float32)),
+                dtype=np.float32,
+            ).reshape(m_pos)
+            theta_pos = np.ascontiguousarray(
+                tensors.get("theta_slice", np.zeros((m_pos,), dtype=np.float32)),
+                dtype=np.float32,
+            ).reshape(m_pos)
+            bw_raw = tensors.get("band_width_slice")
+            band_width_pos = (
+                np.ascontiguousarray(bw_raw, dtype=np.float32).reshape(m_pos)
+                if bw_raw is not None
+                else np.full((m_pos,), 0.05, dtype=np.float32)
+            )
+            target_levels_pos = np.ascontiguousarray(
+                tensors.get("target_levels", np.ones((m_pos,), dtype=np.float32)),
+                dtype=np.float32,
+            ).reshape(m_pos)
+            idx_raw = tensors.get("feature_indices")
+            pos_indices = (
+                np.ascontiguousarray(idx_raw, dtype=np.int32).reshape(m_pos)
+                if idx_raw is not None
+                else np.arange(m_pos, dtype=np.int32)
+            )
+            sens_raw = tensors.get("sensitivity_G_pos", tensors.get("sensitivity_G"))
+            sensitivity_G_pos = (
+                np.ascontiguousarray(sens_raw, dtype=np.float32).reshape(-1)
+                if sens_raw is not None
+                else None
+            )
+
+            W_enc_neg = np.zeros((0, d_model), dtype=np.float32)
+            W_dec_neg = np.zeros((d_model, 0), dtype=np.float32)
+            b_enc_neg = np.zeros((0,), dtype=np.float32)
+            theta_neg = np.zeros((0,), dtype=np.float32)
+            band_width_neg = np.zeros((0,), dtype=np.float32)
+            neg_indices = np.zeros((0,), dtype=np.int32)
+
+        return cls(
+            layer=int(layer),
+            role=role_norm,
+            clamp_mode=valid_mode,
+            apply_b_dec_to_input=bool(apply_b_dec_to_input),
+            W_enc_pos=W_enc_pos,
+            W_dec_pos=W_dec_pos,
+            b_enc_pos=b_enc_pos,
+            theta_pos=theta_pos,
+            band_width_pos=band_width_pos,
+            target_levels_pos=target_levels_pos,
+            pos_indices=pos_indices,
+            sensitivity_G_pos=sensitivity_G_pos,
+            W_enc_neg=W_enc_neg,
+            W_dec_neg=W_dec_neg,
+            b_enc_neg=b_enc_neg,
+            theta_neg=theta_neg,
+            band_width_neg=band_width_neg,
+            neg_indices=neg_indices,
+            alpha_pos=float(alpha_pos),
+            alpha_neg=float(alpha_neg),
+            max_delta_ratio=float(max_delta_ratio) if max_delta_ratio is not None else None,
+            skip_prefix_positions=int(skip_prefix_positions),
+        )
+
+
+@dataclass
 class CartridgeRuntimeConfig:
-    """Framework-agnostic runtime representation of a v1 or v2.0 Cartridge bundle."""
+    """Framework-agnostic runtime representation of a v1, v2.0, or v2.1 Cartridge bundle."""
 
     name: str = "Unnamed"
     version: str = "2.0"
@@ -70,10 +363,10 @@ class CartridgeRuntimeConfig:
     style_coeff: float = 1.0  # alpha for v2 sae_soft_clamp (default 1.0); s_coeff for v1 repe_vector (default 0.5)
     style_vector: Optional[np.ndarray] = None  # [d_model] float32 (v1 RepE)
 
-    # v2 SAE Soft Clamping sub-dictionary arrays
+    # v2 SAE Soft Clamping sub-dictionary arrays (single-slice / legacy compatibility)
     W_enc_slice: Optional[np.ndarray] = None      # [M, d_model] float32
     W_dec_slice: Optional[np.ndarray] = None      # [d_model, M] float32 (unit L2 columns)
-    b_enc_slice: Optional[np.ndarray] = None      # [M] float32 (-W_enc_slice @ b_dec folded in)
+    b_enc_slice: Optional[np.ndarray] = None      # [M] float32
     theta_slice: Optional[np.ndarray] = None      # [M] float32
     target_levels: Optional[np.ndarray] = None    # [M] float32
     feature_indices: Optional[np.ndarray] = None  # [M] int32
@@ -92,8 +385,17 @@ class CartridgeRuntimeConfig:
     logic_prompt: Optional[np.ndarray] = None     # [num_soft_tokens, d_model] float32
     logic_coeff: float = 1.0
 
-    # Special control token IDs to mask out (`0.0`) during Soft Clamping & lexical concept steering
+    # Special control token IDs to mask out (`0.0`) during steering
     special_token_ids: Set[int] = field(default_factory=set)
+
+    # Cartridge v2.1 multi-layer bidirectional zero-softplus runtime fields
+    clamp_mode: str = "legacy_v2_0_softplus"      # "group_b_threshold_band" | "group_a_active_only" | "legacy_v2_0_softplus"
+    layer_slices: Dict[int, List[LayerSaeSlice]] = field(default_factory=dict)
+    alpha_pos_by_layer: Dict[int, float] = field(default_factory=dict)
+    alpha_neg_by_layer: Dict[int, float] = field(default_factory=dict)
+    max_delta_ratio_by_layer: Dict[int, float] = field(default_factory=dict)
+    skip_prefix_positions: int = 2
+    warmth_state_s: float = 0.0
 
 
 def resolve_backend_name(backend: str = "auto") -> str:
@@ -235,20 +537,67 @@ def set_embed_tokens(model: Any, new_embed: Any) -> None:
     )
 
 
+def _default_model_cache_roots() -> List[str]:
+    roots: List[str] = []
+    for env_key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        val = os.environ.get(env_key)
+        if val:
+            roots.append(os.path.expanduser(val))
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home:
+        roots.append(os.path.join(os.path.expanduser(hf_home), "hub"))
+    roots.extend(
+        [
+            "/Users/kael/Library/XDG/data/ai-models/HF/hub",
+            "/Users/kael/Library/XDG/data/ai-models/HF",
+            "/Users/kael/workbench/HF/hub",
+            os.path.expanduser("~/.cache/huggingface/hub"),
+        ]
+    )
+    deduped: List[str] = []
+    seen: Set[str] = set()
+    for r in roots:
+        abs_r = os.path.abspath(r)
+        if abs_r not in seen:
+            seen.add(abs_r)
+            deduped.append(abs_r)
+    return deduped
+
+
+def _pick_snapshot_dir(repo_cache_dir: str) -> Optional[str]:
+    if os.path.exists(os.path.join(repo_cache_dir, "config.json")):
+        return repo_cache_dir
+    snapshots_dir = os.path.join(repo_cache_dir, "snapshots")
+    if os.path.isdir(snapshots_dir):
+        for snap in sorted(os.listdir(snapshots_dir)):
+            if snap.startswith("."):
+                continue
+            snap_path = os.path.join(snapshots_dir, snap)
+            if os.path.exists(os.path.join(snap_path, "config.json")):
+                return snap_path
+    return None
+
+
 def resolve_model_path(path_or_repo: str, auto_download: bool = False) -> str:
     """Resolve local HF cache directory (`snapshots/...`) or download/lookup via `huggingface_hub`."""
     if os.path.exists(path_or_repo):
-        if os.path.exists(os.path.join(path_or_repo, "config.json")):
-            return path_or_repo
-        snapshots_dir = os.path.join(path_or_repo, "snapshots")
-        if os.path.isdir(snapshots_dir):
-            for snap in sorted(os.listdir(snapshots_dir)):
-                if snap.startswith("."):
-                    continue
-                snap_path = os.path.join(snapshots_dir, snap)
-                if os.path.exists(os.path.join(snap_path, "config.json")):
-                    return snap_path
-        return path_or_repo
+        picked = _pick_snapshot_dir(path_or_repo)
+        return picked if picked is not None else path_or_repo
+
+    cleaned = path_or_repo.strip().rstrip("/\\")
+    hf_dir_name = f"models--{cleaned.replace('/', '--')}" if "/" in cleaned else None
+    repo_leaf = cleaned.split("/")[-1]
+
+    for root in _default_model_cache_roots():
+        if not os.path.isdir(root):
+            continue
+        if hf_dir_name:
+            picked = _pick_snapshot_dir(os.path.join(root, hf_dir_name))
+            if picked is not None:
+                return picked
+        picked_leaf = _pick_snapshot_dir(os.path.join(root, repo_leaf))
+        if picked_leaf is not None:
+            return picked_leaf
 
     from huggingface_hub import snapshot_download
 
@@ -418,13 +767,135 @@ def _normalize_layer_list(val: Any) -> List[int]:
     return parse_layers(str(val))
 
 
+def _load_sae_slice_section(
+    cartridge_dir: str,
+    section_meta: Dict[str, Any],
+    default_role: str,
+    cfg: CartridgeRuntimeConfig,
+    require_explicit_sae: bool = False,
+) -> Tuple[List[int], Optional[Dict[str, np.ndarray]]]:
+    """
+    Load multi-layer (`files: {layer: path}`) or single-file (`file` + `layers`) SAE slices
+    for a manifest section (`style`, `cognition`, or `logic`), strictly rejecting any softplus
+    mode on v2.1 / `cognition` / `logic` slices.
+    """
+    if not isinstance(section_meta, dict):
+        return [], None
+
+    has_files_map = isinstance(section_meta.get("files"), dict) and len(section_meta["files"]) > 0
+    sec_type = str(section_meta.get("type", "")).strip().lower()
+    has_sae_markers = (
+        has_files_map
+        or "clamp_mode" in section_meta
+        or sec_type in ("sae_slice", "sae_soft_clamp", "sae_bidirectional")
+        or (default_role == "cognition" and "file" in section_meta)
+    )
+    if require_explicit_sae and not has_sae_markers:
+        return [], None
+
+    raw_mode = section_meta.get("clamp_mode")
+    eff_mode = validate_clamp_mode(
+        str(raw_mode) if raw_mode is not None else "group_b_threshold_band",
+        allow_legacy_v2_0=False,
+    )
+
+    cfg.alpha_pos_by_layer.update(_parse_layer_float_map(section_meta.get("alpha_pos_by_layer")))
+    cfg.alpha_neg_by_layer.update(_parse_layer_float_map(section_meta.get("alpha_neg_by_layer")))
+    cfg.max_delta_ratio_by_layer.update(
+        _parse_layer_float_map(section_meta.get("max_delta_ratio_by_layer"))
+    )
+
+    apply_b_dec = bool(section_meta.get("apply_b_dec_to_input", False))
+    sec_alpha_pos = float(
+        section_meta.get("default_alpha", section_meta.get("alpha", section_meta.get("default_coeff", 1.0)))
+    )
+    sec_alpha_neg = float(section_meta.get("default_alpha_neg", section_meta.get("alpha_neg", 1.0)))
+    sec_max_ratio = (
+        float(section_meta["max_delta_ratio"])
+        if section_meta.get("max_delta_ratio") is not None
+        else None
+    )
+    layer_roles = (
+        section_meta.get("layer_roles")
+        if isinstance(section_meta.get("layer_roles"), dict)
+        else {}
+    )
+
+    loaded_layers: List[int] = []
+    first_raw_slice: Optional[Dict[str, np.ndarray]] = None
+
+    if has_files_map:
+        for l_key, rel_path in sorted(section_meta["files"].items(), key=lambda kv: int(kv[0])):
+            l_idx = int(l_key)
+            role = str(
+                layer_roles.get(str(l_idx), layer_roles.get(l_idx, default_role))
+            ).strip().lower()
+            slice_path = os.path.join(cartridge_dir, str(rel_path))
+            tensors = load_sae_slice_safetensors(slice_path)
+            if first_raw_slice is None:
+                first_raw_slice = tensors
+
+            sl = LayerSaeSlice.from_slice_tensors(
+                tensors=tensors,
+                layer=l_idx,
+                role=role,
+                clamp_mode=eff_mode,
+                apply_b_dec_to_input=apply_b_dec,
+                alpha_pos=cfg.alpha_pos_by_layer.get(
+                    l_idx, 1.0 if default_role == "style" else sec_alpha_pos
+                ),
+                alpha_neg=cfg.alpha_neg_by_layer.get(l_idx, sec_alpha_neg),
+                max_delta_ratio=cfg.max_delta_ratio_by_layer.get(l_idx, sec_max_ratio),
+                skip_prefix_positions=cfg.skip_prefix_positions,
+            )
+            cfg.layer_slices.setdefault(l_idx, []).append(sl)
+            loaded_layers.append(l_idx)
+    elif "file" in section_meta:
+        sec_layers = _normalize_layer_list(
+            section_meta.get("layers")
+            if "layers" in section_meta
+            else section_meta.get("layer")
+        )
+        slice_path = os.path.join(cartridge_dir, str(section_meta["file"]))
+        if os.path.isfile(slice_path) and sec_layers:
+            tensors = load_sae_slice_safetensors(slice_path)
+            first_raw_slice = tensors
+            for l_idx in sec_layers:
+                role = str(
+                    layer_roles.get(str(l_idx), layer_roles.get(l_idx, default_role))
+                ).strip().lower()
+                sl = LayerSaeSlice.from_slice_tensors(
+                    tensors=tensors,
+                    layer=l_idx,
+                    role=role,
+                    clamp_mode=eff_mode,
+                    apply_b_dec_to_input=apply_b_dec,
+                    alpha_pos=cfg.alpha_pos_by_layer.get(
+                        l_idx, 1.0 if default_role == "style" else sec_alpha_pos
+                    ),
+                    alpha_neg=cfg.alpha_neg_by_layer.get(l_idx, sec_alpha_neg),
+                    max_delta_ratio=cfg.max_delta_ratio_by_layer.get(l_idx, sec_max_ratio),
+                    skip_prefix_positions=cfg.skip_prefix_positions,
+                )
+                cfg.layer_slices.setdefault(l_idx, []).append(sl)
+                loaded_layers.append(l_idx)
+
+    if loaded_layers and cfg.clamp_mode == "legacy_v2_0_softplus":
+        cfg.clamp_mode = eff_mode
+
+    return loaded_layers, first_raw_slice
+
+
 def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
     """
-    Universal Cartridge loader supporting both:
+    Universal Cartridge loader supporting:
       - **v1** cartridges (`manifest.json` without `version`, `style_vector.safetensors`/`.pt`,
         `global_concept1_vector.safetensors`/`.pt`, `keyword_patch`, `logic_prompt`)
       - **v2.0** cartridges (`version: "2.0"`, `style.type == "sae_soft_clamp"`,
-        `style_sae_slice.safetensors`, `concept.mode == "lexical_match_only"`, `logic_prompt.safetensors`).
+        `style_sae_slice.safetensors`, `concept.mode == "lexical_match_only"`, `logic_prompt.safetensors`)
+      - **v2.1** multi-layer Invoker/Mother-Furnace cartridges (`style.files: {"18": ..., "24": ...}`,
+        `style.clamp_mode: "group_b_threshold_band" | "group_a_active_only"`, `cognition`/`logic`
+        bidirectional SAE slices, per-layer gain & norm-cap envelopes).
     """
     if not os.path.isdir(cartridge_dir):
         raise FileNotFoundError(f"Cartridge directory not found: {cartridge_dir}")
@@ -449,7 +920,14 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
         manifest=manifest,
     )
 
-    # --- 1. Style Resolution ---
+    # Top-level optional v2.1 envelope defaults
+    cfg.alpha_pos_by_layer.update(_parse_layer_float_map(manifest.get("alpha_pos_by_layer")))
+    cfg.alpha_neg_by_layer.update(_parse_layer_float_map(manifest.get("alpha_neg_by_layer")))
+    cfg.max_delta_ratio_by_layer.update(
+        _parse_layer_float_map(manifest.get("max_delta_ratio_by_layer"))
+    )
+
+    # --- 1. Style / Thought Resolution ---
     style_meta = manifest.get("style") if isinstance(manifest.get("style"), dict) else {}
     if style_meta:
         s_layers = _normalize_layer_list(
@@ -461,15 +939,73 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
         s_layers = _normalize_layer_list(legacy_layers.get("style"))
     cfg.style_layers = s_layers
 
+    cfg.skip_prefix_positions = int(
+        style_meta.get("skip_prefix_positions", manifest.get("skip_prefix_positions", 2))
+    )
+
     style_type_raw = str(style_meta.get("type", "")).strip().lower()
+    has_style_files = isinstance(style_meta.get("files"), dict) and len(style_meta["files"]) > 0
+    has_style_clamp_mode = "clamp_mode" in style_meta and style_meta.get("clamp_mode") is not None
+    raw_style_clamp_mode = (
+        str(style_meta.get("clamp_mode", "")).strip().lower() if has_style_clamp_mode else ""
+    )
+    is_legacy_v2_0_single_style = (
+        not has_style_files
+        and "file" in style_meta
+        and raw_style_clamp_mode in ("softplus_floor", "legacy_v2_0_softplus")
+        and not isinstance(manifest.get("cognition"), dict)
+        and str(style_meta.get("apply_b_dec_to_input", "")).strip().lower() != "false"
+    )
     sae_slice_rel = style_meta.get("file", "style_sae_slice.safetensors")
     sae_slice_path = os.path.join(cartridge_dir, sae_slice_rel)
 
-    if style_type_raw == "sae_soft_clamp" or (
+    if has_style_files or (has_style_clamp_mode and not is_legacy_v2_0_single_style):
+        # v2.1 Multi-layer or explicit clamp_mode path (softplus strictly forbidden)
+        loaded_style_layers, first_slice = _load_sae_slice_section(
+            cartridge_dir=cartridge_dir,
+            section_meta=style_meta,
+            default_role="style",
+            cfg=cfg,
+            require_explicit_sae=False,
+        )
+        cfg.style_type = "sae_soft_clamp"
+        if not cfg.style_layers and loaded_style_layers:
+            cfg.style_layers = sorted(loaded_style_layers)
+        cfg.style_coeff = float(
+            style_meta.get("default_alpha", style_meta.get("alpha", style_meta.get("default_coeff", 1.0)))
+        )
+        cfg.beta = float(style_meta.get("beta", 4.0))
+        if style_meta.get("max_delta_ratio") is not None:
+            cfg.max_delta_ratio = float(style_meta["max_delta_ratio"])
+        cfg.clamp_prefill_mode = str(style_meta.get("clamp_prefill_mode", "non_special"))
+
+        # Populate legacy single-slice attributes from the first loaded style slice
+        if cfg.style_layers:
+            first_l = cfg.style_layers[0]
+            first_list = cfg.layer_slices.get(first_l, [])
+            if first_list:
+                sl0 = first_list[0]
+                if sl0.W_enc_pos.size > 0:
+                    cfg.W_enc_slice = sl0.W_enc_pos
+                    cfg.W_dec_slice = sl0.W_dec_pos
+                    cfg.b_enc_slice = sl0.b_enc_pos
+                    cfg.theta_slice = sl0.theta_pos
+                    cfg.target_levels = sl0.target_levels_pos
+                    cfg.feature_indices = sl0.pos_indices
+        elif first_slice is not None and "W_enc_slice" in first_slice:
+            cfg.W_enc_slice = first_slice["W_enc_slice"]
+            cfg.W_dec_slice = first_slice["W_dec_slice"]
+            cfg.b_enc_slice = first_slice["b_enc_slice"]
+            cfg.theta_slice = first_slice["theta_slice"]
+            cfg.target_levels = first_slice["target_levels"]
+            cfg.feature_indices = first_slice["feature_indices"]
+    elif style_type_raw == "sae_soft_clamp" or (
         not style_type_raw and version.startswith("2") and os.path.isfile(sae_slice_path)
     ):
+        # Legacy v2.0 single-slice path (preserves legacy_v2_0_softplus compatibility)
         slice_dict = load_sae_slice_safetensors(sae_slice_path)
         cfg.style_type = "sae_soft_clamp"
+        cfg.clamp_mode = "legacy_v2_0_softplus"
         cfg.W_enc_slice = slice_dict["W_enc_slice"]
         cfg.W_dec_slice = slice_dict["W_dec_slice"]
         cfg.b_enc_slice = slice_dict["b_enc_slice"]
@@ -501,7 +1037,18 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
                     cfg.style_coeff = float(style_meta.get("default_coeff", 0.5))
                     break
 
-    # --- 2. Concept Resolution ---
+    # --- 2. Optional Cognition SAE Slice Section (softplus strictly forbidden) ---
+    cognition_meta = manifest.get("cognition")
+    if isinstance(cognition_meta, dict):
+        _load_sae_slice_section(
+            cartridge_dir=cartridge_dir,
+            section_meta=cognition_meta,
+            default_role="cognition",
+            cfg=cfg,
+            require_explicit_sae=False,
+        )
+
+    # --- 3. Concept Resolution ---
     concept_meta = manifest.get("concept") if isinstance(manifest.get("concept"), dict) else {}
     if concept_meta:
         c_layers = _normalize_layer_list(
@@ -535,7 +1082,8 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
                 break
 
     if "mode" in concept_meta:
-        cfg.concept_mode = str(concept_meta["mode"]).strip().lower()
+        raw_c_mode = str(concept_meta["mode"]).strip().lower()
+        cfg.concept_mode = "none" if raw_c_mode == "disabled" else raw_c_mode
     elif version.startswith("2"):
         cfg.concept_mode = "lexical_match_only"
     elif cfg.global_concept_vector is not None:
@@ -545,20 +1093,39 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
     else:
         cfg.concept_mode = "none"
 
-    # --- 3. Logic Soft Prompt Resolution ---
+    # --- 4. Logic Resolution (Soft Prompt Prefix AND/OR SAE Logic Slices) ---
     logic_meta = manifest.get("logic") if isinstance(manifest.get("logic"), dict) else {}
     cfg.logic_coeff = float(logic_meta.get("default_coeff", logic_meta.get("coeff", 1.0)))
-    lp_rel = logic_meta.get("file", "logic_prompt.safetensors")
-    for lp_cand in ([lp_rel] if "file" in logic_meta else ["logic_prompt.safetensors", "logic_prompt.pt"]):
-        lp_path = os.path.join(cartridge_dir, lp_cand)
-        if os.path.isfile(lp_path):
-            td = _load_tensor_dict_flexible(lp_path)
-            lvec = td.get("logic_prompt")
-            if lvec is None and td:
-                lvec = next(iter(td.values()))
-            if lvec is not None:
-                cfg.logic_prompt = lvec
-                break
+
+    # Validate & load optional Logic SAE slices (forbidding softplus if clamp_mode specified)
+    if logic_meta:
+        _load_sae_slice_section(
+            cartridge_dir=cartridge_dir,
+            section_meta=logic_meta,
+            default_role="logic",
+            cfg=cfg,
+            require_explicit_sae=True,
+        )
+
+    logic_type_str = str(logic_meta.get("type", "")).strip().lower()
+    lp_rel = logic_meta.get("prompt_file", logic_meta.get("file", "logic_prompt.safetensors"))
+    if logic_type_str not in ("sae_slice", "sae_soft_clamp", "sae_bidirectional"):
+        for lp_cand in (
+            [lp_rel]
+            if ("file" in logic_meta or "prompt_file" in logic_meta)
+            else ["logic_prompt.safetensors", "logic_prompt.pt"]
+        ):
+            lp_path = os.path.join(cartridge_dir, str(lp_cand))
+            if os.path.isfile(lp_path):
+                td = _load_tensor_dict_flexible(lp_path)
+                lvec = td.get("logic_prompt")
+                if lvec is None and td and all(
+                    k not in td for k in ("W_enc_slice", "W_enc_pos", "W_enc_neg")
+                ):
+                    lvec = next(iter(td.values()))
+                if lvec is not None:
+                    cfg.logic_prompt = lvec
+                    break
 
     return cfg
 
@@ -593,7 +1160,7 @@ class CartridgeBackend(ABC):
         logic_coeff: Optional[float] = None,
         special_token_ids: Optional[Iterable[int]] = None,
     ) -> None:
-        """Attach Style, Concept, and Logic runtime hooks to `model`."""
+        """Attach Style, Concept, Cognition, and Logic runtime hooks to `model`."""
 
     @abstractmethod
     def remove_hooks(self, model: Optional[Any] = None) -> None:
