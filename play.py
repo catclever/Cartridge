@@ -30,6 +30,7 @@ from pipeline.backends import (
     CartridgeRuntimeConfig,
     DynamicThresholdPlasticityController,
     LayerSaeSlice,
+    compose_cartridges,
     create_backend,
     get_transformer_layers,
     load_cartridge_bundle,
@@ -354,6 +355,10 @@ class CartridgePlayer:
         warmth: Optional[float] = None,
         warmth_gamma: Optional[float] = None,
         no_auto_warmth: bool = False,
+        style_card: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+        cognition_card: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+        concept_card: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+        logic_card: Optional[Union[str, CartridgeRuntimeConfig]] = None,
     ):
         self.quiet = quiet
         self.precision = precision
@@ -380,17 +385,24 @@ class CartridgePlayer:
         # Resolve model_path and detect v2.1 constraints prior to loading weights
         base_model_hint = ""
         precheck_v2_1 = False
-        if isinstance(cartridge, CartridgeRuntimeConfig):
-            base_model_hint = cartridge.base_model
-            precheck_v2_1 = _is_v2_1_cartridge(cartridge)
-        elif isinstance(cartridge, str) and os.path.isfile(os.path.join(cartridge, "manifest.json")):
-            try:
-                with open(os.path.join(cartridge, "manifest.json"), "r", encoding="utf-8") as f:
-                    raw_manifest = json.load(f)
-                base_model_hint = str(raw_manifest.get("base_model", ""))
-                precheck_v2_1 = _manifest_is_v2_1(raw_manifest)
-            except Exception:
-                base_model_hint = ""
+        for cand_card in (cartridge, style_card, cognition_card, concept_card, logic_card):
+            if cand_card is None:
+                continue
+            if isinstance(cand_card, CartridgeRuntimeConfig):
+                if not base_model_hint:
+                    base_model_hint = cand_card.base_model
+                if _is_v2_1_cartridge(cand_card):
+                    precheck_v2_1 = True
+            elif isinstance(cand_card, str) and os.path.isfile(os.path.join(cand_card, "manifest.json")):
+                try:
+                    with open(os.path.join(cand_card, "manifest.json"), "r", encoding="utf-8") as f:
+                        raw_manifest = json.load(f)
+                    if not base_model_hint:
+                        base_model_hint = str(raw_manifest.get("base_model", ""))
+                    if _manifest_is_v2_1(raw_manifest):
+                        precheck_v2_1 = True
+                except Exception:
+                    pass
 
         if precheck_v2_1:
             validate_v2_1_precision(self.precision)
@@ -472,7 +484,17 @@ class CartridgePlayer:
         )
 
         if cartridge is not None:
-            self.load_cartridge(cartridge)
+            if any(x is not None for x in (style_card, cognition_card, concept_card, logic_card)):
+                composed = compose_cartridges(
+                    cartridge,
+                    style_from=style_card,
+                    cognition_from=cognition_card,
+                    concept_from=concept_card,
+                    logic_from=logic_card,
+                )
+                self.load_cartridge(composed)
+            else:
+                self.load_cartridge(cartridge)
 
     def _configure_instruct_and_template(
         self,
@@ -701,6 +723,25 @@ class CartridgePlayer:
 
         return cfg
 
+    def swap_slot(
+        self,
+        slot: str,
+        donor_cartridge_dir: Union[str, CartridgeRuntimeConfig],
+    ) -> CartridgeRuntimeConfig:
+        """Hot-swap a single Cartridge slot (`style`, `cognition`, `concept`, or `logic`) at runtime."""
+        if self.cartridge is None:
+            raise ValueError("Cannot swap_slot when no base cartridge is loaded.")
+        slot_norm = (slot or "").strip().lower()
+        if slot_norm not in ("style", "cognition", "concept", "logic"):
+            raise ValueError(
+                f"Unsupported slot '{slot}'. Expected one of ('style', 'cognition', 'concept', 'logic')."
+            )
+        composed = compose_cartridges(
+            self.cartridge,
+            **{f"{slot_norm}_from": donor_cartridge_dir},
+        )
+        return self.load_cartridge(composed)
+
     def format_cartridge_info(self) -> str:
         """Build human-readable multi-line summary of the active Cartridge & runtime parameters."""
         if self.cartridge is None:
@@ -780,12 +821,36 @@ class CartridgePlayer:
                 f"mean_theta_shift=-{mean_shift:.4f}"
             )
 
+        logic_slice_layers = sorted(
+            l_idx
+            for l_idx, sls in c.layer_slices.items()
+            for sl in sls
+            if sl.role == "logic"
+        )
+        if logic_slice_layers:
+            n_l_pos = sum(
+                len(sl.pos_indices)
+                for sls in c.layer_slices.values()
+                for sl in sls
+                if sl.role == "logic"
+            )
+            n_l_neg = sum(
+                len(sl.neg_indices)
+                for sls in c.layer_slices.values()
+                for sl in sls
+                if sl.role == "logic"
+            )
+            lines.append(
+                f"  - Logic Steering    : sae_slice (+{n_l_pos}/-{n_l_neg} SAE features @ layers "
+                f"{logic_slice_layers}, coeff={self.logic_coeff})"
+            )
+
         if c.logic_prompt is not None:
             n_soft = int(c.logic_prompt.shape[0])
             lines.append(
                 f"  - Logic Soft Prompt : Active ({n_soft} prefix tokens, coeff={self.logic_coeff})"
             )
-        else:
+        elif not logic_slice_layers:
             lines.append("  - Logic Soft Prompt : None")
 
         lines.append(
@@ -951,7 +1016,7 @@ class CartridgePlayer:
         )
         print(
             "Commands: /style <alpha>, /concept <val>, /logic <val>, /temp <val>, "
-            "/warmth [val|gamma <g>|auto|reset], /amnesia, /info, /mode, /step, /clear, /exit"
+            "/swap_style <dir>, /warmth [val|gamma <g>|auto|reset], /amnesia, /info, /mode, /step, /clear, /exit"
         )
         print(
             f"Current Config -> Style: {self.style_coeff}, Concept: {self.concept_coeff}, "
@@ -1046,6 +1111,16 @@ class CartridgePlayer:
                     print(f"{Colors.WARNING}Output mode switched to: {step_str}{Colors.ENDC}")
                     continue
 
+                if cmd_lower.startswith("/swap_style"):
+                    parts = user_input.split(maxsplit=1)
+                    if len(parts) < 2 or not parts[1].strip():
+                        print("Usage: /swap_style <cartridge_dir>")
+                    else:
+                        try:
+                            self.swap_slot("style", parts[1].strip())
+                        except Exception as swap_err:
+                            print(f"{Colors.FAIL}Swap failed: {swap_err}{Colors.ENDC}")
+                    continue
                 if cmd_lower.startswith("/style"):
                     try:
                         self.style_coeff = float(user_input.split()[1])
@@ -1206,6 +1281,30 @@ def build_arg_parser(default_backend: str = "auto") -> argparse.ArgumentParser:
         help="Path to Cartridge directory containing manifest.json",
     )
     parser.add_argument(
+        "--style_card",
+        type=str,
+        default=None,
+        help="Optional donor Cartridge directory to supply the Style/Thought slot",
+    )
+    parser.add_argument(
+        "--cognition_card",
+        type=str,
+        default=None,
+        help="Optional donor Cartridge directory to supply the Cognition slot",
+    )
+    parser.add_argument(
+        "--concept_card",
+        type=str,
+        default=None,
+        help="Optional donor Cartridge directory to supply the Concept slot",
+    )
+    parser.add_argument(
+        "--logic_card",
+        type=str,
+        default=None,
+        help="Optional donor Cartridge directory to supply the Logic slot",
+    )
+    parser.add_argument(
         "--instruct",
         type=str,
         choices=["true", "false", "auto"],
@@ -1292,6 +1391,10 @@ def main(
             warmth=args.warmth,
             warmth_gamma=args.warmth_gamma,
             no_auto_warmth=args.no_auto_warmth,
+            style_card=args.style_card,
+            cognition_card=args.cognition_card,
+            concept_card=args.concept_card,
+            logic_card=args.logic_card,
         )
     except ValueError as err:
         print(f"{Colors.FAIL}✘ {err}{Colors.ENDC}")

@@ -48,6 +48,7 @@ class _TorchSliceSpec:
     clamp_mode: str
     eff_alpha_pos: float
     eff_alpha_neg: float
+    sl_max_delta_ratio: Optional[float] = None
     is_sensitized: bool = False
     W_enc_pos_np: Optional[np.ndarray] = None
     W_dec_pos_T_np: Optional[np.ndarray] = None
@@ -337,6 +338,7 @@ class TorchBackend(CartridgeBackend):
                 "clamp_mode": sp.clamp_mode,
                 "eff_alpha_pos": sp.eff_alpha_pos,
                 "eff_alpha_neg": sp.eff_alpha_neg,
+                "sl_max_delta_ratio": sp.sl_max_delta_ratio,
                 "is_sensitized": sp.is_sensitized,
             }
             if sp.W_enc_pos_np is not None:
@@ -497,6 +499,15 @@ class TorchBackend(CartridgeBackend):
                         config.alpha_pos_by_layer.get(l_idx, sl.alpha_pos)
                     )
                     eff_alpha_neg = float(config.alpha_neg_by_layer.get(l_idx, sl.alpha_neg))
+                elif sl.role == "logic":
+                    if l_coeff <= 0.0:
+                        continue
+                    eff_alpha_pos = float(l_coeff) * float(
+                        config.alpha_pos_by_layer.get(l_idx, sl.alpha_pos)
+                    )
+                    eff_alpha_neg = float(l_coeff) * float(
+                        config.alpha_neg_by_layer.get(l_idx, sl.alpha_neg)
+                    )
                 else:
                     eff_alpha_pos = float(config.alpha_pos_by_layer.get(l_idx, sl.alpha_pos))
                     eff_alpha_neg = float(config.alpha_neg_by_layer.get(l_idx, sl.alpha_neg))
@@ -524,11 +535,17 @@ class TorchBackend(CartridgeBackend):
                         if (not layer_has_sens) or (sl.sensitivity_G_pos is not None):
                             eff_target_levels_pos = np.ascontiguousarray(cand_c_t, dtype=np.float32)
 
+                sl_max_ratio: Optional[float] = (
+                    None
+                    if (l_idx in config.max_delta_ratio_by_layer or sl.max_delta_ratio is None)
+                    else float(sl.max_delta_ratio)
+                )
                 sp = _TorchSliceSpec(
                     role=sl.role,
                     clamp_mode=valid_sl_mode,
                     eff_alpha_pos=eff_alpha_pos,
                     eff_alpha_neg=eff_alpha_neg,
+                    sl_max_delta_ratio=sl_max_ratio,
                     is_sensitized=is_sensitized,
                 )
                 if has_pos:
@@ -550,16 +567,24 @@ class TorchBackend(CartridgeBackend):
 
             if spec_list:
                 v21_specs_by_layer[l_idx] = spec_list
-                sl_max_ratio = next(
-                    (sl.max_delta_ratio for sl in slices_l if sl.max_delta_ratio is not None),
-                    None,
-                )
-                v21_max_ratio_by_layer[l_idx] = float(
-                    config.max_delta_ratio_by_layer.get(
-                        l_idx,
-                        sl_max_ratio if sl_max_ratio is not None else config.max_delta_ratio,
+                if l_idx in config.max_delta_ratio_by_layer:
+                    v21_max_ratio_by_layer[l_idx] = float(config.max_delta_ratio_by_layer[l_idx])
+                elif len(spec_list) == 1 and spec_list[0].sl_max_delta_ratio is not None:
+                    v21_max_ratio_by_layer[l_idx] = float(spec_list[0].sl_max_delta_ratio)
+                elif any(s.max_delta_ratio is not None for s in slices_l):
+                    v21_max_ratio_by_layer[l_idx] = min(
+                        0.30,
+                        max(
+                            float(config.max_delta_ratio),
+                            sum(
+                                float(s.max_delta_ratio)
+                                for s in slices_l
+                                if s.max_delta_ratio is not None
+                            ),
+                        ),
                     )
-                )
+                else:
+                    v21_max_ratio_by_layer[l_idx] = float(config.max_delta_ratio)
 
         state = _TorchHookState(
             style_type=config.style_type,
@@ -693,8 +718,10 @@ class TorchBackend(CartridgeBackend):
                         if v21_slices:
                             x_f32 = h.to(torch.float32)
                             delta_x_raw: Optional[Any] = None
+                            norm_x: Optional[Any] = None
 
                             for sl in v21_slices:
+                                d_slice: Optional[Any] = None
                                 if "W_enc_pos" in sl and sl["eff_alpha_pos"] > 0.0:
                                     pre_pos = F.linear(x_f32, sl["W_enc_pos"], sl["b_enc_pos"])
                                     theta_eff = sl["theta_eff_pos"]
@@ -728,9 +755,7 @@ class TorchBackend(CartridgeBackend):
                                         )
 
                                     d_pos = (delta_f_pos * mask_eff) @ sl["W_dec_pos_T"]
-                                    delta_x_raw = (
-                                        d_pos if delta_x_raw is None else (delta_x_raw + d_pos)
-                                    )
+                                    d_slice = d_pos
 
                                 if "W_enc_neg" in sl and sl["eff_alpha_neg"] > 0.0:
                                     pre_neg = F.linear(x_f32, sl["W_enc_neg"], sl["b_enc_neg"])
@@ -765,17 +790,36 @@ class TorchBackend(CartridgeBackend):
                                         )
 
                                     d_neg = (delta_f_neg * mask_eff) @ sl["W_dec_neg_T"]
+                                    d_slice = d_neg if d_slice is None else (d_slice + d_neg)
+
+                                if d_slice is not None:
+                                    sl_cap = sl["sl_max_delta_ratio"]
+                                    if sl_cap is not None:
+                                        if norm_x is None:
+                                            norm_x = torch.linalg.vector_norm(
+                                                x_f32, ord=2, dim=-1, keepdim=True
+                                            )
+                                        norm_ds = torch.linalg.vector_norm(
+                                            d_slice, ord=2, dim=-1, keepdim=True
+                                        )
+                                        s_scale = torch.where(
+                                            norm_ds > sl_cap * norm_x,
+                                            (sl_cap * norm_x) / torch.clamp(norm_ds, min=1e-12),
+                                            torch.ones_like(norm_ds),
+                                        )
+                                        d_slice = d_slice * s_scale
                                     delta_x_raw = (
-                                        d_neg if delta_x_raw is None else (delta_x_raw + d_neg)
+                                        d_slice if delta_x_raw is None else (delta_x_raw + d_slice)
                                     )
 
                             if delta_x_raw is not None:
                                 layer_max_ratio = state.v21_max_ratio_by_layer.get(
                                     layer_idx, state.max_delta_ratio
                                 )
-                                norm_x = torch.linalg.vector_norm(
-                                    x_f32, ord=2, dim=-1, keepdim=True
-                                )
+                                if norm_x is None:
+                                    norm_x = torch.linalg.vector_norm(
+                                        x_f32, ord=2, dim=-1, keepdim=True
+                                    )
                                 norm_dx = torch.linalg.vector_norm(
                                     delta_x_raw, ord=2, dim=-1, keepdim=True
                                 )

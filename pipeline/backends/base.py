@@ -13,6 +13,7 @@ Supports:
     dynamic threshold sensitization `theta_t = theta_base - s_t * G`).
 """
 
+import copy
 import importlib.util
 import json
 import logging
@@ -25,8 +26,9 @@ from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Se
 
 import numpy as np
 from safetensors.numpy import load_file as load_safetensors_numpy
+from safetensors.numpy import save_file as save_safetensors_numpy
 
-from pipeline.libs.sae_loader import load_sae_slice_safetensors
+from pipeline.libs.sae_loader import load_sae_slice_safetensors, save_sae_slice_safetensors
 
 logger = logging.getLogger("cartridge.backends")
 
@@ -1011,11 +1013,9 @@ def _load_sae_slice_section(
         allow_legacy_v2_0=False,
     )
 
-    cfg.alpha_pos_by_layer.update(_parse_layer_float_map(section_meta.get("alpha_pos_by_layer")))
-    cfg.alpha_neg_by_layer.update(_parse_layer_float_map(section_meta.get("alpha_neg_by_layer")))
-    cfg.max_delta_ratio_by_layer.update(
-        _parse_layer_float_map(section_meta.get("max_delta_ratio_by_layer"))
-    )
+    sec_alpha_pos_map = _parse_layer_float_map(section_meta.get("alpha_pos_by_layer"))
+    sec_alpha_neg_map = _parse_layer_float_map(section_meta.get("alpha_neg_by_layer"))
+    sec_max_ratio_map = _parse_layer_float_map(section_meta.get("max_delta_ratio_by_layer"))
 
     apply_b_dec = bool(section_meta.get("apply_b_dec_to_input", False))
     sec_alpha_pos = float(
@@ -1042,10 +1042,22 @@ def _load_sae_slice_section(
             role = str(
                 layer_roles.get(str(l_idx), layer_roles.get(l_idx, default_role))
             ).strip().lower()
-            slice_path = os.path.join(cartridge_dir, str(rel_path))
+            rel_str = str(rel_path)
+            slice_path = rel_str if os.path.isabs(rel_str) else os.path.join(cartridge_dir, rel_str)
             tensors = load_sae_slice_safetensors(slice_path)
             if first_raw_slice is None:
                 first_raw_slice = tensors
+
+            base_a_pos = sec_alpha_pos_map.get(
+                l_idx, 1.0 if default_role in ("style", "concept") else sec_alpha_pos
+            )
+            sl_alpha_pos = cfg.alpha_pos_by_layer.get(l_idx, base_a_pos)
+            sl_alpha_neg = cfg.alpha_neg_by_layer.get(
+                l_idx, sec_alpha_neg_map.get(l_idx, sec_alpha_neg)
+            )
+            sl_max_ratio = cfg.max_delta_ratio_by_layer.get(
+                l_idx, sec_max_ratio_map.get(l_idx, sec_max_ratio)
+            )
 
             sl = LayerSaeSlice.from_slice_tensors(
                 tensors=tensors,
@@ -1053,11 +1065,9 @@ def _load_sae_slice_section(
                 role=role,
                 clamp_mode=eff_mode,
                 apply_b_dec_to_input=apply_b_dec,
-                alpha_pos=cfg.alpha_pos_by_layer.get(
-                    l_idx, 1.0 if default_role in ("style", "concept") else sec_alpha_pos
-                ),
-                alpha_neg=cfg.alpha_neg_by_layer.get(l_idx, sec_alpha_neg),
-                max_delta_ratio=cfg.max_delta_ratio_by_layer.get(l_idx, sec_max_ratio),
+                alpha_pos=sl_alpha_pos,
+                alpha_neg=sl_alpha_neg,
+                max_delta_ratio=sl_max_ratio,
                 skip_prefix_positions=cfg.skip_prefix_positions,
             )
             cfg.layer_slices.setdefault(l_idx, []).append(sl)
@@ -1068,7 +1078,8 @@ def _load_sae_slice_section(
             if "layers" in section_meta
             else section_meta.get("layer")
         )
-        slice_path = os.path.join(cartridge_dir, str(section_meta["file"]))
+        file_str = str(section_meta["file"])
+        slice_path = file_str if os.path.isabs(file_str) else os.path.join(cartridge_dir, file_str)
         if os.path.isfile(slice_path) and sec_layers:
             tensors = load_sae_slice_safetensors(slice_path)
             first_raw_slice = tensors
@@ -1076,17 +1087,25 @@ def _load_sae_slice_section(
                 role = str(
                     layer_roles.get(str(l_idx), layer_roles.get(l_idx, default_role))
                 ).strip().lower()
+                base_a_pos = sec_alpha_pos_map.get(
+                    l_idx, 1.0 if default_role in ("style", "concept") else sec_alpha_pos
+                )
+                sl_alpha_pos = cfg.alpha_pos_by_layer.get(l_idx, base_a_pos)
+                sl_alpha_neg = cfg.alpha_neg_by_layer.get(
+                    l_idx, sec_alpha_neg_map.get(l_idx, sec_alpha_neg)
+                )
+                sl_max_ratio = cfg.max_delta_ratio_by_layer.get(
+                    l_idx, sec_max_ratio_map.get(l_idx, sec_max_ratio)
+                )
                 sl = LayerSaeSlice.from_slice_tensors(
                     tensors=tensors,
                     layer=l_idx,
                     role=role,
                     clamp_mode=eff_mode,
                     apply_b_dec_to_input=apply_b_dec,
-                    alpha_pos=cfg.alpha_pos_by_layer.get(
-                        l_idx, 1.0 if default_role in ("style", "concept") else sec_alpha_pos
-                    ),
-                    alpha_neg=cfg.alpha_neg_by_layer.get(l_idx, sec_alpha_neg),
-                    max_delta_ratio=cfg.max_delta_ratio_by_layer.get(l_idx, sec_max_ratio),
+                    alpha_pos=sl_alpha_pos,
+                    alpha_neg=sl_alpha_neg,
+                    max_delta_ratio=sl_max_ratio,
                     skip_prefix_positions=cfg.skip_prefix_positions,
                 )
                 cfg.layer_slices.setdefault(l_idx, []).append(sl)
@@ -1404,6 +1423,492 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
                     break
 
     return cfg
+
+
+_SLOT_ROLES: Dict[str, Set[str]] = {
+    "style": {"style", "thought"},
+    "cognition": {"cognition", "worldview", "mood"},
+    "concept": {"concept"},
+    "logic": {"logic"},
+}
+
+_MIXER_QUANT_SUFFIX_RE = re.compile(
+    r"[-_](?:4bit|8bit|awq|gptq|1m-4bit|int4|int8|bnb|fp16|bf16|mlx).*$",
+    flags=re.IGNORECASE,
+)
+
+
+def _normalize_mixer_model_stem(model_id: str) -> str:
+    if not model_id:
+        return ""
+    leaf = model_id.strip().rstrip("/\\").split("/")[-1]
+    if leaf.startswith("models--"):
+        parts = leaf.split("--")
+        leaf = parts[-1] if parts else leaf
+    return _MIXER_QUANT_SUFFIX_RE.sub("", leaf).lower()
+
+
+def _validate_donor_base_model(base_model: str, donor_model: str, slot_name: str) -> None:
+    if not base_model or not donor_model:
+        return
+    b_stem = _normalize_mixer_model_stem(base_model)
+    d_stem = _normalize_mixer_model_stem(donor_model)
+    if b_stem and d_stem and b_stem != d_stem and b_stem not in d_stem and d_stem not in b_stem:
+        raise ValueError(
+            f"Incompatible base_model for slot '{slot_name}': base uses '{base_model}' "
+            f"(stem='{b_stem}'), while donor specifies '{donor_model}' (stem='{d_stem}')."
+        )
+
+
+def _resolve_cartridge_cfg(
+    cartridge_or_dir: Union[str, CartridgeRuntimeConfig],
+) -> CartridgeRuntimeConfig:
+    if isinstance(cartridge_or_dir, CartridgeRuntimeConfig):
+        return cartridge_or_dir
+    return load_cartridge_bundle(str(cartridge_or_dir))
+
+
+def _layer_slice_to_tensors(sl: LayerSaeSlice) -> Dict[str, np.ndarray]:
+    """Serialize a `LayerSaeSlice` into single-polarity or bidirectional `.safetensors` tensors."""
+    has_pos = sl.W_enc_pos.ndim == 2 and sl.W_enc_pos.shape[0] > 0
+    has_neg = sl.W_enc_neg.ndim == 2 and sl.W_enc_neg.shape[0] > 0
+
+    if not has_neg and has_pos:
+        out: Dict[str, np.ndarray] = {
+            "W_enc_slice": np.ascontiguousarray(sl.W_enc_pos, dtype=np.float32),
+            "W_dec_slice": np.ascontiguousarray(sl.W_dec_pos, dtype=np.float32),
+            "b_enc_slice": np.ascontiguousarray(sl.b_enc_pos, dtype=np.float32),
+            "theta_slice": np.ascontiguousarray(sl.theta_pos, dtype=np.float32),
+            "band_width_slice": np.ascontiguousarray(sl.band_width_pos, dtype=np.float32),
+            "target_levels": np.ascontiguousarray(sl.target_levels_pos, dtype=np.float32),
+            "feature_indices": np.ascontiguousarray(sl.pos_indices, dtype=np.int32),
+        }
+    else:
+        d_model = (
+            int(sl.W_enc_pos.shape[1])
+            if sl.W_enc_pos.ndim == 2 and sl.W_enc_pos.shape[1] > 0
+            else (int(sl.W_enc_neg.shape[1]) if sl.W_enc_neg.ndim == 2 else 0)
+        )
+        out = {
+            "W_enc_pos": np.ascontiguousarray(
+                sl.W_enc_pos if has_pos else np.zeros((0, d_model), dtype=np.float32),
+                dtype=np.float32,
+            ),
+            "W_dec_pos": np.ascontiguousarray(
+                sl.W_dec_pos if has_pos else np.zeros((d_model, 0), dtype=np.float32),
+                dtype=np.float32,
+            ),
+            "b_enc_pos": np.ascontiguousarray(sl.b_enc_pos, dtype=np.float32),
+            "theta_pos": np.ascontiguousarray(sl.theta_pos, dtype=np.float32),
+            "band_width_pos": np.ascontiguousarray(sl.band_width_pos, dtype=np.float32),
+            "target_levels_pos": np.ascontiguousarray(sl.target_levels_pos, dtype=np.float32),
+            "pos_indices": np.ascontiguousarray(sl.pos_indices, dtype=np.int32),
+            "W_enc_neg": np.ascontiguousarray(
+                sl.W_enc_neg if has_neg else np.zeros((0, d_model), dtype=np.float32),
+                dtype=np.float32,
+            ),
+            "W_dec_neg": np.ascontiguousarray(
+                sl.W_dec_neg if has_neg else np.zeros((d_model, 0), dtype=np.float32),
+                dtype=np.float32,
+            ),
+            "b_enc_neg": np.ascontiguousarray(sl.b_enc_neg, dtype=np.float32),
+            "theta_neg": np.ascontiguousarray(sl.theta_neg, dtype=np.float32),
+            "band_width_neg": np.ascontiguousarray(sl.band_width_neg, dtype=np.float32),
+            "neg_indices": np.ascontiguousarray(sl.neg_indices, dtype=np.int32),
+        }
+
+    if sl.sensitivity_G_pos is not None:
+        out["sensitivity_G_pos"] = np.ascontiguousarray(sl.sensitivity_G_pos, dtype=np.float32)
+    if sl.q85_neutral_pos is not None:
+        out["q85_neutral_pos"] = np.ascontiguousarray(sl.q85_neutral_pos, dtype=np.float32)
+    return out
+
+
+def _collect_section_slices(
+    cfg: CartridgeRuntimeConfig,
+    roles: Set[str],
+) -> List[Tuple[int, LayerSaeSlice]]:
+    collected: List[Tuple[int, LayerSaeSlice]] = []
+    for l_idx in sorted(cfg.layer_slices.keys()):
+        for sl in cfg.layer_slices[l_idx]:
+            if sl.role.strip().lower() in roles:
+                collected.append((l_idx, sl))
+    return collected
+
+
+def _build_manifest_dict(
+    composed: CartridgeRuntimeConfig,
+    section_files: Optional[Dict[str, Dict[int, str]]] = None,
+    *,
+    force_static_plasticity: bool = False,
+) -> Dict[str, Any]:
+    files_map = section_files or {}
+    manifest: Dict[str, Any] = {
+        "version": "2.0",
+        "name": composed.name,
+        "base_model": composed.base_model,
+        "skip_prefix_positions": int(composed.skip_prefix_positions),
+        "plasticity": {
+            "gamma": float(composed.warmth_gamma),
+            "initial_warmth": 0.0 if force_static_plasticity else float(composed.warmth_state_s),
+            "auto_trigger": False if force_static_plasticity else bool(composed.warmth_auto_trigger),
+        },
+    }
+    if not force_static_plasticity:
+        manifest["plasticity"]["trigger_threshold"] = float(composed.warmth_trigger_threshold)
+        manifest["plasticity"]["shock_gain"] = float(composed.warmth_shock_gain)
+
+    if composed.alpha_pos_by_layer:
+        manifest["alpha_pos_by_layer"] = {
+            str(int(k)): float(v) for k, v in sorted(composed.alpha_pos_by_layer.items())
+        }
+    if composed.alpha_neg_by_layer:
+        manifest["alpha_neg_by_layer"] = {
+            str(int(k)): float(v) for k, v in sorted(composed.alpha_neg_by_layer.items())
+        }
+    if composed.max_delta_ratio_by_layer:
+        manifest["max_delta_ratio_by_layer"] = {
+            str(int(k)): float(v) for k, v in sorted(composed.max_delta_ratio_by_layer.items())
+        }
+
+    def _populate_sae_meta(
+        sec_items: List[Tuple[int, LayerSaeSlice]],
+        sec_file_lookup: Dict[int, str],
+    ) -> Dict[str, Any]:
+        sl0 = sec_items[0][1]
+        meta: Dict[str, Any] = {
+            "files": {
+                str(l_idx): sec_file_lookup.get(l_idx, f"{sl.role}_L{l_idx}_sae_slice.safetensors")
+                for l_idx, sl in sec_items
+            },
+            "layer_roles": {str(l_idx): sl.role for l_idx, sl in sec_items},
+            "clamp_mode": sl0.clamp_mode,
+            "apply_b_dec_to_input": bool(sl0.apply_b_dec_to_input),
+            "alpha_pos_by_layer": {
+                str(l_idx): float(composed.alpha_pos_by_layer.get(l_idx, sl.alpha_pos))
+                for l_idx, sl in sec_items
+            },
+            "alpha_neg_by_layer": {
+                str(l_idx): float(composed.alpha_neg_by_layer.get(l_idx, sl.alpha_neg))
+                for l_idx, sl in sec_items
+            },
+        }
+        max_ratios: Dict[str, float] = {}
+        for l_idx, sl in sec_items:
+            mr = composed.max_delta_ratio_by_layer.get(l_idx, sl.max_delta_ratio)
+            if mr is not None:
+                max_ratios[str(l_idx)] = float(mr)
+        if max_ratios:
+            meta["max_delta_ratio_by_layer"] = max_ratios
+        return meta
+
+    # 1. Style section
+    style_items = _collect_section_slices(composed, _SLOT_ROLES["style"])
+    if style_items:
+        style_meta = _populate_sae_meta(style_items, files_map.get("style", {}))
+        style_meta["type"] = "sae_soft_clamp"
+        style_meta["layers"] = sorted({l_idx for l_idx, _ in style_items})
+        style_meta["default_alpha"] = float(composed.style_coeff)
+        style_meta["beta"] = float(composed.beta)
+        style_meta["max_delta_ratio"] = float(composed.max_delta_ratio)
+        style_meta["clamp_prefill_mode"] = composed.clamp_prefill_mode
+        style_meta["skip_prefix_positions"] = int(composed.skip_prefix_positions)
+        manifest["style"] = style_meta
+    elif composed.style_type == "repe_vector" and composed.style_vector is not None:
+        manifest["style"] = {
+            "type": "repe_vector",
+            "file": "style_vector.safetensors",
+            "layers": list(composed.style_layers),
+            "default_coeff": float(composed.style_coeff),
+        }
+    elif composed.style_type == "sae_soft_clamp" and composed.W_enc_slice is not None:
+        manifest["style"] = {
+            "type": "sae_soft_clamp",
+            "file": "style_sae_slice.safetensors",
+            "layers": list(composed.style_layers),
+            "default_alpha": float(composed.style_coeff),
+            "beta": float(composed.beta),
+            "max_delta_ratio": float(composed.max_delta_ratio),
+            "clamp_prefill_mode": composed.clamp_prefill_mode,
+        }
+        if composed.clamp_mode in LEGAL_V2_1_CLAMP_MODES:
+            manifest["style"]["clamp_mode"] = composed.clamp_mode
+
+    # 2. Cognition section
+    cog_items = _collect_section_slices(composed, _SLOT_ROLES["cognition"])
+    if cog_items:
+        manifest["cognition"] = _populate_sae_meta(cog_items, files_map.get("cognition", {}))
+
+    # 3. Concept section
+    concept_items = _collect_section_slices(composed, _SLOT_ROLES["concept"])
+    if concept_items:
+        c_meta = _populate_sae_meta(concept_items, files_map.get("concept", {}))
+        c_meta["type"] = "sae_slice"
+        c_meta["mode"] = (
+            composed.concept_mode
+            if composed.concept_mode in ("sae_slice", "sae_sensitized")
+            else "sae_slice"
+        )
+        c_meta["layers"] = sorted({l_idx for l_idx, _ in concept_items})
+        c_meta["default_coeff"] = float(composed.concept_coeff)
+        manifest["concept"] = c_meta
+    elif composed.concept_mode == "lexical_match_only" and composed.keyword_patches:
+        manifest["concept"] = {
+            "mode": "lexical_match_only",
+            "file": "keyword_patch.safetensors",
+            "layers": list(composed.concept_layers),
+            "default_coeff": float(composed.concept_coeff),
+        }
+    elif composed.concept_mode == "global_vector" and composed.global_concept_vector is not None:
+        manifest["concept"] = {
+            "mode": "global_vector",
+            "file": "global_concept1_vector.safetensors",
+            "layers": list(composed.concept_layers),
+            "default_coeff": float(composed.concept_coeff),
+        }
+    else:
+        manifest["concept"] = {"mode": "disabled"}
+
+    # 4. Logic section
+    logic_items = _collect_section_slices(composed, _SLOT_ROLES["logic"])
+    logic_meta: Dict[str, Any] = {"default_coeff": float(composed.logic_coeff)}
+    if logic_items:
+        logic_meta.update(_populate_sae_meta(logic_items, files_map.get("logic", {})))
+    if composed.logic_prompt is not None:
+        if logic_items:
+            logic_meta["prompt_file"] = "logic_prompt.safetensors"
+        else:
+            logic_meta["file"] = "logic_prompt.safetensors"
+    if logic_items or composed.logic_prompt is not None:
+        manifest["logic"] = logic_meta
+
+    return manifest
+
+
+def compose_cartridges(
+    base_cartridge: Union[str, CartridgeRuntimeConfig],
+    *,
+    style_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+    cognition_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+    concept_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+    logic_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+    name: Optional[str] = None,
+    max_delta_ratio_by_layer: Optional[Dict[int, float]] = None,
+) -> CartridgeRuntimeConfig:
+    """
+    Compose a 4-slot Cartridge v2.1 runtime configuration by selectively hot-swapping
+    `style`, `cognition`, `concept`, and/or `logic` slots from donor cartridges onto `base_cartridge`.
+    """
+    base_cfg = _resolve_cartridge_cfg(base_cartridge)
+    composed = copy.deepcopy(base_cfg)
+
+    donors: List[Tuple[str, Optional[Union[str, CartridgeRuntimeConfig]]]] = [
+        ("style", style_from),
+        ("cognition", cognition_from),
+        ("concept", concept_from),
+        ("logic", logic_from),
+    ]
+
+    for slot_name, donor_ref in donors:
+        if donor_ref is None:
+            continue
+        donor = _resolve_cartridge_cfg(donor_ref)
+        _validate_donor_base_model(composed.base_model, donor.base_model, slot_name)
+        if not composed.base_model and donor.base_model:
+            composed.base_model = donor.base_model
+
+        slot_roles = _SLOT_ROLES[slot_name]
+
+        # Strip existing slices owned by this slot
+        for l_idx in list(composed.layer_slices.keys()):
+            kept = [
+                sl
+                for sl in composed.layer_slices[l_idx]
+                if sl.role.strip().lower() not in slot_roles
+            ]
+            if kept:
+                composed.layer_slices[l_idx] = kept
+            else:
+                del composed.layer_slices[l_idx]
+
+        # Copy donor slices owned by this slot, materializing donor per-layer envelopes
+        copied_layers: Set[int] = set()
+        for l_idx in sorted(donor.layer_slices.keys()):
+            for sl in donor.layer_slices[l_idx]:
+                if sl.role.strip().lower() in slot_roles:
+                    new_sl = copy.deepcopy(sl)
+                    new_sl.alpha_pos = float(donor.alpha_pos_by_layer.get(l_idx, sl.alpha_pos))
+                    new_sl.alpha_neg = float(donor.alpha_neg_by_layer.get(l_idx, sl.alpha_neg))
+                    donor_mr = donor.max_delta_ratio_by_layer.get(l_idx, sl.max_delta_ratio)
+                    new_sl.max_delta_ratio = float(donor_mr) if donor_mr is not None else None
+                    composed.layer_slices.setdefault(l_idx, []).append(new_sl)
+                    copied_layers.add(l_idx)
+
+        if composed.clamp_mode == "legacy_v2_0_softplus" and copied_layers:
+            if donor.clamp_mode in LEGAL_V2_1_CLAMP_MODES:
+                composed.clamp_mode = donor.clamp_mode
+            else:
+                first_l = min(copied_layers)
+                composed.clamp_mode = composed.layer_slices[first_l][0].clamp_mode
+
+        # Copy slot-specific scalar & legacy payload fields
+        if slot_name == "style":
+            composed.style_type = donor.style_type
+            composed.style_layers = (
+                list(donor.style_layers) if donor.style_layers else sorted(copied_layers)
+            )
+            composed.style_coeff = float(donor.style_coeff)
+            composed.style_vector = copy.deepcopy(donor.style_vector)
+            composed.W_enc_slice = copy.deepcopy(donor.W_enc_slice)
+            composed.W_dec_slice = copy.deepcopy(donor.W_dec_slice)
+            composed.b_enc_slice = copy.deepcopy(donor.b_enc_slice)
+            composed.theta_slice = copy.deepcopy(donor.theta_slice)
+            composed.target_levels = copy.deepcopy(donor.target_levels)
+            composed.feature_indices = copy.deepcopy(donor.feature_indices)
+            composed.beta = float(donor.beta)
+        elif slot_name == "concept":
+            composed.concept_mode = donor.concept_mode
+            composed.concept_layers = (
+                list(donor.concept_layers) if donor.concept_layers else sorted(copied_layers)
+            )
+            composed.concept_coeff = float(donor.concept_coeff)
+            composed.keyword_patches = copy.deepcopy(donor.keyword_patches)
+            composed.global_concept_vector = copy.deepcopy(donor.global_concept_vector)
+        elif slot_name == "logic":
+            composed.logic_prompt = copy.deepcopy(donor.logic_prompt)
+            composed.logic_coeff = float(donor.logic_coeff)
+
+    # Clear any empty layer lists
+    composed.layer_slices = {
+        l_idx: sls for l_idx, sls in sorted(composed.layer_slices.items()) if sls
+    }
+
+    if name is not None:
+        composed.name = str(name)
+    if max_delta_ratio_by_layer is not None:
+        composed.max_delta_ratio_by_layer.update(
+            {int(k): float(v) for k, v in max_delta_ratio_by_layer.items()}
+        )
+
+    composed.manifest = _build_manifest_dict(composed, force_static_plasticity=False)
+    return composed
+
+
+def export_composed_cartridge(
+    output_dir: str,
+    base_cartridge: Union[str, CartridgeRuntimeConfig],
+    *,
+    style_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+    cognition_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+    concept_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+    logic_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+    name: Optional[str] = None,
+    max_delta_ratio_by_layer: Optional[Dict[int, float]] = None,
+) -> str:
+    """
+    Compose and serialize a self-contained v2.1 Cartridge bundle to `output_dir`,
+    verifying round-trip reloadability via `load_cartridge_bundle(output_dir)`.
+    """
+    composed = compose_cartridges(
+        base_cartridge,
+        style_from=style_from,
+        cognition_from=cognition_from,
+        concept_from=concept_from,
+        logic_from=logic_from,
+        name=name,
+        max_delta_ratio_by_layer=max_delta_ratio_by_layer,
+    )
+
+    os.makedirs(output_dir, exist_ok=True)
+    used_filenames: Set[str] = set()
+    section_files: Dict[str, Dict[int, str]] = {
+        "style": {},
+        "cognition": {},
+        "concept": {},
+        "logic": {},
+    }
+
+    role_to_section: Dict[str, str] = {}
+    for sec_name, roles_set in _SLOT_ROLES.items():
+        for r in roles_set:
+            role_to_section[r] = sec_name
+
+    for l_idx in sorted(composed.layer_slices.keys()):
+        for sl in composed.layer_slices[l_idx]:
+            role_norm = sl.role.strip().lower()
+            sec_name = role_to_section.get(role_norm, "cognition")
+            cand_name = f"{role_norm}_L{l_idx}_sae_slice.safetensors"
+            if cand_name in used_filenames:
+                suffix_idx = 2
+                while f"{role_norm}_L{l_idx}_{suffix_idx}_sae_slice.safetensors" in used_filenames:
+                    suffix_idx += 1
+                cand_name = f"{role_norm}_L{l_idx}_{suffix_idx}_sae_slice.safetensors"
+            used_filenames.add(cand_name)
+            save_sae_slice_safetensors(
+                os.path.join(output_dir, cand_name),
+                _layer_slice_to_tensors(sl),
+            )
+            section_files[sec_name][l_idx] = cand_name
+
+    # Save optional scalar / legacy tensors if present
+    if composed.style_type == "repe_vector" and composed.style_vector is not None:
+        save_safetensors_numpy(
+            {"style_vector": np.ascontiguousarray(composed.style_vector, dtype=np.float32)},
+            os.path.join(output_dir, "style_vector.safetensors"),
+        )
+    elif (
+        composed.style_type == "sae_soft_clamp"
+        and not section_files["style"]
+        and composed.W_enc_slice is not None
+    ):
+        legacy_dict: Dict[str, np.ndarray] = {
+            "W_enc_slice": np.ascontiguousarray(composed.W_enc_slice, dtype=np.float32),
+            "W_dec_slice": np.ascontiguousarray(composed.W_dec_slice, dtype=np.float32),
+            "b_enc_slice": np.ascontiguousarray(composed.b_enc_slice, dtype=np.float32),
+            "theta_slice": np.ascontiguousarray(composed.theta_slice, dtype=np.float32),
+            "target_levels": np.ascontiguousarray(composed.target_levels, dtype=np.float32),
+            "feature_indices": np.ascontiguousarray(
+                composed.feature_indices
+                if composed.feature_indices is not None
+                else np.arange(composed.W_enc_slice.shape[0], dtype=np.int32),
+                dtype=np.int32,
+            ),
+        }
+        save_sae_slice_safetensors(os.path.join(output_dir, "style_sae_slice.safetensors"), legacy_dict)
+
+    if composed.concept_mode == "lexical_match_only" and composed.keyword_patches:
+        kp_tensors = {
+            str(k): np.ascontiguousarray(v, dtype=np.float32)
+            for k, v in composed.keyword_patches.items()
+        }
+        save_safetensors_numpy(kp_tensors, os.path.join(output_dir, "keyword_patch.safetensors"))
+    elif composed.concept_mode == "global_vector" and composed.global_concept_vector is not None:
+        save_safetensors_numpy(
+            {
+                "global_concept1_vector": np.ascontiguousarray(
+                    composed.global_concept_vector, dtype=np.float32
+                )
+            },
+            os.path.join(output_dir, "global_concept1_vector.safetensors"),
+        )
+
+    if composed.logic_prompt is not None:
+        save_safetensors_numpy(
+            {"logic_prompt": np.ascontiguousarray(composed.logic_prompt, dtype=np.float32)},
+            os.path.join(output_dir, "logic_prompt.safetensors"),
+        )
+
+    manifest = _build_manifest_dict(
+        composed,
+        section_files=section_files,
+        force_static_plasticity=True,
+    )
+    with open(os.path.join(output_dir, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+    # Verify self-contained directory loads cleanly
+    load_cartridge_bundle(output_dir)
+    return output_dir
 
 
 class CartridgeBackend(ABC):

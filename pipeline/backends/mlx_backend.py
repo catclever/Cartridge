@@ -47,6 +47,7 @@ class _MLXPreparedSlice:
     clamp_mode: str
     eff_alpha_pos: float
     eff_alpha_neg: float
+    sl_max_delta_ratio: Optional[float] = None
     is_sensitized: bool = False
     W_enc_pos_T: Optional[Any] = None
     W_dec_pos_T: Optional[Any] = None
@@ -367,6 +368,15 @@ class MLXBackend(CartridgeBackend):
                         config.alpha_pos_by_layer.get(l_idx, sl.alpha_pos)
                     )
                     eff_alpha_neg = float(config.alpha_neg_by_layer.get(l_idx, sl.alpha_neg))
+                elif sl.role == "logic":
+                    if l_coeff <= 0.0:
+                        continue
+                    eff_alpha_pos = float(l_coeff) * float(
+                        config.alpha_pos_by_layer.get(l_idx, sl.alpha_pos)
+                    )
+                    eff_alpha_neg = float(l_coeff) * float(
+                        config.alpha_neg_by_layer.get(l_idx, sl.alpha_neg)
+                    )
                 else:
                     eff_alpha_pos = float(config.alpha_pos_by_layer.get(l_idx, sl.alpha_pos))
                     eff_alpha_neg = float(config.alpha_neg_by_layer.get(l_idx, sl.alpha_neg))
@@ -393,11 +403,17 @@ class MLXBackend(CartridgeBackend):
                         if (not layer_has_sens) or (sl.sensitivity_G_pos is not None):
                             eff_target_levels_pos = np.ascontiguousarray(cand_c_t, dtype=np.float32)
 
+                sl_max_ratio: Optional[float] = (
+                    None
+                    if (l_idx in config.max_delta_ratio_by_layer or sl.max_delta_ratio is None)
+                    else float(sl.max_delta_ratio)
+                )
                 ps = _MLXPreparedSlice(
                     role=sl.role,
                     clamp_mode=valid_sl_mode,
                     eff_alpha_pos=eff_alpha_pos,
                     eff_alpha_neg=eff_alpha_neg,
+                    sl_max_delta_ratio=sl_max_ratio,
                     is_sensitized=is_sensitized,
                 )
                 if has_pos:
@@ -425,16 +441,24 @@ class MLXBackend(CartridgeBackend):
 
             if prep_list:
                 prepared_by_layer[l_idx] = prep_list
-                sl_max_ratio = next(
-                    (sl.max_delta_ratio for sl in slices_l if sl.max_delta_ratio is not None),
-                    None,
-                )
-                max_ratio_by_layer[l_idx] = float(
-                    config.max_delta_ratio_by_layer.get(
-                        l_idx,
-                        sl_max_ratio if sl_max_ratio is not None else config.max_delta_ratio,
+                if l_idx in config.max_delta_ratio_by_layer:
+                    max_ratio_by_layer[l_idx] = float(config.max_delta_ratio_by_layer[l_idx])
+                elif len(prep_list) == 1 and prep_list[0].sl_max_delta_ratio is not None:
+                    max_ratio_by_layer[l_idx] = float(prep_list[0].sl_max_delta_ratio)
+                elif any(s.max_delta_ratio is not None for s in slices_l):
+                    max_ratio_by_layer[l_idx] = min(
+                        0.30,
+                        max(
+                            float(config.max_delta_ratio),
+                            sum(
+                                float(s.max_delta_ratio)
+                                for s in slices_l
+                                if s.max_delta_ratio is not None
+                            ),
+                        ),
                     )
-                )
+                else:
+                    max_ratio_by_layer[l_idx] = float(config.max_delta_ratio)
 
         # Configure instance attributes on embedding and target layers
         style_set = set(config.style_layers)
@@ -576,8 +600,10 @@ class MLXBackend(CartridgeBackend):
                     if v21_slices:
                         x_f32 = h.astype(mx.float32)
                         delta_x_raw: Optional[Any] = None
+                        norm_x: Optional[Any] = None
 
                         for sl in v21_slices:
+                            d_slice: Optional[Any] = None
                             if sl.W_enc_pos_T is not None and sl.eff_alpha_pos > 0.0:
                                 pre_pos = x_f32 @ sl.W_enc_pos_T + sl.b_enc_pos
                                 if sl.is_sensitized:
@@ -604,7 +630,7 @@ class MLXBackend(CartridgeBackend):
                                     )
 
                                 d_pos = (delta_f_pos * mask_eff) @ sl.W_dec_pos_T
-                                delta_x_raw = d_pos if delta_x_raw is None else (delta_x_raw + d_pos)
+                                d_slice = d_pos
 
                             if sl.W_enc_neg_T is not None and sl.eff_alpha_neg > 0.0:
                                 pre_neg = x_f32 @ sl.W_enc_neg_T + sl.b_enc_neg
@@ -633,13 +659,32 @@ class MLXBackend(CartridgeBackend):
                                     )
 
                                 d_neg = (delta_f_neg * mask_eff) @ sl.W_dec_neg_T
-                                delta_x_raw = d_neg if delta_x_raw is None else (delta_x_raw + d_neg)
+                                d_slice = d_neg if d_slice is None else (d_slice + d_neg)
+
+                            if d_slice is not None:
+                                if sl.sl_max_delta_ratio is not None:
+                                    if norm_x is None:
+                                        norm_x = mx.sqrt(mx.sum(x_f32 * x_f32, axis=-1, keepdims=True))
+                                    sl_cap = float(sl.sl_max_delta_ratio)
+                                    norm_ds = mx.sqrt(
+                                        mx.sum(d_slice * d_slice, axis=-1, keepdims=True)
+                                    )
+                                    s_scale = mx.where(
+                                        norm_ds > sl_cap * norm_x,
+                                        (sl_cap * norm_x) / mx.maximum(norm_ds, 1e-12),
+                                        1.0,
+                                    )
+                                    d_slice = d_slice * s_scale
+                                delta_x_raw = (
+                                    d_slice if delta_x_raw is None else (delta_x_raw + d_slice)
+                                )
 
                         if delta_x_raw is not None:
                             layer_max_ratio = float(
                                 getattr(layer_self, "_v21_max_delta_ratio", st.max_delta_ratio)
                             )
-                            norm_x = mx.sqrt(mx.sum(x_f32 * x_f32, axis=-1, keepdims=True))
+                            if norm_x is None:
+                                norm_x = mx.sqrt(mx.sum(x_f32 * x_f32, axis=-1, keepdims=True))
                             norm_dx = mx.sqrt(
                                 mx.sum(delta_x_raw * delta_x_raw, axis=-1, keepdims=True)
                             )
