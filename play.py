@@ -3,14 +3,16 @@ Unified Dual-Backend Interactive Cartridge Player (`play.py`).
 
 Supports both Apple Silicon MLX (`mlx`) and PyTorch/CUDA/MPS/CPU (`torch`) backends via
 `pipeline.backends`, and runs legacy v1 (`repe_vector` + `global_vector`), v2.0
-(`sae_soft_clamp` + `lexical_match_only` + `logic_prompt`), and v2.1 (Mother-Furnace
+(`sae_soft_clamp` + `lexical_match_only` + `logic_prompt`), v2.1 (Mother-Furnace
 multi-layer bidirectional `group_b_threshold_band` / `group_a_active_only` with per-layer
 envelopes, attention-sink protection, and False Free Will v2 dynamic threshold sensitization
-`theta_t = theta_base - s_t * G` + post-amnesia warmth persistence) cartridges from a single
-`CartridgePlayer` interface.
+`theta_t = theta_base - s_t * G` + post-amnesia warmth persistence), and v2.2 (Slot 5
+`bridges`: pure conjunctive dual-factor `A ⊗ B -> C` conditional dormant synaptic bridges,
+`per_turn_stateless`) cartridges from a single `CartridgePlayer` interface.
 """
 
 import argparse
+import copy
 from dataclasses import replace
 import json
 import os
@@ -26,14 +28,19 @@ except ImportError:
     pass
 
 from pipeline.backends import (
+    LEGAL_BRIDGE_STATE_MODES,
+    AlidadeRuntimeConfig,
     CartridgeBackend,
     CartridgeRuntimeConfig,
     DynamicThresholdPlasticityController,
     LayerSaeSlice,
+    SynapticBridgeItem,
     compose_cartridges,
     create_backend,
     get_transformer_layers,
+    load_alidade_furnace_safetensors,
     load_cartridge_bundle,
+    load_synaptic_bridge_safetensors,
     parse_layers,
     resolve_model_path,
 )
@@ -259,10 +266,15 @@ def infer_model_path_from_cartridge(
 
 
 def _is_v2_1_cartridge(cfg: CartridgeRuntimeConfig) -> bool:
-    return (cfg.clamp_mode in LEGAL_V2_1_CLAMP_MODES) or any(
-        sl.clamp_mode in LEGAL_V2_1_CLAMP_MODES
-        for slices in cfg.layer_slices.values()
-        for sl in slices
+    return (
+        (cfg.clamp_mode in LEGAL_V2_1_CLAMP_MODES)
+        or bool(cfg.bridges)
+        or (cfg.alidade is not None and cfg.alidade_enabled)
+        or any(
+            sl.clamp_mode in LEGAL_V2_1_CLAMP_MODES
+            for slices in cfg.layer_slices.values()
+            for sl in slices
+        )
     )
 
 
@@ -271,6 +283,8 @@ def _manifest_is_v2_1(manifest: Dict[str, Any]) -> bool:
     cog = manifest.get("cognition") if isinstance(manifest.get("cognition"), dict) else {}
     concept = manifest.get("concept") if isinstance(manifest.get("concept"), dict) else {}
     logic = manifest.get("logic") if isinstance(manifest.get("logic"), dict) else {}
+    bridges = manifest.get("bridges") if isinstance(manifest.get("bridges"), dict) else {}
+    alidade = manifest.get("alidade") if isinstance(manifest.get("alidade"), dict) else {}
     if isinstance(style.get("files"), dict) and style["files"]:
         return True
     if str(style.get("clamp_mode", "")).strip().lower() in LEGAL_V2_1_CLAMP_MODES:
@@ -286,6 +300,10 @@ def _manifest_is_v2_1(manifest: Dict[str, Any]) -> bool:
     if isinstance(logic.get("files"), dict) and logic["files"]:
         return True
     if str(logic.get("clamp_mode", "")).strip().lower() in LEGAL_V2_1_CLAMP_MODES:
+        return True
+    if isinstance(bridges.get("items"), list) and len(bridges["items"]) > 0:
+        return True
+    if alidade and alidade.get("enabled", True):
         return True
     return False
 
@@ -330,8 +348,9 @@ class CartridgePlayer:
 
     Supports both programmatic generation (`player.generate(...)`) and interactive terminal
     sessions (`player.chat_loop()`), cleanly handling Cartridge v1 (`repe_vector`),
-    v2.0 (`sae_soft_clamp` + `lexical_match_only` + `logic_prompt`), and v2.1 (Mother-Furnace
-    multi-layer bidirectional threshold-band clamping & False Free Will v2 threshold plasticity).
+    v2.0 (`sae_soft_clamp` + `lexical_match_only` + `logic_prompt`), v2.1 (Mother-Furnace
+    multi-layer bidirectional threshold-band clamping & False Free Will v2 threshold plasticity),
+    and v2.2 (Slot 5 pure conjunctive dual-factor dormant synaptic bridges `per_turn_stateless`).
     """
 
     def __init__(
@@ -359,6 +378,13 @@ class CartridgePlayer:
         cognition_card: Optional[Union[str, CartridgeRuntimeConfig]] = None,
         concept_card: Optional[Union[str, CartridgeRuntimeConfig]] = None,
         logic_card: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+        bridge_files: Optional[Sequence[Union[str, SynapticBridgeItem]]] = None,
+        bridge_coeff: Optional[float] = None,
+        no_bridges: bool = False,
+        alidade_path: Optional[Union[str, AlidadeRuntimeConfig]] = None,
+        no_alidade: bool = False,
+        alidade_no_clutch: bool = False,
+        alidade_console_scale: Optional[float] = None,
     ):
         self.quiet = quiet
         self.precision = precision
@@ -373,6 +399,13 @@ class CartridgePlayer:
         self._warmth_override = float(warmth) if warmth is not None else None
         self._warmth_gamma_override = float(warmth_gamma) if warmth_gamma is not None else None
         self._no_auto_warmth_override = bool(no_auto_warmth)
+        self._bridge_coeff_override = float(bridge_coeff) if bridge_coeff is not None else None
+        self._no_bridges_override = bool(no_bridges)
+        self._no_alidade_override = bool(no_alidade)
+        self._alidade_no_clutch_override = bool(alidade_no_clutch)
+        self._alidade_console_scale_override = (
+            float(alidade_console_scale) if alidade_console_scale is not None else None
+        )
 
         if isinstance(backend, CartridgeBackend):
             self.backend: CartridgeBackend = backend
@@ -382,9 +415,9 @@ class CartridgePlayer:
                 backend_kwargs["device_map"] = device_map
             self.backend = create_backend(backend, precision=precision, **backend_kwargs)
 
-        # Resolve model_path and detect v2.1 constraints prior to loading weights
+        # Resolve model_path and detect v2.1/v2.2 constraints prior to loading weights
         base_model_hint = ""
-        precheck_v2_1 = False
+        precheck_v2_1 = bool(bridge_files) or (alidade_path is not None and not no_alidade)
         for cand_card in (cartridge, style_card, cognition_card, concept_card, logic_card):
             if cand_card is None:
                 continue
@@ -406,6 +439,16 @@ class CartridgePlayer:
 
         if precheck_v2_1:
             validate_v2_1_precision(self.precision)
+
+        if not base_model_hint and alidade_path is not None:
+            if isinstance(alidade_path, AlidadeRuntimeConfig):
+                base_model_hint = alidade_path.model_repo
+            elif isinstance(alidade_path, str) and os.path.exists(alidade_path):
+                try:
+                    loaded_a_hint = load_alidade_furnace_safetensors(alidade_path)
+                    base_model_hint = loaded_a_hint.model_repo
+                except Exception:
+                    pass
 
         if model is not None and tokenizer is not None:
             self.model = model
@@ -471,6 +514,19 @@ class CartridgePlayer:
         self.logic_coeff: float = (
             self._logic_coeff_override if self._logic_coeff_override is not None else 1.0
         )
+        self.bridge_coeff: float = (
+            self._bridge_coeff_override if self._bridge_coeff_override is not None else 1.0
+        )
+        self.bridges_enabled: bool = not self._no_bridges_override
+        self._alidade_cfg: Optional[AlidadeRuntimeConfig] = None
+        self.alidade_enabled: bool = not self._no_alidade_override
+        self.alidade_enable_clutch: bool = not self._alidade_no_clutch_override
+        self.alidade_console_scale: float = (
+            self._alidade_console_scale_override
+            if self._alidade_console_scale_override is not None
+            else 0.0
+        )
+        self.alidade_require_chat_turn: bool = True
         self.step_mode: bool = False
         self._step_mode_user_toggled: bool = False
 
@@ -495,6 +551,13 @@ class CartridgePlayer:
                 self.load_cartridge(composed)
             else:
                 self.load_cartridge(cartridge)
+
+        if bridge_files:
+            for bf in bridge_files:
+                self.add_bridge(bf)
+
+        if alidade_path is not None:
+            self.mount_alidade(alidade_path)
 
     def _configure_instruct_and_template(
         self,
@@ -521,10 +584,6 @@ class CartridgePlayer:
         if mode == "false":
             return False
 
-        # Auto-detection:
-        # 1) Explicit 'instruct' / 'chat' in model identifier or hint -> True
-        # 2) Tokenizer carries a non-empty `chat_template` AND model identifier does not indicate
-        #    a pretrained '-Base' checkpoint (covers post-trained Qwen/Qwen3-8B & Qwen/Qwen3.5-27B!)
         id_str = f"{_extract_model_identifier(self.model_path)} {_extract_model_identifier(base_model_hint)}".strip()
         if "instruct" in id_str or "chat" in id_str:
             return True
@@ -540,6 +599,7 @@ class CartridgePlayer:
             self.cartridge.version.startswith("2")
             or (self.cartridge.style_type == "sae_soft_clamp")
             or bool(self.cartridge.layer_slices)
+            or bool(self.cartridge.bridges)
             or (self.cartridge.clamp_mode in LEGAL_V2_1_CLAMP_MODES)
         )
 
@@ -642,11 +702,18 @@ class CartridgePlayer:
         cartridge_or_dir: Union[str, CartridgeRuntimeConfig],
         use_cartridge_defaults: bool = True,
     ) -> CartridgeRuntimeConfig:
-        """Load a v1, v2.0, or v2.1 Cartridge directory (or bind an in-memory `CartridgeRuntimeConfig`)."""
+        """Load a v1, v2.0, v2.1, or v2.2 Cartridge directory (or bind an in-memory `CartridgeRuntimeConfig`)."""
         if isinstance(cartridge_or_dir, CartridgeRuntimeConfig):
             cfg = cartridge_or_dir
         else:
             cfg = load_cartridge_bundle(cartridge_or_dir)
+
+        state_mode = str(cfg.bridges_state_mode or "per_turn_stateless").strip().lower()
+        if state_mode not in LEGAL_BRIDGE_STATE_MODES:
+            raise ValueError(
+                f"Unsupported bridges_state_mode '{cfg.bridges_state_mode}'. "
+                f"Phase 1 strictly requires one of {LEGAL_BRIDGE_STATE_MODES}."
+            )
 
         if _is_v2_1_cartridge(cfg):
             validate_v2_1_precision(self.precision)
@@ -691,6 +758,28 @@ class CartridgePlayer:
                 if self._logic_coeff_override is not None
                 else float(cfg.logic_coeff)
             )
+            self.bridge_coeff = (
+                self._bridge_coeff_override
+                if self._bridge_coeff_override is not None
+                else float(cfg.bridge_coeff)
+            )
+            self.bridges_enabled = (
+                False if self._no_bridges_override else bool(cfg.bridges_enabled)
+            )
+            if cfg.alidade is not None:
+                self._alidade_cfg = copy.deepcopy(cfg.alidade)
+                self.alidade_enabled = (
+                    False if self._no_alidade_override else bool(cfg.alidade_enabled)
+                )
+                self.alidade_enable_clutch = (
+                    False if self._alidade_no_clutch_override else bool(cfg.alidade_enable_clutch)
+                )
+                self.alidade_console_scale = (
+                    self._alidade_console_scale_override
+                    if self._alidade_console_scale_override is not None
+                    else float(cfg.alidade_clutch_console_scale)
+                )
+                self.alidade_require_chat_turn = bool(cfg.alidade_require_chat_turn)
             eff_s0 = (
                 self._warmth_override
                 if self._warmth_override is not None
@@ -714,7 +803,7 @@ class CartridgePlayer:
                 shock_gain=float(cfg.warmth_shock_gain),
             )
 
-        # Default to smooth full-response output on v2.0/v2.1 (prevents repetition collapse)
+        # Default to smooth full-response output on v2.0/v2.1/v2.2 (prevents repetition collapse)
         if not self._step_mode_user_toggled:
             self.step_mode = False
 
@@ -723,18 +812,126 @@ class CartridgePlayer:
 
         return cfg
 
+    def add_bridge(self, bridge_or_path: Union[str, SynapticBridgeItem]) -> SynapticBridgeItem:
+        """Mount (or replace by `bridge_id`) a Slot 5 `SynapticBridgeItem` onto the active Cartridge."""
+        validate_v2_1_precision(self.precision)
+        if self.model_path and self.model_path != "in-memory-model":
+            validate_v2_1_precision(self.model_path)
+        _check_loaded_model_not_4bit(self.model)
+
+        if isinstance(bridge_or_path, SynapticBridgeItem):
+            item = copy.deepcopy(bridge_or_path)
+        else:
+            item = load_synaptic_bridge_safetensors(str(bridge_or_path))
+
+        if self.cartridge is None:
+            base_cfg = CartridgeRuntimeConfig(
+                name="BridgeOnly",
+                version="2.0",
+                base_model=self.model_path if self.model_path != "in-memory-model" else "",
+                clamp_mode="group_b_threshold_band",
+                bridges=[item],
+                bridges_enabled=self.bridges_enabled,
+                bridge_coeff=self.bridge_coeff,
+            )
+            self.load_cartridge(base_cfg, use_cartridge_defaults=False)
+            return item
+
+        for i, existing in enumerate(self.cartridge.bridges):
+            if existing.bridge_id == item.bridge_id:
+                self.cartridge.bridges[i] = item
+                return item
+        self.cartridge.bridges.append(item)
+        return item
+
+    def remove_bridge(self, bridge_id: str) -> bool:
+        """Remove a mounted bridge by `bridge_id`. Returns True if found and removed."""
+        if self.cartridge is None:
+            return False
+        target = str(bridge_id).strip()
+        for i, b in enumerate(self.cartridge.bridges):
+            if b.bridge_id == target:
+                self.cartridge.bridges.pop(i)
+                return True
+        return False
+
+    def set_bridge_enabled(
+        self, bridge_id: Optional[str] = None, enabled: bool = True
+    ) -> None:
+        """Enable or disable all bridges (`bridge_id=None`) or a specific bridge by ID."""
+        if bridge_id is None:
+            self.bridges_enabled = bool(enabled)
+            return
+        if self.cartridge is None:
+            raise ValueError("Cannot toggle specific bridge when no Cartridge is loaded.")
+        target = str(bridge_id).strip()
+        for b in self.cartridge.bridges:
+            if b.bridge_id == target:
+                b.enabled = bool(enabled)
+                return
+        raise KeyError(f"Bridge '{target}' not found in active Cartridge.")
+
+    def reset_bridge_state(self) -> None:
+        """Reset transient per-turn bridge state and telemetry on the backend."""
+        self.backend.reset_bridge_state()
+
+    def get_last_bridge_telemetry(self) -> Dict[str, Dict[str, Any]]:
+        """Return bridge telemetry from the most recent generation or active session."""
+        return self.backend.get_last_bridge_telemetry()
+
+    def mount_alidade(
+        self, path_or_cfg: Union[str, AlidadeRuntimeConfig]
+    ) -> AlidadeRuntimeConfig:
+        """Mount (or replace) the Console BIOS Alidade Prose Clutch from file/dir or config."""
+        validate_v2_1_precision(self.precision)
+        if self.model_path and self.model_path != "in-memory-model":
+            validate_v2_1_precision(self.model_path)
+        _check_loaded_model_not_4bit(self.model)
+
+        if isinstance(path_or_cfg, AlidadeRuntimeConfig):
+            cfg = copy.deepcopy(path_or_cfg)
+        else:
+            cfg = load_alidade_furnace_safetensors(str(path_or_cfg))
+        self._alidade_cfg = cfg
+        return cfg
+
+    def unmount_alidade(self) -> None:
+        """Unmount the Console BIOS Alidade Prose Clutch."""
+        self._alidade_cfg = None
+        if self.cartridge is not None:
+            self.cartridge.alidade = None
+        self.backend.reset_alidade_state()
+
+    def set_alidade_enabled(self, enabled: bool) -> None:
+        """Enable or disable the mounted Alidade BIOS Prose Clutch."""
+        self.alidade_enabled = bool(enabled)
+        if not self.alidade_enabled:
+            self.backend.reset_alidade_state()
+
+    def set_alidade_clutch(
+        self, enabled: bool, console_scale: Optional[float] = None
+    ) -> None:
+        """Toggle L0 `clutch_p_soft` and optionally update `alidade_console_scale`."""
+        self.alidade_enable_clutch = bool(enabled)
+        if console_scale is not None:
+            self.alidade_console_scale = float(console_scale)
+
+    def get_last_alidade_telemetry(self) -> Dict[str, Any]:
+        """Return Alidade BIOS telemetry from the most recent generation or active session."""
+        return self.backend.get_last_alidade_telemetry()
+
     def swap_slot(
         self,
         slot: str,
         donor_cartridge_dir: Union[str, CartridgeRuntimeConfig],
     ) -> CartridgeRuntimeConfig:
-        """Hot-swap a single Cartridge slot (`style`, `cognition`, `concept`, or `logic`) at runtime."""
+        """Hot-swap a single Cartridge slot (`style`, `cognition`, `concept`, `logic`, or `bridges`) at runtime."""
         if self.cartridge is None:
             raise ValueError("Cannot swap_slot when no base cartridge is loaded.")
         slot_norm = (slot or "").strip().lower()
-        if slot_norm not in ("style", "cognition", "concept", "logic"):
+        if slot_norm not in ("style", "cognition", "concept", "logic", "bridges"):
             raise ValueError(
-                f"Unsupported slot '{slot}'. Expected one of ('style', 'cognition', 'concept', 'logic')."
+                f"Unsupported slot '{slot}'. Expected one of ('style', 'cognition', 'concept', 'logic', 'bridges')."
             )
         composed = compose_cartridges(
             self.cartridge,
@@ -742,9 +939,34 @@ class CartridgePlayer:
         )
         return self.load_cartridge(composed)
 
+    def _format_alidade_line(self) -> str:
+        a_cfg = self._alidade_cfg or (self.cartridge.alidade if self.cartridge is not None else None)
+        if a_cfg is None:
+            return "  - Alidade BIOS      : None"
+        c_layers = sorted(a_cfg.console_slices.keys())
+        clutch_str = (
+            f"ON({int(a_cfg.p_clutch.shape[0])}tok)"
+            if (self.alidade_enable_clutch and a_cfg.p_clutch is not None)
+            else "OFF"
+        )
+        return (
+            f"  - Alidade BIOS      : {a_cfg.alidade_id} (L{a_cfg.dial_layer}->L{c_layers}, "
+            f"enabled={self.alidade_enabled}, clutch={clutch_str}, "
+            f"console_scale={self.alidade_console_scale:.2f}, dz={a_cfg.gate_deadzone:.2f})"
+        )
+
     def format_cartridge_info(self) -> str:
         """Build human-readable multi-line summary of the active Cartridge & runtime parameters."""
         if self.cartridge is None:
+            if self._alidade_cfg is not None:
+                return "\n".join(
+                    [
+                        f"{Colors.GREEN}✔ Alidade BIOS Standalone Active on [{self.backend.name.upper()}]{Colors.ENDC}",
+                        self._format_alidade_line(),
+                        f"  - Generation        : max_tokens={self.max_tokens}, temp={self.temp}, "
+                        f"output={'Step-by-step' if self.step_mode else 'Full smooth'}",
+                    ]
+                )
             return f"{Colors.WARNING}No Cartridge currently loaded (Base Model only).{Colors.ENDC}"
 
         c = self.cartridge
@@ -853,6 +1075,23 @@ class CartridgePlayer:
         elif not logic_slice_layers:
             lines.append("  - Logic Soft Prompt : None")
 
+        if c.bridges:
+            b_descs = [
+                f"{b.bridge_id}(L{b.src_layer}->L{b.dst_layer}, "
+                f"{'ON' if b.enabled else 'OFF'}, "
+                f"k={b.k_a}x{b.k_b}->+{b.num_pos}/-{b.num_neg}, "
+                f"dz={b.gate_deadzone:.2f}, kappa={b.sensitization_kappa:.2f})"
+                for b in c.bridges
+            ]
+            lines.append(
+                f"  - Synaptic Bridges  : {'; '.join(b_descs)} "
+                f"[enabled={self.bridges_enabled}, coeff={self.bridge_coeff}, mode={c.bridges_state_mode}]"
+            )
+        else:
+            lines.append("  - Synaptic Bridges  : None")
+
+        lines.append(self._format_alidade_line())
+
         lines.append(
             f"  - Generation        : max_tokens={self.max_tokens}, temp={self.temp}, "
             f"output={'Step-by-step' if self.step_mode else 'Full smooth'}"
@@ -882,20 +1121,36 @@ class CartridgePlayer:
                         messages,
                         tokenize=False,
                     )
-        # Fallback if `--instruct true` was forced on a tokenizer without `chat_template`
         rendered = "".join(
             f"{m.get('role', 'user').title()}: {m.get('content', '')}\n" for m in messages
         )
         return rendered + "Assistant: "
 
     def _build_effective_cartridge(self, concept_text: Optional[str]) -> Optional[CartridgeRuntimeConfig]:
+        eff_alidade = (
+            self._alidade_cfg
+            if self._alidade_cfg is not None
+            else (self.cartridge.alidade if self.cartridge is not None else None)
+        )
         if self.cartridge is None:
-            return None
+            if eff_alidade is None or not self.alidade_enabled:
+                return None
+            return CartridgeRuntimeConfig(
+                name="AlidadeOnly",
+                version="2.2",
+                base_model=self.model_path if self.model_path != "in-memory-model" else "",
+                clamp_mode=eff_alidade.clamp_mode,
+                alidade=eff_alidade,
+                alidade_enabled=bool(self.alidade_enabled),
+                alidade_enable_clutch=bool(self.alidade_enable_clutch),
+                alidade_clutch_console_scale=float(self.alidade_console_scale),
+                alidade_require_chat_turn=bool(self.alidade_require_chat_turn),
+            )
 
-        # Preserve multi-layer v2.1 layer_slices & per-layer envelopes intact
         layer_slices_copy = {
             l_idx: list(slices) for l_idx, slices in self.cartridge.layer_slices.items()
         }
+        bridges_copy = [copy.copy(b) for b in self.cartridge.bridges]
         warmth_s = float(self.plasticity.s_t)
 
         if self.cartridge.concept_mode == "lexical_match_only":
@@ -915,6 +1170,14 @@ class CartridgePlayer:
                 keyword_patches=matched_patches,
                 layer_slices=layer_slices_copy,
                 warmth_state_s=warmth_s,
+                bridges=bridges_copy,
+                bridges_enabled=bool(self.bridges_enabled),
+                bridge_coeff=float(self.bridge_coeff),
+                alidade=eff_alidade,
+                alidade_enabled=bool(self.alidade_enabled),
+                alidade_enable_clutch=bool(self.alidade_enable_clutch),
+                alidade_clutch_console_scale=float(self.alidade_console_scale),
+                alidade_require_chat_turn=bool(self.alidade_require_chat_turn),
             )
 
         return replace(
@@ -923,6 +1186,14 @@ class CartridgePlayer:
             concept_layers=list(self.concept_layers),
             layer_slices=layer_slices_copy,
             warmth_state_s=warmth_s,
+            bridges=bridges_copy,
+            bridges_enabled=bool(self.bridges_enabled),
+            bridge_coeff=float(self.bridge_coeff),
+            alidade=eff_alidade,
+            alidade_enabled=bool(self.alidade_enabled),
+            alidade_enable_clutch=bool(self.alidade_enable_clutch),
+            alidade_clutch_console_scale=float(self.alidade_console_scale),
+            alidade_require_chat_turn=bool(self.alidade_require_chat_turn),
         )
 
     def generate(
@@ -947,6 +1218,8 @@ class CartridgePlayer:
           so chat template boilerplate or prior multi-turn messages never trigger false concept patches.
         - When `advance_warmth=True` and sensitizable slices exist, observes endogenous prompt
           resonance (with per-turn decay) prior to compiling runtime `theta_t` hooks.
+        - Slot 5 `bridges` run strictly in `per_turn_stateless` mode (Phase 1): `s_bridge` is NOT
+          fed into `self.plasticity`.
         """
         eff_max_tokens = (
             int(max_tokens)
@@ -976,7 +1249,11 @@ class CartridgePlayer:
 
         add_special_tokens = not self.is_instruct
 
-        if not hooks or self.cartridge is None:
+        if hooks and self.cartridge is not None and advance_warmth and self.has_sensitizable_slices():
+            self.observe_prompt_warmth(eff_concept_text or user_input, decay_first=True)
+
+        effective_cartridge = self._build_effective_cartridge(eff_concept_text) if hooks else None
+        if effective_cartridge is None:
             return self.backend.generate(
                 self.model,
                 self.tokenizer,
@@ -987,10 +1264,6 @@ class CartridgePlayer:
                 add_special_tokens=add_special_tokens,
             )
 
-        if advance_warmth and self.has_sensitizable_slices():
-            self.observe_prompt_warmth(eff_concept_text or user_input, decay_first=True)
-
-        effective_cartridge = self._build_effective_cartridge(eff_concept_text)
         return self.backend.generate(
             self.model,
             self.tokenizer,
@@ -1002,25 +1275,70 @@ class CartridgePlayer:
             style_coeff=self.style_coeff,
             concept_coeff=self.concept_coeff,
             logic_coeff=self.logic_coeff,
+            bridge_coeff=self.bridge_coeff,
         )
 
     def remove_hooks(self) -> None:
         """Delegate hook cleanup to the underlying backend."""
         self.backend.remove_hooks(self.model)
 
+    def _print_bridges_status(self) -> None:
+        if self.cartridge is None or not self.cartridge.bridges:
+            print(f"{Colors.WARNING}No Synaptic Bridges mounted.{Colors.ENDC}")
+            return
+        tel = self.get_last_bridge_telemetry()
+        print(
+            f"{Colors.WARNING}Synaptic Bridges (enabled={self.bridges_enabled}, "
+            f"coeff={self.bridge_coeff}, mode={self.cartridge.bridges_state_mode}):{Colors.ENDC}"
+        )
+        for b in self.cartridge.bridges:
+            bt = tel.get(b.bridge_id, {})
+            trig = bt.get("triggered", False)
+            max_s = bt.get("max_gate_s", 0.0)
+            act = bt.get("active_steps", 0)
+            dorm = bt.get("dormant_steps", 0)
+            print(
+                f"  - {b.bridge_id}: L{b.src_layer}->L{b.dst_layer} | "
+                f"{'ON' if b.enabled else 'OFF'} | triggered={trig} | "
+                f"max_s={max_s:.4f} | active={act}/dormant={dorm}"
+            )
+
+    def _print_alidade_status(self) -> None:
+        a_cfg = self._alidade_cfg or (self.cartridge.alidade if self.cartridge is not None else None)
+        if a_cfg is None:
+            print(f"{Colors.WARNING}No Alidade BIOS Prose Clutch mounted.{Colors.ENDC}")
+            return
+        tel = self.get_last_alidade_telemetry()
+        print(
+            f"{Colors.WARNING}Alidade BIOS ({a_cfg.alidade_id}, enabled={self.alidade_enabled}, "
+            f"clutch={self.alidade_enable_clutch}, console_scale={self.alidade_console_scale:.2f}):{Colors.ENDC}"
+        )
+        print(
+            f"  - L{a_cfg.dial_layer}->L{sorted(a_cfg.console_slices.keys())} | "
+            f"gate_g={tel.get('gate_g', 0.0):.4f} | chat_turn={tel.get('chat_turn_detected', False)} | "
+            f"clutch_attached={tel.get('clutch_attached', False)} | "
+            f"console_active={tel.get('console_active', False)} | "
+            f"short_circuited={tel.get('short_circuited', False)} | "
+            f"steps={tel.get('console_steps', 0)}"
+        )
+
     def chat_loop(self) -> None:
-        """Interactive terminal REPL supporting dynamic steering controls, `/warmth`, and `/amnesia`."""
+        """Interactive terminal REPL supporting dynamic steering controls, `/warmth`, `/amnesia`, `/bridges`, and `/alidade`."""
         ver_str = f"v{self.cartridge.version}" if self.cartridge is not None else "Base"
         print(
             f"\n{Colors.BOLD}--- Cartridge Player Ready [{self.backend.name.upper()} | {ver_str}] ---{Colors.ENDC}"
         )
         print(
             "Commands: /style <alpha>, /concept <val>, /logic <val>, /temp <val>, "
-            "/swap_style <dir>, /warmth [val|gamma <g>|auto|reset], /amnesia, /info, /mode, /step, /clear, /exit"
+            "/swap_style <dir>, /warmth [val|gamma <g>|auto|reset], /amnesia, "
+            "/bridges [on|off|coeff <v>|add <p>|remove <id>|reset|stats|<id> on|off], "
+            "/alidade [on|off|clutch on|off|scale <v>|mount <p>|unmount|stats], "
+            "/info, /mode, /step, /clear, /exit"
         )
         print(
             f"Current Config -> Style: {self.style_coeff}, Concept: {self.concept_coeff}, "
-            f"Logic: {self.logic_coeff}, Warmth(s_t): {self.plasticity.s_t:.4f}, "
+            f"Logic: {self.logic_coeff}, Bridge: {self.bridge_coeff} "
+            f"({'ON' if self.bridges_enabled else 'OFF'}), Warmth(s_t): {self.plasticity.s_t:.4f}, "
             f"Temp: {self.temp}, MaxTokens: {self.max_tokens}"
         )
 
@@ -1046,8 +1364,10 @@ class CartridgePlayer:
                     self.raw_context = ""
                     self.messages.clear()
                     self.reset_warmth()
+                    self.reset_bridge_state()
                     print(
-                        f"{Colors.WARNING}Context and warmth cleared (s_t={self.plasticity.s_t:.4f}).{Colors.ENDC}"
+                        f"{Colors.WARNING}Context and warmth cleared "
+                        f"(s_t={self.plasticity.s_t:.4f}, bridge state reset).{Colors.ENDC}"
                     )
                     continue
                 if cmd_lower == "/amnesia":
@@ -1056,6 +1376,110 @@ class CartridgePlayer:
                         f"{Colors.WARNING}Amnesia induced: explicit context wiped, subconscious "
                         f"warmth preserved (s_t={rem_s:.4f}, mean_theta_shift=-{self._mean_theta_shift():.4f}).{Colors.ENDC}"
                     )
+                    continue
+                if cmd_lower == "/bridges" or cmd_lower.startswith("/bridges "):
+                    parts = user_input.split()
+                    if len(parts) == 1 or parts[1].lower() in ("list", "stats", "telemetry"):
+                        self._print_bridges_status()
+                    elif parts[1].lower() in ("on", "off"):
+                        self.set_bridge_enabled(None, parts[1].lower() == "on")
+                        print(
+                            f"{Colors.WARNING}Bridges globally set to "
+                            f"{'ON' if self.bridges_enabled else 'OFF'}.{Colors.ENDC}"
+                        )
+                    elif parts[1].lower() == "reset":
+                        self.reset_bridge_state()
+                        print(f"{Colors.WARNING}Bridge state and telemetry reset.{Colors.ENDC}")
+                    elif parts[1].lower() == "coeff":
+                        try:
+                            self.bridge_coeff = float(parts[2])
+                            print(
+                                f"{Colors.WARNING}Bridge Coeff set to {self.bridge_coeff}{Colors.ENDC}"
+                            )
+                        except (IndexError, ValueError):
+                            print("Usage: /bridges coeff <val>")
+                    elif parts[1].lower() == "add":
+                        if len(parts) < 3:
+                            print("Usage: /bridges add <path_to_safetensors>")
+                        else:
+                            try:
+                                added = self.add_bridge(" ".join(parts[2:]))
+                                print(
+                                    f"{Colors.GREEN}Mounted bridge '{added.bridge_id}' "
+                                    f"(L{added.src_layer}->L{added.dst_layer}).{Colors.ENDC}"
+                                )
+                            except Exception as b_err:
+                                print(f"{Colors.FAIL}Failed to add bridge: {b_err}{Colors.ENDC}")
+                    elif parts[1].lower() == "remove":
+                        if len(parts) < 3:
+                            print("Usage: /bridges remove <bridge_id>")
+                        else:
+                            removed = self.remove_bridge(parts[2])
+                            print(
+                                f"{Colors.WARNING}Bridge '{parts[2]}' "
+                                f"{'removed' if removed else 'not found'}.{Colors.ENDC}"
+                            )
+                    elif len(parts) >= 3 and parts[2].lower() in ("on", "off"):
+                        try:
+                            flag = parts[2].lower() == "on"
+                            self.set_bridge_enabled(parts[1], flag)
+                            print(
+                                f"{Colors.WARNING}Bridge '{parts[1]}' set to "
+                                f"{'ON' if flag else 'OFF'}.{Colors.ENDC}"
+                            )
+                        except KeyError as k_err:
+                            print(f"{Colors.FAIL}{k_err}{Colors.ENDC}")
+                    else:
+                        print(
+                            "Usage: /bridges [on|off|coeff <val>|add <path>|remove <id>|reset|stats|<id> on|off]"
+                        )
+                    continue
+                if cmd_lower == "/alidade" or cmd_lower.startswith("/alidade "):
+                    parts = user_input.split()
+                    if len(parts) == 1 or parts[1].lower() in ("stats", "status", "telemetry"):
+                        self._print_alidade_status()
+                    elif parts[1].lower() in ("on", "off"):
+                        self.set_alidade_enabled(parts[1].lower() == "on")
+                        print(
+                            f"{Colors.WARNING}Alidade BIOS set to "
+                            f"{'ON' if self.alidade_enabled else 'OFF'}.{Colors.ENDC}"
+                        )
+                    elif parts[1].lower() == "clutch" and len(parts) >= 3 and parts[2].lower() in ("on", "off"):
+                        self.set_alidade_clutch(parts[2].lower() == "on")
+                        print(
+                            f"{Colors.WARNING}Alidade L0 clutch set to "
+                            f"{'ON' if self.alidade_enable_clutch else 'OFF'}.{Colors.ENDC}"
+                        )
+                    elif parts[1].lower() == "scale":
+                        try:
+                            self.set_alidade_clutch(
+                                self.alidade_enable_clutch, console_scale=float(parts[2])
+                            )
+                            print(
+                                f"{Colors.WARNING}Alidade console_scale set to "
+                                f"{self.alidade_console_scale:.4f}{Colors.ENDC}"
+                            )
+                        except (IndexError, ValueError):
+                            print("Usage: /alidade scale <val>")
+                    elif parts[1].lower() == "mount":
+                        if len(parts) < 3:
+                            print("Usage: /alidade mount <path_or_dir>")
+                        else:
+                            try:
+                                mounted = self.mount_alidade(" ".join(parts[2:]))
+                                print(
+                                    f"{Colors.GREEN}Mounted Alidade BIOS '{mounted.alidade_id}' "
+                                    f"(L{mounted.dial_layer}->L{sorted(mounted.console_slices.keys())}).{Colors.ENDC}"
+                                )
+                            except Exception as a_err:
+                                print(f"{Colors.FAIL}Failed to mount Alidade: {a_err}{Colors.ENDC}")
+                    elif parts[1].lower() == "unmount":
+                        self.unmount_alidade()
+                        print(f"{Colors.WARNING}Alidade BIOS unmounted.{Colors.ENDC}")
+                    else:
+                        print(
+                            "Usage: /alidade [on|off|clutch on|off|scale <v>|mount <p>|unmount|stats]"
+                        )
                     continue
                 if cmd_lower == "/warmth" or cmd_lower.startswith("/warmth "):
                     parts = user_input.split()
@@ -1168,7 +1592,7 @@ class CartridgePlayer:
 
                 print(
                     f"{Colors.BLUE}AI (S:{self.style_coeff} C:{self.concept_coeff} "
-                    f"L:{self.logic_coeff} W:{self.plasticity.s_t:.2f} T:{self.temp})...{Colors.ENDC}",
+                    f"L:{self.logic_coeff} B:{self.bridge_coeff} W:{self.plasticity.s_t:.2f} T:{self.temp})...{Colors.ENDC}",
                     end="",
                     flush=True,
                 )
@@ -1277,7 +1701,8 @@ def build_arg_parser(default_backend: str = "auto") -> argparse.ArgumentParser:
     parser.add_argument(
         "--cartridge",
         type=str,
-        required=True,
+        required=False,
+        default=None,
         help="Path to Cartridge directory containing manifest.json",
     )
     parser.add_argument(
@@ -1303,6 +1728,45 @@ def build_arg_parser(default_backend: str = "auto") -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Optional donor Cartridge directory to supply the Logic slot",
+    )
+    parser.add_argument(
+        "--bridge",
+        action="append",
+        default=None,
+        help="Mount a Slot 5 Synaptic Bridge .safetensors file (can be passed multiple times)",
+    )
+    parser.add_argument(
+        "--bridge_coeff",
+        type=float,
+        default=None,
+        help="Global scaling coefficient for Slot 5 Synaptic Bridges",
+    )
+    parser.add_argument(
+        "--no_bridges",
+        action="store_true",
+        help="Disable all Slot 5 Synaptic Bridges even if present in manifest",
+    )
+    parser.add_argument(
+        "--alidade",
+        type=str,
+        default=None,
+        help="Path to Alidade Console BIOS Prose Clutch .safetensors file or directory",
+    )
+    parser.add_argument(
+        "--no_alidade",
+        action="store_true",
+        help="Disable Alidade Console BIOS Prose Clutch even if mounted or in manifest",
+    )
+    parser.add_argument(
+        "--alidade_no_clutch",
+        action="store_true",
+        help="Disable L0 clutch_p_soft and fall back to Alidade console slices",
+    )
+    parser.add_argument(
+        "--alidade_console_scale",
+        type=float,
+        default=None,
+        help="Residual console scale when L0 Alidade clutch is active (default: 0.0)",
     )
     parser.add_argument(
         "--instruct",
@@ -1375,6 +1839,9 @@ def main(
     parser = build_arg_parser(default_backend=default_backend)
     args = parser.parse_args(argv)
 
+    if not args.cartridge and not args.bridge and not args.alidade:
+        parser.error("Provide --cartridge, --bridge, and/or --alidade.")
+
     try:
         player = CartridgePlayer(
             model_path=args.model_path,
@@ -1395,6 +1862,13 @@ def main(
             cognition_card=args.cognition_card,
             concept_card=args.concept_card,
             logic_card=args.logic_card,
+            bridge_files=args.bridge,
+            bridge_coeff=args.bridge_coeff,
+            no_bridges=args.no_bridges,
+            alidade_path=args.alidade,
+            no_alidade=args.no_alidade,
+            alidade_no_clutch=args.alidade_no_clutch,
+            alidade_console_scale=args.alidade_console_scale,
         )
     except ValueError as err:
         print(f"{Colors.FAIL}✘ {err}{Colors.ENDC}")

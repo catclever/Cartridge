@@ -11,12 +11,15 @@ Supports:
     `group_b_threshold_band` / `group_a_active_only`, bidirectional positive boost + negative
     suppression, per-layer gain/norm envelopes, attention-sink prefix masking, and False Free Will v2
     dynamic threshold sensitization `theta_t = theta_base - s_t * G`).
+  - Cartridge v2.2 (Slot 5 `bridges`: pure conjunctive dual-factor `A ⊗ B -> C` conditional
+    dormant synaptic bridges, `scheme_c_sparse_synaptic_bridge_v1`, `per_turn_stateless` Phase 1).
 """
 
 import copy
 import importlib.util
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -25,6 +28,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
+from safetensors import safe_open
 from safetensors.numpy import load_file as load_safetensors_numpy
 from safetensors.numpy import save_file as save_safetensors_numpy
 
@@ -38,6 +42,22 @@ FORBIDDEN_SOFTPLUS_MODES = frozenset(
 )
 SAE_SECTION_TYPES = frozenset(
     {"sae_slice", "sae_soft_clamp", "sae_bidirectional", "sae_sensitized"}
+)
+
+LEGAL_BRIDGE_STATE_MODES: Tuple[str, ...] = ("per_turn_stateless",)
+LEGAL_BRIDGE_BANK_TYPES: Tuple[str, ...] = ("synaptic_bridge_bank",)
+ALIDADE_FORMAT_ID = "alidade_context_gated_register_furnace_v1"
+FORBIDDEN_BRIDGE_MODES = frozenset(
+    {
+        "single_factor",
+        "unary",
+        "a_to_c",
+        "additive",
+        "additive_or",
+        "additive_ablation",
+        "unconditional",
+        "unconditional_ablation",
+    }
 )
 
 _FORBIDDEN_4BIT_RE = re.compile(
@@ -363,6 +383,2337 @@ class LayerSaeSlice:
         )
 
 
+def _check_finite_array(arr: np.ndarray, name: str, owner: str = "SynapticBridgeItem") -> None:
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"Non-finite values detected in {owner}.{name}.")
+
+
+def _validate_forbidden_bridge_mode(cfg: Optional[Dict[str, Any]], context: str) -> None:
+    if not isinstance(cfg, dict):
+        return
+    if cfg.get("single_factor") is True:
+        raise ValueError(
+            f"Forbidden single-factor bridge flag in {context}: "
+            "Cartridge v2.2 bridges strictly require conjunctive dual-factor A ⊗ B -> C."
+        )
+    for key in ("mode", "bridge_mode", "factor_mode", "ablation_mode", "type"):
+        val = cfg.get(key)
+        if isinstance(val, str):
+            norm = val.strip().lower()
+            if norm in FORBIDDEN_BRIDGE_MODES:
+                raise ValueError(
+                    f"Forbidden bridge {key}='{val}' in {context}! "
+                    "Only conjunctive dual-factor A ⊗ B -> C bridges are permitted."
+                )
+
+
+@dataclass
+class SynapticBridgeItem:
+    """
+    Cartridge v2.2 Slot 5 Pure Conjunctive Dual-Factor Conditional Dormant Synaptic Bridge (`A ⊗ B -> C`).
+
+    Observes raw upstream activations at `src_layer` via disjoint factor probes `A` and `B`,
+    computes causal outer-product conjunction `phi_t = a_t ⊗ b_t` and gated sensitization
+    `s_bridge = tanh(u_t / (c_target + 1e-6)) * I[s_raw > deadzone]`, and conditionally writes
+    sensitized threshold-band steering to `dst_layer` with O(1) short-circuiting when dormant.
+    """
+
+    bridge_id: str
+    src_layer: int
+    dst_layer: int
+    file_path: str = ""
+    rule_name: str = "custom"
+    enabled: bool = True
+    clamp_mode: str = "group_b_threshold_band"
+    apply_b_dec_to_input_A: bool = False
+    apply_b_dec_to_input_B: bool = False
+    apply_b_dec_to_input_C: bool = False
+    d_content_guard: Optional[int] = None
+    gate_deadzone: float = 0.24
+    sensitization_kappa: float = 0.55
+    alpha_pos: float = 4.5
+    alpha_neg: float = 1.2
+    max_delta_ratio: Optional[float] = 0.22
+    skip_prefix_positions: int = 2
+
+    # Upstream factor A
+    A_feature_indices: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.int64))
+    A_W_enc: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
+    A_b_enc: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    A_theta: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    A_ref_levels_p75: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    A_b_dec: Optional[np.ndarray] = None
+
+    # Upstream factor B
+    B_feature_indices: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.int64))
+    B_W_enc: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
+    B_b_enc: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    B_theta: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    B_ref_levels_p75: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    B_b_dec: Optional[np.ndarray] = None
+
+    # Downstream consequence C (positive + optional negative)
+    C_pos_indices: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.int64))
+    C_W_enc_pos: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
+    C_b_enc_pos: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    C_W_dec_pos: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
+    C_theta_base_pos: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    C_q85_neutral_pos: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    C_sensitivity_G_pos: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    C_band_width_pos: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    C_target_levels_pos: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+
+    C_neg_indices: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.int64))
+    C_W_enc_neg: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
+    C_b_enc_neg: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    C_W_dec_neg: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
+    C_theta_neg: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    C_band_width_neg: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    C_b_dec: Optional[np.ndarray] = None
+
+    # Cross-layer bilinear matrix [M_pos, K_A * K_B]
+    M_pos: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
+
+    def __post_init__(self) -> None:
+        self.bridge_id = str(self.bridge_id or "").strip()
+        if not self.bridge_id:
+            raise ValueError("SynapticBridgeItem.bridge_id must be a non-empty string.")
+
+        self.src_layer = int(self.src_layer)
+        self.dst_layer = int(self.dst_layer)
+        if self.src_layer < 0 or self.src_layer >= self.dst_layer:
+            raise ValueError(
+                f"SynapticBridgeItem '{self.bridge_id}' requires 0 <= src_layer < dst_layer, "
+                f"got src_layer={self.src_layer}, dst_layer={self.dst_layer}."
+            )
+
+        self.file_path = str(self.file_path or "")
+        self.rule_name = str(self.rule_name or "custom")
+        self.enabled = bool(self.enabled)
+        self.clamp_mode = validate_clamp_mode(self.clamp_mode, allow_legacy_v2_0=False)
+        self.apply_b_dec_to_input_A = bool(self.apply_b_dec_to_input_A)
+        self.apply_b_dec_to_input_B = bool(self.apply_b_dec_to_input_B)
+        self.apply_b_dec_to_input_C = bool(self.apply_b_dec_to_input_C)
+
+        self.gate_deadzone = float(self.gate_deadzone)
+        if not (0.0 <= self.gate_deadzone < 1.0):
+            raise ValueError(
+                f"Bridge '{self.bridge_id}' gate_deadzone must be in [0.0, 1.0), got {self.gate_deadzone}."
+            )
+        self.sensitization_kappa = float(self.sensitization_kappa)
+        if not (0.0 <= self.sensitization_kappa <= 1.0):
+            raise ValueError(
+                f"Bridge '{self.bridge_id}' sensitization_kappa must be in [0.0, 1.0], "
+                f"got {self.sensitization_kappa}."
+            )
+        self.alpha_pos = float(self.alpha_pos)
+        if self.alpha_pos < 0.0:
+            raise ValueError(f"Bridge '{self.bridge_id}' alpha_pos must be >= 0.0, got {self.alpha_pos}.")
+        self.alpha_neg = float(self.alpha_neg)
+        if self.alpha_neg < 0.0:
+            raise ValueError(f"Bridge '{self.bridge_id}' alpha_neg must be >= 0.0, got {self.alpha_neg}.")
+        if self.max_delta_ratio is not None:
+            self.max_delta_ratio = float(self.max_delta_ratio)
+            if not (0.0 < self.max_delta_ratio <= 1.0):
+                raise ValueError(
+                    f"Bridge '{self.bridge_id}' max_delta_ratio must be in (0.0, 1.0] or None, "
+                    f"got {self.max_delta_ratio}."
+                )
+        self.skip_prefix_positions = int(self.skip_prefix_positions)
+        if self.skip_prefix_positions < 0:
+            raise ValueError(
+                f"Bridge '{self.bridge_id}' skip_prefix_positions must be >= 0, "
+                f"got {self.skip_prefix_positions}."
+            )
+
+        # Normalize index arrays
+        self.A_feature_indices = np.ascontiguousarray(self.A_feature_indices, dtype=np.int64).reshape(-1)
+        self.B_feature_indices = np.ascontiguousarray(self.B_feature_indices, dtype=np.int64).reshape(-1)
+        self.C_pos_indices = np.ascontiguousarray(self.C_pos_indices, dtype=np.int64).reshape(-1)
+        self.C_neg_indices = np.ascontiguousarray(self.C_neg_indices, dtype=np.int64).reshape(-1)
+
+        k_a = int(self.A_feature_indices.shape[0])
+        k_b = int(self.B_feature_indices.shape[0])
+        if k_a <= 0 or k_b <= 0:
+            raise ValueError(
+                f"Bridge '{self.bridge_id}' violates conjunctive dual-factor invariant: "
+                f"K_A={k_a}, K_B={k_b}. Both A and B must be non-empty."
+            )
+
+        if (
+            np.any(self.A_feature_indices < 0)
+            or np.any(self.B_feature_indices < 0)
+            or np.any(self.C_pos_indices < 0)
+            or np.any(self.C_neg_indices < 0)
+        ):
+            raise ValueError(f"Bridge '{self.bridge_id}' feature indices must all be >= 0.")
+
+        overlap = set(self.A_feature_indices.tolist()) & set(self.B_feature_indices.tolist())
+        if overlap:
+            raise ValueError(
+                f"Bridge '{self.bridge_id}' upstream factors A and B must be disjoint; "
+                f"overlapping indices: {sorted(overlap)[:8]}"
+            )
+
+        # Normalize matrices & vectors
+        self.A_W_enc = np.ascontiguousarray(self.A_W_enc, dtype=np.float32)
+        self.B_W_enc = np.ascontiguousarray(self.B_W_enc, dtype=np.float32)
+        self.C_W_enc_pos = np.ascontiguousarray(self.C_W_enc_pos, dtype=np.float32)
+        self.C_W_dec_pos = np.ascontiguousarray(self.C_W_dec_pos, dtype=np.float32)
+        self.M_pos = np.ascontiguousarray(self.M_pos, dtype=np.float32)
+
+        if self.A_W_enc.ndim != 2 or self.A_W_enc.shape[0] != k_a or self.A_W_enc.shape[1] <= 0:
+            raise ValueError(
+                f"Bridge '{self.bridge_id}' A_W_enc must have shape ({k_a}, d_model > 0), got {self.A_W_enc.shape}."
+            )
+        d_model = int(self.A_W_enc.shape[1])
+
+        if self.B_W_enc.shape != (k_b, d_model):
+            raise ValueError(
+                f"Bridge '{self.bridge_id}' B_W_enc shape {self.B_W_enc.shape} != expected ({k_b}, {d_model})."
+            )
+
+        m_pos = int(self.C_pos_indices.shape[0])
+        if m_pos <= 0:
+            raise ValueError(f"Bridge '{self.bridge_id}' C_pos_indices must be non-empty (M_pos > 0).")
+        if self.C_W_enc_pos.shape != (m_pos, d_model):
+            raise ValueError(
+                f"Bridge '{self.bridge_id}' C_W_enc_pos shape {self.C_W_enc_pos.shape} != expected ({m_pos}, {d_model})."
+            )
+        if self.C_W_dec_pos.shape != (d_model, m_pos):
+            raise ValueError(
+                f"Bridge '{self.bridge_id}' C_W_dec_pos shape {self.C_W_dec_pos.shape} != expected ({d_model}, {m_pos})."
+            )
+
+        self.A_b_enc = np.ascontiguousarray(self.A_b_enc, dtype=np.float32).reshape(-1)
+        self.A_theta = np.ascontiguousarray(self.A_theta, dtype=np.float32).reshape(-1)
+        self.A_ref_levels_p75 = np.ascontiguousarray(self.A_ref_levels_p75, dtype=np.float32).reshape(-1)
+        if (
+            self.A_b_enc.shape != (k_a,)
+            or self.A_theta.shape != (k_a,)
+            or self.A_ref_levels_p75.shape != (k_a,)
+        ):
+            raise ValueError(f"Bridge '{self.bridge_id}' A 1D vector lengths must equal K_A={k_a}.")
+        _check_finite_array(self.A_W_enc, "A_W_enc")
+        _check_finite_array(self.A_b_enc, "A_b_enc")
+        _check_finite_array(self.A_theta, "A_theta")
+        _check_finite_array(self.A_ref_levels_p75, "A_ref_levels_p75")
+        self.A_ref_levels_p75 = np.maximum(self.A_ref_levels_p75, 1e-4).astype(np.float32)
+
+        self.B_b_enc = np.ascontiguousarray(self.B_b_enc, dtype=np.float32).reshape(-1)
+        self.B_theta = np.ascontiguousarray(self.B_theta, dtype=np.float32).reshape(-1)
+        self.B_ref_levels_p75 = np.ascontiguousarray(self.B_ref_levels_p75, dtype=np.float32).reshape(-1)
+        if (
+            self.B_b_enc.shape != (k_b,)
+            or self.B_theta.shape != (k_b,)
+            or self.B_ref_levels_p75.shape != (k_b,)
+        ):
+            raise ValueError(f"Bridge '{self.bridge_id}' B 1D vector lengths must equal K_B={k_b}.")
+        _check_finite_array(self.B_W_enc, "B_W_enc")
+        _check_finite_array(self.B_b_enc, "B_b_enc")
+        _check_finite_array(self.B_theta, "B_theta")
+        _check_finite_array(self.B_ref_levels_p75, "B_ref_levels_p75")
+        self.B_ref_levels_p75 = np.maximum(self.B_ref_levels_p75, 1e-4).astype(np.float32)
+
+        self.C_b_enc_pos = np.ascontiguousarray(self.C_b_enc_pos, dtype=np.float32).reshape(-1)
+        self.C_theta_base_pos = np.ascontiguousarray(self.C_theta_base_pos, dtype=np.float32).reshape(-1)
+        # Preserve negative q85_neutral values strictly (NEVER clip at 0.0)
+        self.C_q85_neutral_pos = np.ascontiguousarray(self.C_q85_neutral_pos, dtype=np.float32).reshape(-1)
+        self.C_sensitivity_G_pos = np.ascontiguousarray(
+            self.C_sensitivity_G_pos, dtype=np.float32
+        ).reshape(-1)
+        self.C_band_width_pos = np.ascontiguousarray(self.C_band_width_pos, dtype=np.float32).reshape(-1)
+        self.C_target_levels_pos = np.ascontiguousarray(
+            self.C_target_levels_pos, dtype=np.float32
+        ).reshape(-1)
+
+        for vec_name, vec in (
+            ("C_b_enc_pos", self.C_b_enc_pos),
+            ("C_theta_base_pos", self.C_theta_base_pos),
+            ("C_q85_neutral_pos", self.C_q85_neutral_pos),
+            ("C_sensitivity_G_pos", self.C_sensitivity_G_pos),
+            ("C_band_width_pos", self.C_band_width_pos),
+            ("C_target_levels_pos", self.C_target_levels_pos),
+        ):
+            if vec.shape != (m_pos,):
+                raise ValueError(
+                    f"Bridge '{self.bridge_id}' {vec_name} shape {vec.shape} != expected ({m_pos},)."
+                )
+            _check_finite_array(vec, vec_name)
+
+        _check_finite_array(self.C_W_enc_pos, "C_W_enc_pos")
+        _check_finite_array(self.C_W_dec_pos, "C_W_dec_pos")
+        if np.any(self.C_sensitivity_G_pos < -1e-6):
+            raise ValueError(
+                f"Bridge '{self.bridge_id}' C_sensitivity_G_pos must be >= -1e-6, "
+                f"min={float(np.min(self.C_sensitivity_G_pos))}."
+            )
+        self.C_sensitivity_G_pos = np.maximum(self.C_sensitivity_G_pos, 0.0).astype(np.float32)
+
+        # Normalize optional C_neg arrays
+        m_neg = int(self.C_neg_indices.shape[0])
+        if m_neg == 0:
+            self.C_W_enc_neg = np.zeros((0, d_model), dtype=np.float32)
+            self.C_W_dec_neg = np.zeros((d_model, 0), dtype=np.float32)
+            self.C_b_enc_neg = np.zeros((0,), dtype=np.float32)
+            self.C_theta_neg = np.zeros((0,), dtype=np.float32)
+            self.C_band_width_neg = np.zeros((0,), dtype=np.float32)
+        else:
+            self.C_W_enc_neg = np.ascontiguousarray(self.C_W_enc_neg, dtype=np.float32)
+            self.C_W_dec_neg = np.ascontiguousarray(self.C_W_dec_neg, dtype=np.float32)
+            self.C_b_enc_neg = np.ascontiguousarray(self.C_b_enc_neg, dtype=np.float32).reshape(-1)
+            self.C_theta_neg = np.ascontiguousarray(self.C_theta_neg, dtype=np.float32).reshape(-1)
+            self.C_band_width_neg = np.ascontiguousarray(
+                self.C_band_width_neg, dtype=np.float32
+            ).reshape(-1)
+            if self.C_W_enc_neg.shape != (m_neg, d_model):
+                raise ValueError(
+                    f"Bridge '{self.bridge_id}' C_W_enc_neg shape {self.C_W_enc_neg.shape} != expected ({m_neg}, {d_model})."
+                )
+            if self.C_W_dec_neg.shape != (d_model, m_neg):
+                raise ValueError(
+                    f"Bridge '{self.bridge_id}' C_W_dec_neg shape {self.C_W_dec_neg.shape} != expected ({d_model}, {m_neg})."
+                )
+            for vec_name, vec in (
+                ("C_b_enc_neg", self.C_b_enc_neg),
+                ("C_theta_neg", self.C_theta_neg),
+                ("C_band_width_neg", self.C_band_width_neg),
+            ):
+                if vec.shape != (m_neg,):
+                    raise ValueError(
+                        f"Bridge '{self.bridge_id}' {vec_name} shape {vec.shape} != expected ({m_neg},)."
+                    )
+                _check_finite_array(vec, vec_name)
+            _check_finite_array(self.C_W_enc_neg, "C_W_enc_neg")
+            _check_finite_array(self.C_W_dec_neg, "C_W_dec_neg")
+
+        # Validate b_dec vectors & apply_b_dec_to_input invariants
+        for side, flag, attr_name in (
+            ("A", self.apply_b_dec_to_input_A, "A_b_dec"),
+            ("B", self.apply_b_dec_to_input_B, "B_b_dec"),
+            ("C", self.apply_b_dec_to_input_C, "C_b_dec"),
+        ):
+            b_dec_val = getattr(self, attr_name)
+            if b_dec_val is not None:
+                arr = np.ascontiguousarray(b_dec_val, dtype=np.float32).reshape(-1)
+                if arr.shape != (d_model,):
+                    raise ValueError(
+                        f"Bridge '{self.bridge_id}' {attr_name} shape {arr.shape} != expected ({d_model},)."
+                    )
+                _check_finite_array(arr, attr_name)
+                setattr(self, attr_name, arr)
+            elif flag:
+                raise ValueError(
+                    f"Bridge '{self.bridge_id}' has apply_b_dec_to_input_{side}=True "
+                    f"but {attr_name} is None."
+                )
+
+        # Validate d_content_guard (e.g. PP-MSAE B_content boundary)
+        if self.d_content_guard is not None:
+            self.d_content_guard = int(self.d_content_guard)
+            if self.d_content_guard <= 0:
+                raise ValueError(
+                    f"Bridge '{self.bridge_id}' d_content_guard must be > 0, got {self.d_content_guard}."
+                )
+            if np.any(self.C_pos_indices >= self.d_content_guard):
+                bad = self.C_pos_indices[self.C_pos_indices >= self.d_content_guard]
+                raise ValueError(
+                    f"Bridge '{self.bridge_id}' C_pos_indices {bad.tolist()[:8]} violate "
+                    f"d_content_guard={self.d_content_guard} (PP-MSAE B_delta write forbidden)."
+                )
+            if m_neg > 0 and np.any(self.C_neg_indices >= self.d_content_guard):
+                bad = self.C_neg_indices[self.C_neg_indices >= self.d_content_guard]
+                raise ValueError(
+                    f"Bridge '{self.bridge_id}' C_neg_indices {bad.tolist()[:8]} violate "
+                    f"d_content_guard={self.d_content_guard} (PP-MSAE B_delta write forbidden)."
+                )
+
+        # Validate bilinear conjunction matrix M_pos
+        if self.M_pos.shape != (m_pos, k_a * k_b):
+            raise ValueError(
+                f"Bridge '{self.bridge_id}' M_pos shape {self.M_pos.shape} != expected ({m_pos}, {k_a * k_b})."
+            )
+        _check_finite_array(self.M_pos, "M_pos")
+        if np.any(self.M_pos < 0.0):
+            raise ValueError(
+                f"Bridge '{self.bridge_id}' M_pos must be strictly non-negative (>= 0.0), "
+                f"min={float(np.min(self.M_pos))}."
+            )
+
+    @property
+    def k_a(self) -> int:
+        return int(self.A_feature_indices.shape[0])
+
+    @property
+    def k_b(self) -> int:
+        return int(self.B_feature_indices.shape[0])
+
+    @property
+    def num_pos(self) -> int:
+        return int(self.C_pos_indices.shape[0])
+
+    @property
+    def num_neg(self) -> int:
+        return int(self.C_neg_indices.shape[0])
+
+    @property
+    def d_model(self) -> int:
+        return int(self.A_W_enc.shape[1])
+
+    def sparsity_stats(self) -> Dict[str, Any]:
+        total = int(self.M_pos.size)
+        nonzero = int(np.count_nonzero(self.M_pos > 0.0))
+        return {
+            "k_a": self.k_a,
+            "k_b": self.k_b,
+            "num_pos": self.num_pos,
+            "num_neg": self.num_neg,
+            "d_model": self.d_model,
+            "m_total": total,
+            "m_nonzero": nonzero,
+            "m_density": (float(nonzero) / float(total)) if total > 0 else 0.0,
+        }
+
+    def effective_probe_bias_A(self) -> np.ndarray:
+        if self.apply_b_dec_to_input_A and self.A_b_dec is not None:
+            return (
+                self.A_b_enc.astype(np.float64)
+                - (self.A_W_enc.astype(np.float64) @ self.A_b_dec.astype(np.float64))
+            ).astype(np.float32)
+        return np.ascontiguousarray(self.A_b_enc, dtype=np.float32)
+
+    def effective_probe_bias_B(self) -> np.ndarray:
+        if self.apply_b_dec_to_input_B and self.B_b_dec is not None:
+            return (
+                self.B_b_enc.astype(np.float64)
+                - (self.B_W_enc.astype(np.float64) @ self.B_b_dec.astype(np.float64))
+            ).astype(np.float32)
+        return np.ascontiguousarray(self.B_b_enc, dtype=np.float32)
+
+
+def _read_bridge_config_metadata(path: str) -> Dict[str, Any]:
+    stem, _ = os.path.splitext(path)
+    cfg_path = f"{stem}_config.json"
+    if os.path.isfile(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError(f"Bridge config '{cfg_path}' must be a JSON object.")
+        return data
+
+    try:
+        with safe_open(path, framework="numpy") as f:
+            meta = f.metadata()
+        if isinstance(meta, dict) and meta.get("bridge_config"):
+            raw = meta["bridge_config"]
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+            if isinstance(parsed, dict):
+                return parsed
+    except Exception:
+        pass
+    return {}
+
+
+def _load_bridge_raw_tensors(path: str) -> Dict[str, np.ndarray]:
+    try:
+        return load_safetensors_numpy(path)
+    except Exception:
+        from safetensors.torch import load_file as load_st_torch
+
+        raw_pt = load_st_torch(path, device="cpu")
+        out: Dict[str, np.ndarray] = {}
+        for k, v in raw_pt.items():
+            if k.endswith("_indices"):
+                out[k] = np.ascontiguousarray(v.detach().cpu().numpy(), dtype=np.int64)
+            else:
+                out[k] = np.ascontiguousarray(v.detach().cpu().float().numpy(), dtype=np.float32)
+        return out
+
+
+def _pick_first_non_none(*values: Any) -> Any:
+    for v in values:
+        if v is not None:
+            return v
+    return None
+
+
+def load_synaptic_bridge_safetensors(
+    path: str,
+    *,
+    bridge_id: Optional[str] = None,
+    overrides: Optional[Dict[str, Any]] = None,
+    section_defaults: Optional[Dict[str, Any]] = None,
+) -> SynapticBridgeItem:
+    """
+    Load a `scheme_c_sparse_synaptic_bridge_v1` `.safetensors` + companion `_config.json` (or
+    embedded `bridge_config` metadata), preserving `int64` feature indices and enforcing all v2.2 guardrails.
+    """
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Synaptic bridge file not found: {path}")
+
+    tensors = _load_bridge_raw_tensors(path)
+    cfg = _read_bridge_config_metadata(path)
+    ov = dict(overrides) if overrides is not None else {}
+    sec_def = dict(section_defaults) if section_defaults is not None else {}
+
+    _validate_forbidden_bridge_mode(cfg, f"bridge config for '{path}'")
+    _validate_forbidden_bridge_mode(ov, f"manifest overrides for '{path}'")
+
+    # Layer resolution & consistency check
+    cfg_src = _pick_first_non_none(cfg.get("source_layer"), cfg.get("src_layer"))
+    cfg_dst = _pick_first_non_none(cfg.get("target_layer"), cfg.get("dst_layer"))
+    ov_src = _pick_first_non_none(ov.get("src_layer"), ov.get("source_layer"))
+    ov_dst = _pick_first_non_none(ov.get("dst_layer"), ov.get("target_layer"))
+
+    if cfg_src is not None and ov_src is not None and int(cfg_src) != int(ov_src):
+        raise ValueError(
+            f"Bridge '{path}' src_layer mismatch: config specifies {int(cfg_src)}, "
+            f"manifest override specifies {int(ov_src)}."
+        )
+    if cfg_dst is not None and ov_dst is not None and int(cfg_dst) != int(ov_dst):
+        raise ValueError(
+            f"Bridge '{path}' dst_layer mismatch: config specifies {int(cfg_dst)}, "
+            f"manifest override specifies {int(ov_dst)}."
+        )
+
+    src_layer_val = _pick_first_non_none(ov_src, cfg_src, sec_def.get("src_layer"))
+    dst_layer_val = _pick_first_non_none(ov_dst, cfg_dst, sec_def.get("dst_layer"))
+    if src_layer_val is None or dst_layer_val is None:
+        raise ValueError(f"Bridge '{path}' must specify both src_layer and dst_layer.")
+
+    # Bridge ID precedence
+    stem_name = os.path.splitext(os.path.basename(path))[0]
+    eff_id = _pick_first_non_none(
+        bridge_id if (bridge_id is not None and str(bridge_id).strip()) else None,
+        ov.get("id"),
+        ov.get("bridge_id"),
+        cfg.get("bridge_id"),
+        cfg.get("id"),
+        stem_name,
+    )
+
+    # Per-slice apply_b_dec_to_input authority
+    def _resolve_apply_b_dec(slice_key: str) -> bool:
+        slice_dict = cfg.get(slice_key)
+        if isinstance(slice_dict, dict) and slice_dict.get("apply_b_dec_to_input") is not None:
+            return bool(slice_dict["apply_b_dec_to_input"])
+        side_letter = slice_key.split("_")[-1]
+        if cfg.get(f"apply_b_dec_to_input_{side_letter}") is not None:
+            return bool(cfg[f"apply_b_dec_to_input_{side_letter}"])
+        if ov.get("apply_b_dec_to_input") is not None:
+            return bool(ov["apply_b_dec_to_input"])
+        if cfg.get("apply_b_dec_to_input") is not None:
+            return bool(cfg["apply_b_dec_to_input"])
+        if sec_def.get("apply_b_dec_to_input") is not None:
+            return bool(sec_def["apply_b_dec_to_input"])
+        return False
+
+    apply_b_dec_A = _resolve_apply_b_dec("slice_A")
+    apply_b_dec_B = _resolve_apply_b_dec("slice_B")
+    apply_b_dec_C = _resolve_apply_b_dec("slice_C")
+
+    # Strict d_content_guard: min when both cfg slice_C and overrides specify non-None
+    slice_c_cfg = cfg.get("slice_C") if isinstance(cfg.get("slice_C"), dict) else {}
+    cfg_guard = _pick_first_non_none(slice_c_cfg.get("d_content_guard"), cfg.get("d_content_guard"))
+    ov_guard = ov.get("d_content_guard")
+    if cfg_guard is not None and ov_guard is not None:
+        eff_guard: Optional[int] = min(int(cfg_guard), int(ov_guard))
+    else:
+        raw_guard = _pick_first_non_none(cfg_guard, ov_guard, sec_def.get("d_content_guard"))
+        eff_guard = int(raw_guard) if raw_guard is not None else None
+
+    # Hyperparameter precedence: overrides > cfg > section_defaults > defaults
+    eff_gate_deadzone = float(
+        _pick_first_non_none(
+            ov.get("gate_deadzone"),
+            cfg.get("gate_deadzone"),
+            cfg.get("deadzone"),
+            sec_def.get("gate_deadzone"),
+            0.24,
+        )
+    )
+    eff_kappa = float(
+        _pick_first_non_none(
+            ov.get("sensitization_kappa"),
+            ov.get("kappa"),
+            cfg.get("sensitization_kappa"),
+            cfg.get("kappa"),
+            sec_def.get("sensitization_kappa"),
+            0.55,
+        )
+    )
+    eff_alpha_pos = float(
+        _pick_first_non_none(
+            ov.get("alpha_pos"),
+            cfg.get("alpha_pos"),
+            sec_def.get("alpha_pos"),
+            4.5,
+        )
+    )
+    eff_alpha_neg = float(
+        _pick_first_non_none(
+            ov.get("alpha_neg"),
+            cfg.get("alpha_neg"),
+            sec_def.get("alpha_neg"),
+            1.2,
+        )
+    )
+    eff_max_delta_ratio_raw = _pick_first_non_none(
+        ov.get("max_delta_ratio"),
+        cfg.get("max_delta_ratio"),
+        sec_def.get("max_delta_ratio"),
+        0.22,
+    )
+    eff_max_delta_ratio = (
+        float(eff_max_delta_ratio_raw) if eff_max_delta_ratio_raw is not None else None
+    )
+    eff_clamp_mode = str(
+        _pick_first_non_none(
+            ov.get("clamp_mode"),
+            cfg.get("clamp_mode"),
+            sec_def.get("clamp_mode"),
+            "group_b_threshold_band",
+        )
+    )
+    eff_skip_prefix = int(
+        _pick_first_non_none(
+            ov.get("skip_prefix_positions"),
+            cfg.get("skip_prefix_positions"),
+            sec_def.get("skip_prefix_positions"),
+            2,
+        )
+    )
+    eff_enabled = bool(
+        _pick_first_non_none(ov.get("enabled"), cfg.get("enabled"), sec_def.get("enabled"), True)
+    )
+    eff_rule_name = str(
+        _pick_first_non_none(
+            ov.get("rule_name"), cfg.get("rule_name"), cfg.get("rule"), sec_def.get("rule_name"), "custom"
+        )
+    )
+
+    # Required tensors
+    A_W_enc = np.ascontiguousarray(tensors["A_W_enc"], dtype=np.float32)
+    B_W_enc = np.ascontiguousarray(tensors["B_W_enc"], dtype=np.float32)
+    C_W_enc_pos = np.ascontiguousarray(tensors["C_W_enc_pos"], dtype=np.float32)
+    C_W_dec_pos = np.ascontiguousarray(tensors["C_W_dec_pos"], dtype=np.float32)
+    d_model = int(A_W_enc.shape[1]) if A_W_enc.ndim == 2 else 0
+    m_pos = int(C_W_enc_pos.shape[0]) if C_W_enc_pos.ndim == 2 else 0
+
+    # Optional C_neg tensors (0-row default when omitted)
+    has_neg = (
+        "C_neg_indices" in tensors
+        and "C_W_enc_neg" in tensors
+        and int(tensors["C_neg_indices"].shape[0]) > 0
+        and int(tensors["C_W_enc_neg"].shape[0]) > 0
+    )
+    if has_neg:
+        C_neg_indices = np.ascontiguousarray(tensors["C_neg_indices"], dtype=np.int64)
+        C_W_enc_neg = np.ascontiguousarray(tensors["C_W_enc_neg"], dtype=np.float32)
+        C_W_dec_neg = np.ascontiguousarray(tensors["C_W_dec_neg"], dtype=np.float32)
+        m_neg = int(C_neg_indices.shape[0])
+        C_b_enc_neg = np.ascontiguousarray(
+            tensors.get("C_b_enc_neg", np.zeros((m_neg,), dtype=np.float32)), dtype=np.float32
+        )
+        C_theta_neg = np.ascontiguousarray(
+            tensors.get("C_theta_neg", np.zeros((m_neg,), dtype=np.float32)), dtype=np.float32
+        )
+        C_band_width_neg = np.ascontiguousarray(
+            tensors.get("C_band_width_neg", np.full((m_neg,), 0.05, dtype=np.float32)),
+            dtype=np.float32,
+        )
+    else:
+        C_neg_indices = np.zeros((0,), dtype=np.int64)
+        C_W_enc_neg = np.zeros((0, d_model), dtype=np.float32)
+        C_W_dec_neg = np.zeros((d_model, 0), dtype=np.float32)
+        C_b_enc_neg = np.zeros((0,), dtype=np.float32)
+        C_theta_neg = np.zeros((0,), dtype=np.float32)
+        C_band_width_neg = np.zeros((0,), dtype=np.float32)
+
+    return SynapticBridgeItem(
+        bridge_id=str(eff_id),
+        src_layer=int(src_layer_val),
+        dst_layer=int(dst_layer_val),
+        file_path=str(path),
+        rule_name=eff_rule_name,
+        enabled=eff_enabled,
+        clamp_mode=eff_clamp_mode,
+        apply_b_dec_to_input_A=apply_b_dec_A,
+        apply_b_dec_to_input_B=apply_b_dec_B,
+        apply_b_dec_to_input_C=apply_b_dec_C,
+        d_content_guard=eff_guard,
+        gate_deadzone=eff_gate_deadzone,
+        sensitization_kappa=eff_kappa,
+        alpha_pos=eff_alpha_pos,
+        alpha_neg=eff_alpha_neg,
+        max_delta_ratio=eff_max_delta_ratio,
+        skip_prefix_positions=eff_skip_prefix,
+        A_feature_indices=np.ascontiguousarray(tensors["A_feature_indices"], dtype=np.int64),
+        A_W_enc=A_W_enc,
+        A_b_enc=np.ascontiguousarray(tensors["A_b_enc"], dtype=np.float32),
+        A_theta=np.ascontiguousarray(tensors["A_theta"], dtype=np.float32),
+        A_ref_levels_p75=np.ascontiguousarray(tensors["A_ref_levels_p75"], dtype=np.float32),
+        A_b_dec=(
+            np.ascontiguousarray(tensors["A_b_dec"], dtype=np.float32)
+            if "A_b_dec" in tensors
+            else None
+        ),
+        B_feature_indices=np.ascontiguousarray(tensors["B_feature_indices"], dtype=np.int64),
+        B_W_enc=B_W_enc,
+        B_b_enc=np.ascontiguousarray(tensors["B_b_enc"], dtype=np.float32),
+        B_theta=np.ascontiguousarray(tensors["B_theta"], dtype=np.float32),
+        B_ref_levels_p75=np.ascontiguousarray(tensors["B_ref_levels_p75"], dtype=np.float32),
+        B_b_dec=(
+            np.ascontiguousarray(tensors["B_b_dec"], dtype=np.float32)
+            if "B_b_dec" in tensors
+            else None
+        ),
+        C_pos_indices=np.ascontiguousarray(tensors["C_pos_indices"], dtype=np.int64),
+        C_W_enc_pos=C_W_enc_pos,
+        C_b_enc_pos=np.ascontiguousarray(tensors["C_b_enc_pos"], dtype=np.float32),
+        C_W_dec_pos=C_W_dec_pos,
+        C_theta_base_pos=np.ascontiguousarray(tensors["C_theta_base_pos"], dtype=np.float32),
+        C_q85_neutral_pos=np.ascontiguousarray(
+            tensors.get("C_q85_neutral_pos", np.zeros((m_pos,), dtype=np.float32)),
+            dtype=np.float32,
+        ),
+        C_sensitivity_G_pos=np.ascontiguousarray(
+            tensors.get("C_sensitivity_G_pos", np.zeros((m_pos,), dtype=np.float32)),
+            dtype=np.float32,
+        ),
+        C_band_width_pos=np.ascontiguousarray(
+            tensors.get("C_band_width_pos", np.full((m_pos,), 0.05, dtype=np.float32)),
+            dtype=np.float32,
+        ),
+        C_target_levels_pos=np.ascontiguousarray(tensors["C_target_levels_pos"], dtype=np.float32),
+        C_neg_indices=C_neg_indices,
+        C_W_enc_neg=C_W_enc_neg,
+        C_b_enc_neg=C_b_enc_neg,
+        C_W_dec_neg=C_W_dec_neg,
+        C_theta_neg=C_theta_neg,
+        C_band_width_neg=C_band_width_neg,
+        C_b_dec=(
+            np.ascontiguousarray(tensors["C_b_dec"], dtype=np.float32)
+            if "C_b_dec" in tensors
+            else None
+        ),
+        M_pos=np.ascontiguousarray(tensors["M_pos"], dtype=np.float32),
+    )
+
+
+def save_synaptic_bridge_safetensors(
+    path: str,
+    bridge: SynapticBridgeItem,
+) -> Tuple[str, str]:
+    """
+    Serialize a `SynapticBridgeItem` into Invoker-compatible `scheme_c_sparse_synaptic_bridge_v1`
+    `.safetensors` (with `bridge_config` header metadata) plus companion `<stem>_config.json`.
+    """
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    tensors: Dict[str, np.ndarray] = {
+        "A_feature_indices": np.ascontiguousarray(bridge.A_feature_indices, dtype=np.int64),
+        "A_W_enc": np.ascontiguousarray(bridge.A_W_enc, dtype=np.float32),
+        "A_b_enc": np.ascontiguousarray(bridge.A_b_enc, dtype=np.float32),
+        "A_theta": np.ascontiguousarray(bridge.A_theta, dtype=np.float32),
+        "A_ref_levels_p75": np.ascontiguousarray(bridge.A_ref_levels_p75, dtype=np.float32),
+        "B_feature_indices": np.ascontiguousarray(bridge.B_feature_indices, dtype=np.int64),
+        "B_W_enc": np.ascontiguousarray(bridge.B_W_enc, dtype=np.float32),
+        "B_b_enc": np.ascontiguousarray(bridge.B_b_enc, dtype=np.float32),
+        "B_theta": np.ascontiguousarray(bridge.B_theta, dtype=np.float32),
+        "B_ref_levels_p75": np.ascontiguousarray(bridge.B_ref_levels_p75, dtype=np.float32),
+        "C_pos_indices": np.ascontiguousarray(bridge.C_pos_indices, dtype=np.int64),
+        "C_W_enc_pos": np.ascontiguousarray(bridge.C_W_enc_pos, dtype=np.float32),
+        "C_b_enc_pos": np.ascontiguousarray(bridge.C_b_enc_pos, dtype=np.float32),
+        "C_W_dec_pos": np.ascontiguousarray(bridge.C_W_dec_pos, dtype=np.float32),
+        "C_theta_base_pos": np.ascontiguousarray(bridge.C_theta_base_pos, dtype=np.float32),
+        "C_q85_neutral_pos": np.ascontiguousarray(bridge.C_q85_neutral_pos, dtype=np.float32),
+        "C_sensitivity_G_pos": np.ascontiguousarray(bridge.C_sensitivity_G_pos, dtype=np.float32),
+        "C_band_width_pos": np.ascontiguousarray(bridge.C_band_width_pos, dtype=np.float32),
+        "C_target_levels_pos": np.ascontiguousarray(bridge.C_target_levels_pos, dtype=np.float32),
+        "C_neg_indices": np.ascontiguousarray(bridge.C_neg_indices, dtype=np.int64),
+        "C_W_enc_neg": np.ascontiguousarray(bridge.C_W_enc_neg, dtype=np.float32),
+        "C_b_enc_neg": np.ascontiguousarray(bridge.C_b_enc_neg, dtype=np.float32),
+        "C_W_dec_neg": np.ascontiguousarray(bridge.C_W_dec_neg, dtype=np.float32),
+        "C_theta_neg": np.ascontiguousarray(bridge.C_theta_neg, dtype=np.float32),
+        "C_band_width_neg": np.ascontiguousarray(bridge.C_band_width_neg, dtype=np.float32),
+        "M_pos": np.ascontiguousarray(bridge.M_pos, dtype=np.float32),
+    }
+    if bridge.A_b_dec is not None:
+        tensors["A_b_dec"] = np.ascontiguousarray(bridge.A_b_dec, dtype=np.float32)
+    if bridge.B_b_dec is not None:
+        tensors["B_b_dec"] = np.ascontiguousarray(bridge.B_b_dec, dtype=np.float32)
+    if bridge.C_b_dec is not None:
+        tensors["C_b_dec"] = np.ascontiguousarray(bridge.C_b_dec, dtype=np.float32)
+
+    bridge_cfg: Dict[str, Any] = {
+        "schema": "scheme_c_sparse_synaptic_bridge_v1",
+        "bridge_id": bridge.bridge_id,
+        "rule_name": bridge.rule_name,
+        "source_layer": int(bridge.src_layer),
+        "target_layer": int(bridge.dst_layer),
+        "clamp_mode": bridge.clamp_mode,
+        "gate_deadzone": float(bridge.gate_deadzone),
+        "sensitization_kappa": float(bridge.sensitization_kappa),
+        "alpha_pos": float(bridge.alpha_pos),
+        "alpha_neg": float(bridge.alpha_neg),
+        "max_delta_ratio": float(bridge.max_delta_ratio) if bridge.max_delta_ratio is not None else None,
+        "skip_prefix_positions": int(bridge.skip_prefix_positions),
+        "enabled": bool(bridge.enabled),
+        "slice_A": {
+            "apply_b_dec_to_input": bool(bridge.apply_b_dec_to_input_A),
+            "k": int(bridge.k_a),
+        },
+        "slice_B": {
+            "apply_b_dec_to_input": bool(bridge.apply_b_dec_to_input_B),
+            "k": int(bridge.k_b),
+        },
+        "slice_C": {
+            "apply_b_dec_to_input": bool(bridge.apply_b_dec_to_input_C),
+            "d_content_guard": (
+                int(bridge.d_content_guard) if bridge.d_content_guard is not None else None
+            ),
+            "num_pos": int(bridge.num_pos),
+            "num_neg": int(bridge.num_neg),
+        },
+    }
+
+    metadata = {
+        "schema": "scheme_c_sparse_synaptic_bridge_v1",
+        "bridge_config": json.dumps(bridge_cfg, ensure_ascii=False),
+    }
+    save_safetensors_numpy(tensors, path, metadata=metadata)
+
+    stem, _ = os.path.splitext(path)
+    cfg_path = f"{stem}_config.json"
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        json.dump(bridge_cfg, f, ensure_ascii=False, indent=2)
+
+    return path, cfg_path
+
+
+def _lookup_single_token_id(
+    tokenizer: Any, token_str: str, allow_encode: bool = False
+) -> Optional[int]:
+    if tokenizer is None:
+        return None
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    unk_tok = getattr(tokenizer, "unk_token", None)
+
+    if hasattr(tokenizer, "convert_tokens_to_ids") and callable(tokenizer.convert_tokens_to_ids):
+        try:
+            tid = tokenizer.convert_tokens_to_ids(token_str)
+            if isinstance(tid, (int, np.integer)):
+                tid_int = int(tid)
+                if tid_int >= 0 and (unk_id is None or tid_int != int(unk_id) or token_str == unk_tok):
+                    return tid_int
+        except Exception:
+            pass
+
+    added_enc = getattr(tokenizer, "added_tokens_encoder", None)
+    if isinstance(added_enc, dict) and token_str in added_enc:
+        tid = added_enc[token_str]
+        if isinstance(tid, (int, np.integer)) and int(tid) >= 0:
+            return int(tid)
+
+    if allow_encode and hasattr(tokenizer, "encode") and callable(tokenizer.encode):
+        try:
+            enc = tokenizer.encode(token_str, add_special_tokens=False)
+            if isinstance(enc, (list, tuple)) and len(enc) == 1:
+                tid_int = int(enc[0])
+                if tid_int >= 0 and (unk_id is None or tid_int != int(unk_id) or token_str == unk_tok):
+                    return tid_int
+        except Exception:
+            pass
+    return None
+
+
+def resolve_chat_role_token_ids(tokenizer: Optional[Any]) -> Dict[str, Any]:
+    """
+    Resolve ChatML (`<|im_start|>`/`<|im_end|>`), Llama 3 (`<|start_header_id|>`/`<|end_header_id|>`/
+    `<|eot_id|>`), Gemma (`<start_of_turn>`/`<end_of_turn>`), and single-token role IDs (`user`,
+    `assistant`, `system`, `model`) from `tokenizer` without touching global vocab state.
+    """
+    im_start_id = _lookup_single_token_id(tokenizer, "<|im_start|>", allow_encode=False)
+    im_end_id = _lookup_single_token_id(tokenizer, "<|im_end|>", allow_encode=False)
+    start_header_id = _lookup_single_token_id(tokenizer, "<|start_header_id|>", allow_encode=False)
+    end_header_id = _lookup_single_token_id(tokenizer, "<|end_header_id|>", allow_encode=False)
+    eot_id = _lookup_single_token_id(tokenizer, "<|eot_id|>", allow_encode=False)
+    start_of_turn_id = _lookup_single_token_id(tokenizer, "<start_of_turn>", allow_encode=False)
+    end_of_turn_id = _lookup_single_token_id(tokenizer, "<end_of_turn>", allow_encode=False)
+
+    turn_start_ids: Set[int] = {
+        tid for tid in (im_start_id, start_header_id, start_of_turn_id) if tid is not None
+    }
+    turn_end_ids: Set[int] = {
+        tid for tid in (im_end_id, eot_id, end_of_turn_id) if tid is not None
+    }
+
+    user_ids: Set[int] = set()
+    for u_tok in ("user",):
+        tid = _lookup_single_token_id(tokenizer, u_tok, allow_encode=True)
+        if tid is not None:
+            user_ids.add(tid)
+
+    assistant_ids: Set[int] = set()
+    for a_tok in ("assistant", "model"):
+        tid = _lookup_single_token_id(tokenizer, a_tok, allow_encode=True)
+        if tid is not None:
+            assistant_ids.add(tid)
+
+    system_ids: Set[int] = set()
+    sys_tid = _lookup_single_token_id(tokenizer, "system", allow_encode=True)
+    if sys_tid is not None:
+        system_ids.add(sys_tid)
+
+    special_ids = get_special_token_ids(tokenizer)
+    special_ids.update(turn_start_ids)
+    special_ids.update(turn_end_ids)
+    if end_header_id is not None:
+        special_ids.add(end_header_id)
+
+    return {
+        "turn_start_ids": turn_start_ids,
+        "turn_end_ids": turn_end_ids,
+        "im_start_id": im_start_id,
+        "im_end_id": im_end_id,
+        "start_header_id": start_header_id,
+        "end_header_id": end_header_id,
+        "eot_id": eot_id,
+        "start_of_turn_id": start_of_turn_id,
+        "end_of_turn_id": end_of_turn_id,
+        "user_ids": user_ids,
+        "assistant_ids": assistant_ids,
+        "system_ids": system_ids,
+        "user_id": next(iter(user_ids), None),
+        "assistant_id": next(iter(assistant_ids), None),
+        "special_ids": special_ids,
+    }
+
+
+def has_chat_turn_marker(token_ids: Sequence[int], role_ids: Optional[Dict[str, Any]]) -> bool:
+    """Return True iff `role_ids` has chat-turn start tokens and at least one appears in `token_ids`."""
+    if not role_ids:
+        return False
+    turn_starts: Set[int] = role_ids.get("turn_start_ids") or set()
+    if not turn_starts:
+        return False
+    for tid in token_ids:
+        if int(tid) in turn_starts:
+            return True
+    return False
+
+
+def _find_latest_user_turn_bounds(
+    ids_list: List[int], role_ids: Optional[Dict[str, Any]]
+) -> Optional[Tuple[int, int, int, int]]:
+    """
+    Locate `(turn_start_pos, content_start_pos, turn_end_pos, probe_end_pos)` for the latest
+    user turn in `ids_list`, or `None` if no chat-turn start marker is found.
+    """
+    if not role_ids or not ids_list:
+        return None
+    turn_start_ids: Set[int] = role_ids.get("turn_start_ids") or set()
+    if not turn_start_ids:
+        return None
+
+    turn_end_ids: Set[int] = role_ids.get("turn_end_ids") or set()
+    end_header_id = role_ids.get("end_header_id")
+    user_ids: Set[int] = role_ids.get("user_ids") or set()
+    assistant_ids: Set[int] = role_ids.get("assistant_ids") or set()
+
+    n = len(ids_list)
+    start_positions = [i for i, t in enumerate(ids_list) if t in turn_start_ids]
+    if not start_positions:
+        return None
+
+    chosen_start: Optional[int] = None
+    if user_ids:
+        for pos in reversed(start_positions):
+            if pos + 1 < n and ids_list[pos + 1] in user_ids:
+                chosen_start = pos
+                break
+    if chosen_start is None:
+        last_pos = start_positions[-1]
+        if (
+            len(start_positions) >= 2
+            and last_pos + 1 < n
+            and assistant_ids
+            and ids_list[last_pos + 1] in assistant_ids
+        ):
+            chosen_start = start_positions[-2]
+        else:
+            chosen_start = last_pos
+
+    content_start = chosen_start + 1
+    if content_start < n and (
+        ids_list[content_start] in user_ids or ids_list[content_start] in assistant_ids
+    ):
+        content_start += 1
+    if end_header_id is not None and content_start < n and ids_list[content_start] == int(end_header_id):
+        content_start += 1
+
+    turn_end = n
+    probe_end = n
+    for j in range(chosen_start + 1, n):
+        if ids_list[j] in turn_start_ids:
+            probe_end = j
+            if turn_end == n:
+                turn_end = j
+            break
+        if turn_end == n and ids_list[j] in turn_end_ids:
+            turn_end = j
+
+    return chosen_start, min(content_start, turn_end), turn_end, probe_end
+
+
+def extract_latest_user_probe_ids(
+    token_ids: Sequence[int],
+    role_ids: Optional[Dict[str, Any]],
+    max_probe_tokens: Optional[int] = None,
+) -> List[int]:
+    """
+    Extract only the latest `<|im_start|>user ...` turn from a multi-turn token sequence so
+    thousands of prior technical KV tokens cannot dilute the Alidade register dial.
+    """
+    ids_list = [int(t) for t in token_ids]
+    if not ids_list:
+        return []
+    bounds = _find_latest_user_turn_bounds(ids_list, role_ids)
+    if bounds is None:
+        if max_probe_tokens is not None and max_probe_tokens > 0 and len(ids_list) > max_probe_tokens:
+            return ids_list[-int(max_probe_tokens) :]
+        return ids_list
+
+    turn_start, content_start, _turn_end, probe_end = bounds
+    probe = ids_list[turn_start:probe_end]
+    if max_probe_tokens is not None and max_probe_tokens > 0 and len(probe) > max_probe_tokens:
+        header_len = max(0, min(content_start - turn_start, int(max_probe_tokens)))
+        tail_len = int(max_probe_tokens) - header_len
+        if tail_len > 0:
+            probe = probe[:header_len] + probe[-tail_len:]
+        else:
+            probe = probe[-int(max_probe_tokens) :]
+    return probe
+
+
+def locate_latest_user_window(
+    token_ids: Optional[Sequence[int]],
+    seq_len: Optional[int] = None,
+    latest_turn_window_tokens: int = 96,
+    skip_prefix_positions: int = 2,
+    role_ids: Optional[Dict[str, Any]] = None,
+    special_token_ids: Optional[Set[int]] = None,
+) -> Tuple[int, int, np.ndarray]:
+    """
+    Compute `(win_s, win_e, win_mask)` over a sequence of length `L`, isolating the trailing
+    `latest_turn_window_tokens` content tokens of the latest user turn while excluding
+    `skip_prefix_positions` attention sinks and `special_token_ids`.
+    """
+    if token_ids is not None:
+        ids_list = [int(t) for t in token_ids]
+        n = len(ids_list) if seq_len is None else min(len(ids_list), int(seq_len))
+        ids_list = ids_list[:n]
+    else:
+        n = int(seq_len or 0)
+        ids_list = []
+
+    if n <= 0:
+        return 0, 0, np.zeros((0,), dtype=bool)
+
+    spec_ids: Set[int] = set(special_token_ids or set())
+    if role_ids:
+        spec_ids.update(role_ids.get("turn_start_ids") or set())
+        spec_ids.update(role_ids.get("turn_end_ids") or set())
+        if role_ids.get("end_header_id") is not None:
+            spec_ids.add(int(role_ids["end_header_id"]))
+        spec_ids.update(role_ids.get("special_ids") or set())
+
+    win_k = max(1, int(latest_turn_window_tokens))
+    skip_k = max(0, int(skip_prefix_positions))
+
+    bounds = _find_latest_user_turn_bounds(ids_list, role_ids) if ids_list else None
+    if bounds is not None:
+        _turn_start, content_start, turn_end, _probe_end = bounds
+        win_e = max(0, min(n, turn_end))
+        win_s = max(content_start, win_e - win_k)
+        # Preserve attention-sink skip at sequence start when the turn begins at pos 0
+        if _turn_start == 0:
+            win_s = max(win_s, min(skip_k, win_e))
+    else:
+        win_e = n
+        win_s = max(min(skip_k, n), n - win_k)
+
+    win_mask = np.zeros((n,), dtype=bool)
+    for pos in range(win_s, win_e):
+        if ids_list and ids_list[pos] in spec_ids:
+            continue
+        win_mask[pos] = True
+
+    if not np.any(win_mask):
+        # Fallback within [content_start_or_0, win_e) ignoring skip_k if prompt is ultra-short
+        fb_start = bounds[1] if bounds is not None else 0
+        fb_end = win_e if win_e > fb_start else n
+        for pos in range(fb_start, fb_end):
+            if ids_list and ids_list[pos] in spec_ids:
+                continue
+            win_mask[pos] = True
+        if not np.any(win_mask) and ids_list:
+            for pos in range(n):
+                if ids_list[pos] not in spec_ids:
+                    win_mask[pos] = True
+        if np.any(win_mask):
+            nz = np.flatnonzero(win_mask)
+            win_s = int(nz[0])
+            win_e = int(nz[-1]) + 1
+
+    return int(win_s), int(win_e), win_mask
+
+
+@dataclass
+class AlidadeDialSlice:
+    """Read-only upstream register dial slice (`factor_name` in `'A'` prose / `'B'` tech)."""
+
+    layer: int
+    factor_name: str
+    feature_indices: np.ndarray
+    W_enc: np.ndarray
+    b_enc: np.ndarray
+    theta: np.ndarray
+    ref_levels_p75: np.ndarray
+    apply_b_dec_to_input: bool = False
+    b_dec: Optional[np.ndarray] = None
+
+    def __post_init__(self) -> None:
+        self.layer = int(self.layer)
+        if self.layer < 0:
+            raise ValueError(f"AlidadeDialSlice.layer must be >= 0, got {self.layer}.")
+        self.factor_name = str(self.factor_name or "").strip()
+        if not self.factor_name:
+            raise ValueError("AlidadeDialSlice.factor_name must be non-empty.")
+
+        self.feature_indices = np.ascontiguousarray(self.feature_indices, dtype=np.int64).reshape(-1)
+        k = int(self.feature_indices.shape[0])
+        if k <= 0:
+            raise ValueError(f"AlidadeDialSlice '{self.factor_name}' feature_indices must be non-empty.")
+        if np.any(self.feature_indices < 0):
+            raise ValueError(f"AlidadeDialSlice '{self.factor_name}' feature_indices must be >= 0.")
+
+        self.W_enc = np.ascontiguousarray(self.W_enc, dtype=np.float32)
+        if self.W_enc.ndim != 2 or self.W_enc.shape[0] != k or self.W_enc.shape[1] <= 0:
+            raise ValueError(
+                f"AlidadeDialSlice '{self.factor_name}' W_enc must have shape ({k}, d_model > 0), "
+                f"got {self.W_enc.shape}."
+            )
+        d_model = int(self.W_enc.shape[1])
+
+        self.b_enc = np.ascontiguousarray(self.b_enc, dtype=np.float32).reshape(-1)
+        self.theta = np.ascontiguousarray(self.theta, dtype=np.float32).reshape(-1)
+        self.ref_levels_p75 = np.ascontiguousarray(self.ref_levels_p75, dtype=np.float32).reshape(-1)
+        for vec_name, vec in (
+            ("b_enc", self.b_enc),
+            ("theta", self.theta),
+            ("ref_levels_p75", self.ref_levels_p75),
+        ):
+            if vec.shape != (k,):
+                raise ValueError(
+                    f"AlidadeDialSlice '{self.factor_name}' {vec_name} shape {vec.shape} != ({k},)."
+                )
+            _check_finite_array(vec, vec_name, owner=f"AlidadeDialSlice({self.factor_name})")
+        _check_finite_array(self.W_enc, "W_enc", owner=f"AlidadeDialSlice({self.factor_name})")
+        self.ref_levels_p75 = np.maximum(self.ref_levels_p75, 1e-4).astype(np.float32)
+
+        self.apply_b_dec_to_input = bool(self.apply_b_dec_to_input)
+        if self.b_dec is not None:
+            b_dec_arr = np.ascontiguousarray(self.b_dec, dtype=np.float32).reshape(-1)
+            if b_dec_arr.shape != (d_model,):
+                raise ValueError(
+                    f"AlidadeDialSlice '{self.factor_name}' b_dec shape {b_dec_arr.shape} != ({d_model},)."
+                )
+            _check_finite_array(b_dec_arr, "b_dec", owner=f"AlidadeDialSlice({self.factor_name})")
+            self.b_dec = b_dec_arr
+        elif self.apply_b_dec_to_input:
+            raise ValueError(
+                f"AlidadeDialSlice '{self.factor_name}' has apply_b_dec_to_input=True but b_dec is None."
+            )
+
+    @property
+    def k(self) -> int:
+        return int(self.feature_indices.shape[0])
+
+    @property
+    def d_model(self) -> int:
+        return int(self.W_enc.shape[1])
+
+    def encode_normalized(self, x_f32: np.ndarray) -> np.ndarray:
+        """Encode hidden states into normalized clamped SAE activations in `[0.0, 3.0]`."""
+        x_arr = np.asarray(x_f32, dtype=np.float32)
+        x_in = (x_arr - self.b_dec) if (self.apply_b_dec_to_input and self.b_dec is not None) else x_arr
+        pre = x_in @ self.W_enc.T + self.b_enc
+        f = np.maximum(pre, 0.0) * (pre > self.theta).astype(np.float32)
+        return np.clip(f / np.maximum(self.ref_levels_p75, 1e-4), 0.0, 3.0).astype(np.float32)
+
+
+@dataclass
+class AlidadeConsoleSlice:
+    """Per-layer Alidade console de-shelling & sensitized prose slice (`L15/L18/L24`)."""
+
+    layer: int
+    pos_indices: np.ndarray
+    W_enc_pos: np.ndarray
+    b_enc_pos: np.ndarray
+    W_dec_pos: np.ndarray
+    theta_pos: np.ndarray
+    band_width_pos: np.ndarray
+    target_levels_pos: np.ndarray
+    q85_neutral_pos: np.ndarray
+    sensitivity_G_pos: np.ndarray
+    neg_indices: np.ndarray
+    W_enc_neg: np.ndarray
+    b_enc_neg: np.ndarray
+    W_dec_neg: np.ndarray
+    theta_neg: np.ndarray
+    band_width_neg: np.ndarray
+    opening_anti_shell_dir: np.ndarray
+    opening_dir_scale: float = 1.0
+    apply_b_dec_to_input: bool = False
+    b_dec: Optional[np.ndarray] = None
+    d_content_guard: Optional[int] = None
+    allow_pos_b_delta: bool = False
+
+    def __post_init__(self) -> None:
+        self.layer = int(self.layer)
+        if self.layer < 0:
+            raise ValueError(f"AlidadeConsoleSlice.layer must be >= 0, got {self.layer}.")
+
+        self.pos_indices = np.ascontiguousarray(self.pos_indices, dtype=np.int64).reshape(-1)
+        self.neg_indices = np.ascontiguousarray(self.neg_indices, dtype=np.int64).reshape(-1)
+        if np.any(self.pos_indices < 0) or np.any(self.neg_indices < 0):
+            raise ValueError(f"AlidadeConsoleSlice(L{self.layer}) feature indices must be >= 0.")
+
+        self.W_enc_pos = np.ascontiguousarray(self.W_enc_pos, dtype=np.float32)
+        self.W_dec_pos = np.ascontiguousarray(self.W_dec_pos, dtype=np.float32)
+        self.W_enc_neg = np.ascontiguousarray(self.W_enc_neg, dtype=np.float32)
+        self.W_dec_neg = np.ascontiguousarray(self.W_dec_neg, dtype=np.float32)
+        self.opening_anti_shell_dir = np.ascontiguousarray(
+            self.opening_anti_shell_dir, dtype=np.float32
+        ).reshape(-1)
+
+        d_model = 0
+        if self.W_enc_pos.ndim == 2 and self.W_enc_pos.shape[1] > 0:
+            d_model = int(self.W_enc_pos.shape[1])
+        elif self.W_enc_neg.ndim == 2 and self.W_enc_neg.shape[1] > 0:
+            d_model = int(self.W_enc_neg.shape[1])
+        elif self.opening_anti_shell_dir.size > 0:
+            d_model = int(self.opening_anti_shell_dir.shape[0])
+        if d_model <= 0:
+            raise ValueError(f"AlidadeConsoleSlice(L{self.layer}) could not infer d_model > 0.")
+
+        m_pos = int(self.pos_indices.shape[0])
+        if m_pos == 0:
+            self.W_enc_pos = np.zeros((0, d_model), dtype=np.float32)
+            self.W_dec_pos = np.zeros((d_model, 0), dtype=np.float32)
+            self.b_enc_pos = np.zeros((0,), dtype=np.float32)
+            self.theta_pos = np.zeros((0,), dtype=np.float32)
+            self.band_width_pos = np.zeros((0,), dtype=np.float32)
+            self.target_levels_pos = np.zeros((0,), dtype=np.float32)
+            self.q85_neutral_pos = np.zeros((0,), dtype=np.float32)
+            self.sensitivity_G_pos = np.zeros((0,), dtype=np.float32)
+        else:
+            if self.W_enc_pos.shape != (m_pos, d_model):
+                raise ValueError(
+                    f"AlidadeConsoleSlice(L{self.layer}) W_enc_pos {self.W_enc_pos.shape} != ({m_pos}, {d_model})."
+                )
+            if self.W_dec_pos.shape != (d_model, m_pos):
+                raise ValueError(
+                    f"AlidadeConsoleSlice(L{self.layer}) W_dec_pos {self.W_dec_pos.shape} != ({d_model}, {m_pos})."
+                )
+            _check_finite_array(self.W_enc_pos, "W_enc_pos", owner=f"AlidadeConsoleSlice(L{self.layer})")
+            _check_finite_array(self.W_dec_pos, "W_dec_pos", owner=f"AlidadeConsoleSlice(L{self.layer})")
+            self.b_enc_pos = np.ascontiguousarray(self.b_enc_pos, dtype=np.float32).reshape(-1)
+            self.theta_pos = np.ascontiguousarray(self.theta_pos, dtype=np.float32).reshape(-1)
+            self.band_width_pos = np.ascontiguousarray(self.band_width_pos, dtype=np.float32).reshape(-1)
+            self.target_levels_pos = np.ascontiguousarray(
+                self.target_levels_pos, dtype=np.float32
+            ).reshape(-1)
+            self.q85_neutral_pos = np.ascontiguousarray(self.q85_neutral_pos, dtype=np.float32).reshape(-1)
+            self.sensitivity_G_pos = np.ascontiguousarray(
+                self.sensitivity_G_pos, dtype=np.float32
+            ).reshape(-1)
+            for vec_name, vec in (
+                ("b_enc_pos", self.b_enc_pos),
+                ("theta_pos", self.theta_pos),
+                ("band_width_pos", self.band_width_pos),
+                ("target_levels_pos", self.target_levels_pos),
+                ("q85_neutral_pos", self.q85_neutral_pos),
+                ("sensitivity_G_pos", self.sensitivity_G_pos),
+            ):
+                if vec.shape != (m_pos,):
+                    raise ValueError(
+                        f"AlidadeConsoleSlice(L{self.layer}) {vec_name} {vec.shape} != ({m_pos},)."
+                    )
+                _check_finite_array(vec, vec_name, owner=f"AlidadeConsoleSlice(L{self.layer})")
+            if np.any(self.sensitivity_G_pos < -1e-6):
+                raise ValueError(
+                    f"AlidadeConsoleSlice(L{self.layer}) sensitivity_G_pos must be >= 0, "
+                    f"min={float(np.min(self.sensitivity_G_pos))}."
+                )
+            self.sensitivity_G_pos = np.maximum(self.sensitivity_G_pos, 0.0).astype(np.float32)
+
+        m_neg = int(self.neg_indices.shape[0])
+        if m_neg == 0:
+            self.W_enc_neg = np.zeros((0, d_model), dtype=np.float32)
+            self.W_dec_neg = np.zeros((d_model, 0), dtype=np.float32)
+            self.b_enc_neg = np.zeros((0,), dtype=np.float32)
+            self.theta_neg = np.zeros((0,), dtype=np.float32)
+            self.band_width_neg = np.zeros((0,), dtype=np.float32)
+        else:
+            if self.W_enc_neg.shape != (m_neg, d_model):
+                raise ValueError(
+                    f"AlidadeConsoleSlice(L{self.layer}) W_enc_neg {self.W_enc_neg.shape} != ({m_neg}, {d_model})."
+                )
+            if self.W_dec_neg.shape != (d_model, m_neg):
+                raise ValueError(
+                    f"AlidadeConsoleSlice(L{self.layer}) W_dec_neg {self.W_dec_neg.shape} != ({d_model}, {m_neg})."
+                )
+            _check_finite_array(self.W_enc_neg, "W_enc_neg", owner=f"AlidadeConsoleSlice(L{self.layer})")
+            _check_finite_array(self.W_dec_neg, "W_dec_neg", owner=f"AlidadeConsoleSlice(L{self.layer})")
+            self.b_enc_neg = np.ascontiguousarray(self.b_enc_neg, dtype=np.float32).reshape(-1)
+            self.theta_neg = np.ascontiguousarray(self.theta_neg, dtype=np.float32).reshape(-1)
+            self.band_width_neg = np.ascontiguousarray(self.band_width_neg, dtype=np.float32).reshape(-1)
+            for vec_name, vec in (
+                ("b_enc_neg", self.b_enc_neg),
+                ("theta_neg", self.theta_neg),
+                ("band_width_neg", self.band_width_neg),
+            ):
+                if vec.shape != (m_neg,):
+                    raise ValueError(
+                        f"AlidadeConsoleSlice(L{self.layer}) {vec_name} {vec.shape} != ({m_neg},)."
+                    )
+                _check_finite_array(vec, vec_name, owner=f"AlidadeConsoleSlice(L{self.layer})")
+
+        if self.opening_anti_shell_dir.shape != (d_model,):
+            raise ValueError(
+                f"AlidadeConsoleSlice(L{self.layer}) opening_anti_shell_dir "
+                f"{self.opening_anti_shell_dir.shape} != ({d_model},)."
+            )
+        _check_finite_array(
+            self.opening_anti_shell_dir,
+            "opening_anti_shell_dir",
+            owner=f"AlidadeConsoleSlice(L{self.layer})",
+        )
+        dir_norm = float(np.linalg.norm(self.opening_anti_shell_dir.astype(np.float64)))
+        if dir_norm > 1e-6:
+            self.opening_anti_shell_dir = (self.opening_anti_shell_dir / dir_norm).astype(np.float32)
+        else:
+            self.opening_anti_shell_dir = np.zeros((d_model,), dtype=np.float32)
+
+        self.opening_dir_scale = float(self.opening_dir_scale)
+        self.apply_b_dec_to_input = bool(self.apply_b_dec_to_input)
+        self.allow_pos_b_delta = bool(self.allow_pos_b_delta)
+
+        if self.b_dec is not None:
+            b_dec_arr = np.ascontiguousarray(self.b_dec, dtype=np.float32).reshape(-1)
+            if b_dec_arr.shape != (d_model,):
+                raise ValueError(
+                    f"AlidadeConsoleSlice(L{self.layer}) b_dec {b_dec_arr.shape} != ({d_model},)."
+                )
+            _check_finite_array(b_dec_arr, "b_dec", owner=f"AlidadeConsoleSlice(L{self.layer})")
+            self.b_dec = b_dec_arr
+        elif self.apply_b_dec_to_input:
+            raise ValueError(
+                f"AlidadeConsoleSlice(L{self.layer}) has apply_b_dec_to_input=True but b_dec is None."
+            )
+
+        if self.d_content_guard is not None:
+            self.d_content_guard = int(self.d_content_guard)
+            if self.d_content_guard <= 0:
+                raise ValueError(
+                    f"AlidadeConsoleSlice(L{self.layer}) d_content_guard must be > 0, "
+                    f"got {self.d_content_guard}."
+                )
+            if m_neg > 0 and np.any(self.neg_indices >= self.d_content_guard):
+                bad = self.neg_indices[self.neg_indices >= self.d_content_guard]
+                raise ValueError(
+                    f"AlidadeConsoleSlice(L{self.layer}) neg_indices {bad.tolist()[:8]} violate "
+                    f"d_content_guard={self.d_content_guard}."
+                )
+            if not self.allow_pos_b_delta and m_pos > 0 and np.any(self.pos_indices >= self.d_content_guard):
+                bad = self.pos_indices[self.pos_indices >= self.d_content_guard]
+                raise ValueError(
+                    f"AlidadeConsoleSlice(L{self.layer}) pos_indices {bad.tolist()[:8]} violate "
+                    f"d_content_guard={self.d_content_guard} (allow_pos_b_delta=False)."
+                )
+
+    @property
+    def d_model(self) -> int:
+        return int(self.opening_anti_shell_dir.shape[0])
+
+    @property
+    def num_pos(self) -> int:
+        return int(self.pos_indices.shape[0])
+
+    @property
+    def num_neg(self) -> int:
+        return int(self.neg_indices.shape[0])
+
+
+@dataclass
+class AlidadeRuntimeConfig:
+    """
+    Declarative runtime configuration for upstream `invoker #018` Alidade Console BIOS Prose Clutch
+    (`alidade_context_gated_register_furnace_v1`).
+    """
+
+    alidade_id: str = "qwen3_8b_alidade_v1"
+    model_repo: str = "Qwen/Qwen3-8B"
+    dial_layer: int = 12
+    slice_prose_intent: Optional[AlidadeDialSlice] = None
+    slice_tech_intent: Optional[AlidadeDialSlice] = None
+    w_prose: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    w_tech: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    bias: float = 0.0
+    temperature: float = 1.0
+    gate_deadzone: float = 0.25
+    latest_turn_window_tokens: int = 96
+    skip_prefix_positions: int = 2
+    console_slices: Dict[int, AlidadeConsoleSlice] = field(default_factory=dict)
+    opening_window_steps: int = 24
+    sensitization_kappa: float = 0.30
+    alpha_pos: float = 0.35
+    alpha_neg: float = 0.65
+    opening_dir_gain: float = 0.0
+    steady_register_floor: float = 0.0
+    max_delta_ratio: float = 0.22
+    clamp_mode: str = "group_b_threshold_band"
+    p_clutch: Optional[np.ndarray] = None
+    clutch_r0: float = 1.0
+    clutch_manifold_band_ratio: float = 0.25
+
+    def __post_init__(self) -> None:
+        self.alidade_id = str(self.alidade_id or "").strip() or "qwen3_8b_alidade_v1"
+        self.model_repo = str(self.model_repo or "").strip() or "Qwen/Qwen3-8B"
+        self.dial_layer = int(self.dial_layer)
+        if self.dial_layer < 0:
+            raise ValueError(f"AlidadeRuntimeConfig.dial_layer must be >= 0, got {self.dial_layer}.")
+
+        if self.slice_prose_intent is None or self.slice_tech_intent is None:
+            raise ValueError(
+                "AlidadeRuntimeConfig requires both slice_prose_intent and slice_tech_intent."
+            )
+        if self.slice_prose_intent.layer != self.dial_layer:
+            raise ValueError(
+                f"slice_prose_intent.layer ({self.slice_prose_intent.layer}) != dial_layer ({self.dial_layer})."
+            )
+        if self.slice_tech_intent.layer != self.dial_layer:
+            raise ValueError(
+                f"slice_tech_intent.layer ({self.slice_tech_intent.layer}) != dial_layer ({self.dial_layer})."
+            )
+        if self.slice_prose_intent.d_model != self.slice_tech_intent.d_model:
+            raise ValueError(
+                f"Alidade dial d_model mismatch: prose={self.slice_prose_intent.d_model}, "
+                f"tech={self.slice_tech_intent.d_model}."
+            )
+        overlap = set(self.slice_prose_intent.feature_indices.tolist()) & set(
+            self.slice_tech_intent.feature_indices.tolist()
+        )
+        if overlap:
+            raise ValueError(
+                f"Alidade dial prose and tech feature_indices must be strictly disjoint; "
+                f"overlap={sorted(overlap)[:8]}"
+            )
+        d_model = self.slice_prose_intent.d_model
+
+        self.w_prose = np.ascontiguousarray(self.w_prose, dtype=np.float32).reshape(-1)
+        self.w_tech = np.ascontiguousarray(self.w_tech, dtype=np.float32).reshape(-1)
+        if self.w_prose.shape != (self.slice_prose_intent.k,):
+            raise ValueError(
+                f"Alidade w_prose shape {self.w_prose.shape} != ({self.slice_prose_intent.k},)."
+            )
+        if self.w_tech.shape != (self.slice_tech_intent.k,):
+            raise ValueError(
+                f"Alidade w_tech shape {self.w_tech.shape} != ({self.slice_tech_intent.k},)."
+            )
+        _check_finite_array(self.w_prose, "w_prose", owner="AlidadeRuntimeConfig")
+        _check_finite_array(self.w_tech, "w_tech", owner="AlidadeRuntimeConfig")
+        if np.any(self.w_prose < 0.0):
+            raise ValueError(f"Alidade w_prose must be >= 0.0, min={float(np.min(self.w_prose))}.")
+        if np.any(self.w_tech < 0.0):
+            raise ValueError(f"Alidade w_tech must be >= 0.0, min={float(np.min(self.w_tech))}.")
+
+        self.bias = float(self.bias)
+        if not math.isfinite(self.bias):
+            raise ValueError("AlidadeRuntimeConfig.bias must be finite.")
+        self.temperature = float(self.temperature)
+        if not (math.isfinite(self.temperature) and self.temperature > 0.0):
+            raise ValueError(f"AlidadeRuntimeConfig.temperature must be > 0, got {self.temperature}.")
+        self.gate_deadzone = float(self.gate_deadzone)
+        if not (0.0 <= self.gate_deadzone < 1.0):
+            raise ValueError(
+                f"AlidadeRuntimeConfig.gate_deadzone must be in [0.0, 1.0), got {self.gate_deadzone}."
+            )
+        self.latest_turn_window_tokens = int(self.latest_turn_window_tokens)
+        if self.latest_turn_window_tokens <= 0:
+            raise ValueError("AlidadeRuntimeConfig.latest_turn_window_tokens must be > 0.")
+        self.skip_prefix_positions = int(self.skip_prefix_positions)
+        if self.skip_prefix_positions < 0:
+            raise ValueError("AlidadeRuntimeConfig.skip_prefix_positions must be >= 0.")
+
+        self.opening_window_steps = int(self.opening_window_steps)
+        if self.opening_window_steps <= 0:
+            raise ValueError("AlidadeRuntimeConfig.opening_window_steps must be > 0.")
+        self.sensitization_kappa = float(self.sensitization_kappa)
+        if not (0.0 <= self.sensitization_kappa <= 1.0):
+            raise ValueError(
+                f"AlidadeRuntimeConfig.sensitization_kappa must be in [0.0, 1.0], "
+                f"got {self.sensitization_kappa}."
+            )
+        self.alpha_pos = float(self.alpha_pos)
+        if self.alpha_pos < 0.0:
+            raise ValueError(f"AlidadeRuntimeConfig.alpha_pos must be >= 0.0, got {self.alpha_pos}.")
+        self.alpha_neg = float(self.alpha_neg)
+        if self.alpha_neg < 0.0:
+            raise ValueError(f"AlidadeRuntimeConfig.alpha_neg must be >= 0.0, got {self.alpha_neg}.")
+        self.opening_dir_gain = float(self.opening_dir_gain)
+        if self.opening_dir_gain < 0.0:
+            raise ValueError(
+                f"AlidadeRuntimeConfig.opening_dir_gain must be >= 0.0, got {self.opening_dir_gain}."
+            )
+        self.steady_register_floor = float(self.steady_register_floor)
+        if not (0.0 <= self.steady_register_floor <= 1.0):
+            raise ValueError(
+                f"AlidadeRuntimeConfig.steady_register_floor must be in [0.0, 1.0], "
+                f"got {self.steady_register_floor}."
+            )
+        self.max_delta_ratio = float(self.max_delta_ratio)
+        if not (0.0 < self.max_delta_ratio <= 1.0):
+            raise ValueError(
+                f"AlidadeRuntimeConfig.max_delta_ratio must be in (0.0, 1.0], got {self.max_delta_ratio}."
+            )
+        self.clamp_mode = validate_clamp_mode(self.clamp_mode, allow_legacy_v2_0=False)
+
+        norm_console: Dict[int, AlidadeConsoleSlice] = {}
+        for l_key, cs in (self.console_slices or {}).items():
+            l_int = int(l_key)
+            if cs.layer != l_int:
+                raise ValueError(
+                    f"Console slice key {l_int} mismatches AlidadeConsoleSlice.layer={cs.layer}."
+                )
+            if cs.d_model != d_model:
+                raise ValueError(
+                    f"Console slice L{l_int} d_model={cs.d_model} != dial d_model={d_model}."
+                )
+            norm_console[l_int] = cs
+        self.console_slices = dict(sorted(norm_console.items()))
+
+        if self.p_clutch is not None:
+            p_arr = np.ascontiguousarray(self.p_clutch, dtype=np.float32)
+            if p_arr.ndim != 2 or p_arr.shape[0] <= 0 or p_arr.shape[1] != d_model:
+                raise ValueError(
+                    f"Alidade p_clutch must have shape (K_soft > 0, {d_model}), got {p_arr.shape}."
+                )
+            _check_finite_array(p_arr, "p_clutch", owner="AlidadeRuntimeConfig")
+            self.p_clutch = p_arr
+
+        self.clutch_r0 = float(self.clutch_r0)
+        if not (math.isfinite(self.clutch_r0) and self.clutch_r0 > 0.0):
+            raise ValueError(f"AlidadeRuntimeConfig.clutch_r0 must be > 0, got {self.clutch_r0}.")
+        self.clutch_manifold_band_ratio = float(self.clutch_manifold_band_ratio)
+        if self.clutch_manifold_band_ratio < 0.0:
+            raise ValueError(
+                f"AlidadeRuntimeConfig.clutch_manifold_band_ratio must be >= 0.0, "
+                f"got {self.clutch_manifold_band_ratio}."
+            )
+
+    @property
+    def d_model(self) -> int:
+        return self.slice_prose_intent.d_model
+
+    def compute_gate_batch(
+        self,
+        h_src_np: np.ndarray,
+        token_ids: Optional[Any] = None,
+        *,
+        role_ids: Optional[Dict[str, Any]] = None,
+        tokenizer: Optional[Any] = None,
+        special_token_ids: Optional[Set[int]] = None,
+    ) -> Tuple[np.ndarray, List[Dict[str, Any]]]:
+        """
+        Compute per-row Alidade gate values `g in [0.0, 1.0]` and window metadata from raw
+        `dial_layer` hidden states `h_src_np` (`[L, D]` or `[B, L, D]`).
+        """
+        h_arr = np.asarray(h_src_np, dtype=np.float32)
+        if h_arr.ndim == 2:
+            h_batch = h_arr[None, :, :]
+        elif h_arr.ndim == 3:
+            h_batch = h_arr
+        else:
+            raise ValueError(f"h_src_np must be 2D or 3D, got shape {h_arr.shape}.")
+
+        bsz, seq_len, d_model = h_batch.shape
+        if d_model != self.d_model:
+            raise ValueError(f"h_src_np d_model={d_model} != Alidade d_model={self.d_model}.")
+
+        eff_role_ids = (
+            role_ids
+            if role_ids is not None
+            else (resolve_chat_role_token_ids(tokenizer) if tokenizer is not None else None)
+        )
+        eff_special = set(special_token_ids or set())
+        if eff_role_ids:
+            eff_special.update(eff_role_ids.get("special_ids") or set())
+
+        # Normalize token_ids into per-row sequences
+        rows_tids: List[Optional[Sequence[int]]] = [None] * bsz
+        if token_ids is not None:
+            if isinstance(token_ids, np.ndarray):
+                if token_ids.ndim == 1:
+                    rows_tids = [token_ids.tolist()] * bsz
+                elif token_ids.ndim == 2:
+                    rows_tids = [token_ids[i].tolist() for i in range(min(bsz, token_ids.shape[0]))]
+            elif isinstance(token_ids, (list, tuple)):
+                if len(token_ids) > 0 and isinstance(token_ids[0], (list, tuple, np.ndarray)):
+                    rows_tids = [list(token_ids[i]) if i < len(token_ids) else None for i in range(bsz)]
+                else:
+                    rows_tids = [list(token_ids)] * bsz
+
+        gates = np.zeros((bsz,), dtype=np.float32)
+        details: List[Dict[str, Any]] = []
+        for b in range(bsz):
+            tids_b = rows_tids[b]
+            win_s, win_e, win_mask = locate_latest_user_window(
+                tids_b,
+                seq_len=seq_len,
+                latest_turn_window_tokens=self.latest_turn_window_tokens,
+                skip_prefix_positions=self.skip_prefix_positions,
+                role_ids=eff_role_ids,
+                special_token_ids=eff_special,
+            )
+            if not np.any(win_mask):
+                gates[b] = 0.0
+                details.append({"win_s": win_s, "win_e": win_e, "n_valid": 0, "u": 0.0, "r": 0.0, "gate": 0.0})
+                continue
+
+            h_valid = h_batch[b][win_mask]
+            f_p = np.mean(self.slice_prose_intent.encode_normalized(h_valid), axis=0)
+            f_t = np.mean(self.slice_tech_intent.encode_normalized(h_valid), axis=0)
+            u = float(f_p @ self.w_prose - f_t @ self.w_tech + self.bias)
+            scaled = float(np.clip(u / self.temperature, -40.0, 40.0))
+            r = 1.0 / (1.0 + math.exp(-scaled))
+            g = r if r > self.gate_deadzone else 0.0
+            gates[b] = float(g)
+            details.append(
+                {
+                    "win_s": win_s,
+                    "win_e": win_e,
+                    "n_valid": int(np.count_nonzero(win_mask)),
+                    "u": u,
+                    "r": float(r),
+                    "gate": float(g),
+                }
+            )
+        return gates, details
+
+    def compute_gate(
+        self,
+        h_src_np: np.ndarray,
+        token_ids: Optional[Any] = None,
+        *,
+        role_ids: Optional[Dict[str, Any]] = None,
+        tokenizer: Optional[Any] = None,
+        special_token_ids: Optional[Set[int]] = None,
+    ) -> Union[float, np.ndarray]:
+        """Compute scalar gate `float` (for 2D or batch-1 input) or 1D `np.ndarray` (for `B > 1`)."""
+        h_arr = np.asarray(h_src_np, dtype=np.float32)
+        gates, _ = self.compute_gate_batch(
+            h_arr,
+            token_ids=token_ids,
+            role_ids=role_ids,
+            tokenizer=tokenizer,
+            special_token_ids=special_token_ids,
+        )
+        if h_arr.ndim == 2 or gates.shape[0] == 1:
+            return float(gates[0])
+        return gates
+
+
+def compute_alidade_opening_weight(
+    step: int,
+    opening_window_steps: int,
+    steady_register_floor: float,
+) -> float:
+    """Cosine-tapered opening-window weight collapsing to `steady_register_floor` after window."""
+    if opening_window_steps > 0 and step < opening_window_steps:
+        cos_w = 0.5 * (1.0 + math.cos(math.pi * float(step) / float(opening_window_steps)))
+        return float(steady_register_floor + (1.0 - steady_register_floor) * cos_w)
+    return float(steady_register_floor)
+
+
+def compute_alidade_console_delta_np(
+    x_last_f32: np.ndarray,
+    cs: AlidadeConsoleSlice,
+    alidade: AlidadeRuntimeConfig,
+    eff_g: float,
+    step: int,
+    non_spec_mask: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """
+    Pure-NumPy reference for Alidade console residual modulation on last token(s) `x_last_f32`.
+    Shared across unit tests to verify `< 1e-5` parity on MLX & Torch backends.
+    """
+    x_arr = np.asarray(x_last_f32, dtype=np.float32)
+    if eff_g <= 0.0:
+        return np.zeros_like(x_arr, dtype=np.float32)
+
+    x_in = (x_arr - cs.b_dec) if (cs.apply_b_dec_to_input and cs.b_dec is not None) else x_arr
+    d_console: Optional[np.ndarray] = None
+
+    # 1. Negative suppression
+    eff_alpha_neg = float(alidade.alpha_neg) * float(eff_g)
+    if cs.num_neg > 0 and eff_alpha_neg > 0.0:
+        pre_neg = x_in @ cs.W_enc_neg.T + cs.b_enc_neg
+        f_neg = np.maximum(pre_neg, 0.0) * (pre_neg > cs.theta_neg).astype(np.float32)
+        active_neg = f_neg > 0.0
+        active_scale = min(eff_alpha_neg, 1.0)
+        if alidade.clamp_mode == "group_a_active_only" or eff_alpha_neg <= 1.0:
+            delta_f_neg = np.where(active_neg, -active_scale * f_neg, 0.0).astype(np.float32)
+        else:
+            bw_neg = np.maximum(cs.band_width_neg, 1e-6)
+            in_band_neg = (~active_neg) & (pre_neg >= (cs.theta_neg - bw_neg)) & (pre_neg <= cs.theta_neg)
+            band_coef = min(max(eff_alpha_neg - 1.0, 0.0), 1.0)
+            band_atten = -band_coef * np.maximum(pre_neg, 0.0)
+            delta_f_neg = np.where(
+                active_neg,
+                -1.0 * f_neg,
+                np.where(in_band_neg, band_atten, 0.0),
+            ).astype(np.float32)
+        d_console = (delta_f_neg @ cs.W_dec_neg.T).astype(np.float32)
+
+    # 2. Positive prose sensitization
+    eff_alpha_pos = float(alidade.alpha_pos) * float(eff_g)
+    if cs.num_pos > 0 and eff_alpha_pos > 0.0:
+        pre_pos = x_in @ cs.W_enc_pos.T + cs.b_enc_pos
+        theta_eff = cs.theta_pos - float(alidade.sensitization_kappa) * float(eff_g) * cs.sensitivity_G_pos
+        sensitized_active = pre_pos > theta_eff
+        boost = eff_alpha_pos * cs.target_levels_pos
+        if alidade.clamp_mode == "group_a_active_only":
+            delta_f_pos = np.where(sensitized_active, boost, 0.0).astype(np.float32)
+        else:
+            bw_pos = np.maximum(cs.band_width_pos, 1e-6)
+            in_band_pos = (
+                (~sensitized_active) & (pre_pos >= (theta_eff - bw_pos)) & (pre_pos <= theta_eff)
+            )
+            band_pos = np.clip((pre_pos - (theta_eff - bw_pos)) / bw_pos, 0.0, 1.0)
+            soft_floor = boost * (0.25 + 0.75 * band_pos)
+            delta_f_pos = np.where(
+                sensitized_active,
+                boost,
+                np.where(in_band_pos, soft_floor, 0.0),
+            ).astype(np.float32)
+        d_pos = (delta_f_pos @ cs.W_dec_pos.T).astype(np.float32)
+        d_console = d_pos if d_console is None else (d_console + d_pos)
+
+    # 3. Opening-window trajectory
+    w_open = compute_alidade_opening_weight(
+        step, alidade.opening_window_steps, alidade.steady_register_floor
+    )
+    eff_open_gain = float(alidade.opening_dir_gain) * float(cs.opening_dir_scale) * float(w_open)
+    if eff_open_gain > 0.0 and np.any(cs.opening_anti_shell_dir != 0.0):
+        d_open = (eff_open_gain * cs.opening_anti_shell_dir).astype(np.float32)
+        d_console = d_open if d_console is None else (d_console + d_open)
+
+    if d_console is None:
+        return np.zeros_like(x_arr, dtype=np.float32)
+
+    if non_spec_mask is not None:
+        d_console = d_console * np.asarray(non_spec_mask, dtype=np.float32)
+
+    # 4. L2 norm cap by alidade.max_delta_ratio
+    norm_x = np.linalg.norm(x_arr, ord=2, axis=-1, keepdims=True)
+    norm_dc = np.linalg.norm(d_console, ord=2, axis=-1, keepdims=True)
+    scale = np.where(
+        norm_dc > float(alidade.max_delta_ratio) * norm_x,
+        (float(alidade.max_delta_ratio) * norm_x) / np.maximum(norm_dc, 1e-12),
+        1.0,
+    )
+    return (d_console * scale).astype(np.float32)
+
+
+def compute_alidade_prefix_layout(
+    config: Optional["CartridgeRuntimeConfig"],
+    logic_coeff: Optional[float] = None,
+    alidade_gate_g: Optional[float] = None,
+) -> Tuple[int, int]:
+    """Return `(num_clutch_tokens, num_logic_tokens)` to prepend at L0."""
+    if config is None:
+        return 0, 0
+    num_clutch = 0
+    if (
+        config.alidade is not None
+        and config.alidade_enabled
+        and config.alidade_enable_clutch
+        and config.alidade.p_clutch is not None
+        and alidade_gate_g is not None
+        and float(alidade_gate_g) > 0.0
+    ):
+        num_clutch = int(config.alidade.p_clutch.shape[0])
+
+    num_logic = 0
+    l_coeff = config.logic_coeff if logic_coeff is None else float(logic_coeff)
+    if config.logic_prompt is not None and l_coeff > 0.0:
+        num_logic = int(config.logic_prompt.shape[0])
+
+    return num_clutch, num_logic
+
+
+def default_alidade_telemetry(enabled: bool = False) -> Dict[str, Any]:
+    """Return canonical initial Alidade telemetry dictionary."""
+    return {
+        "enabled": bool(enabled),
+        "gate_g": 0.0,
+        "chat_turn_detected": False,
+        "clutch_attached": False,
+        "console_active": False,
+        "console_scale": 0.0,
+        "decode_step": 0,
+        "console_steps": 0,
+        "short_circuited": False,
+    }
+
+
+class AlidadeProbeStop(Exception):
+    """Internal control-flow sentinel to abort forward passes immediately after Alidade `dial_layer`."""
+
+
+def resolve_alidade_runtime_flags(
+    config: "CartridgeRuntimeConfig",
+    gate_g: Optional[float],
+    *,
+    chat_detected: bool = False,
+    short_circuited: bool = False,
+) -> Dict[str, Any]:
+    """
+    Compute shared Alidade runtime flags (`clutch_active`, `console_active`, `console_scale`,
+    `eff_g`, and initial `telemetry`) identically for MLX and PyTorch backends.
+    """
+    alidade = config.alidade
+    if alidade is None or not config.alidade_enabled:
+        return {
+            "active": False,
+            "gate_latched": True,
+            "gate_g": 0.0,
+            "clutch_active": False,
+            "console_active": False,
+            "console_scale": 0.0,
+            "eff_g": 0.0,
+            "telemetry": default_alidade_telemetry(enabled=False),
+        }
+
+    tel = default_alidade_telemetry(enabled=True)
+    tel["chat_turn_detected"] = bool(chat_detected)
+    tel["short_circuited"] = bool(short_circuited)
+
+    if gate_g is None:
+        return {
+            "active": True,
+            "gate_latched": False,
+            "gate_g": 0.0,
+            "clutch_active": False,
+            "console_active": False,
+            "console_scale": 0.0,
+            "eff_g": 0.0,
+            "telemetry": tel,
+        }
+
+    g_val = float(gate_g)
+    clutch_active = bool(
+        g_val > 0.0 and config.alidade_enable_clutch and alidade.p_clutch is not None
+    )
+    raw_scale = float(config.alidade_clutch_console_scale) if clutch_active else 1.0
+    console_active = bool(g_val > 0.0 and ((not clutch_active) or raw_scale > 0.0))
+    console_scale = raw_scale if console_active else (raw_scale if clutch_active else 0.0)
+    eff_g = (g_val * raw_scale) if console_active else 0.0
+
+    tel["gate_g"] = g_val
+    tel["clutch_attached"] = clutch_active
+    tel["console_active"] = console_active
+    tel["console_scale"] = float(console_scale)
+
+    return {
+        "active": True,
+        "gate_latched": True,
+        "gate_g": g_val,
+        "clutch_active": clutch_active,
+        "console_active": console_active,
+        "console_scale": float(console_scale),
+        "eff_g": float(eff_g),
+        "telemetry": tel,
+    }
+
+
+def _resolve_alidade_safetensors_path(path: str, prefix: str = "qwen3_8b_alidade_v1") -> str:
+    if os.path.isfile(path):
+        return path
+    if os.path.isdir(path):
+        preferred = os.path.join(path, f"{prefix}.safetensors")
+        if os.path.isfile(preferred):
+            return preferred
+        cands = sorted(
+            os.path.join(path, fname)
+            for fname in os.listdir(path)
+            if fname.endswith(".safetensors") and "alidade" in fname.lower()
+        )
+        if len(cands) == 1:
+            return cands[0]
+        all_st = sorted(
+            os.path.join(path, fname)
+            for fname in os.listdir(path)
+            if fname.endswith(".safetensors")
+        )
+        if len(all_st) == 1:
+            return all_st[0]
+        if len(cands) > 1:
+            raise ValueError(f"Ambiguous Alidade .safetensors files in '{path}': {cands}")
+        raise FileNotFoundError(f"No Alidade .safetensors asset found in directory '{path}'.")
+    raise FileNotFoundError(f"Alidade furnace path not found: {path}")
+
+
+def _read_alidade_config_metadata(path: str) -> Dict[str, Any]:
+    stem, _ = os.path.splitext(path)
+    cfg_path = f"{stem}_config.json"
+    if os.path.isfile(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError(f"Alidade config '{cfg_path}' must be a JSON object.")
+        return data
+    try:
+        with safe_open(path, framework="numpy") as f:
+            meta = f.metadata()
+        if isinstance(meta, dict) and meta.get("alidade_config"):
+            raw = meta["alidade_config"]
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+            if isinstance(parsed, dict):
+                return parsed
+    except Exception:
+        pass
+    return {}
+
+
+def load_alidade_furnace_safetensors(
+    path: str,
+    prefix: str = "qwen3_8b_alidade_v1",
+) -> AlidadeRuntimeConfig:
+    """
+    Load an upstream `invoker #018` Alidade BIOS furnace (`.safetensors` + `_config.json` or
+    `alidade_config` header metadata) from a file or directory.
+    """
+    st_path = _resolve_alidade_safetensors_path(path, prefix=prefix)
+    tensors = _load_bridge_raw_tensors(st_path)
+    cfg = _read_alidade_config_metadata(st_path)
+
+    fmt = cfg.get("format")
+    if fmt is not None and str(fmt).strip() != ALIDADE_FORMAT_ID:
+        raise ValueError(
+            f"Unsupported Alidade format '{fmt}' in '{st_path}'; expected '{ALIDADE_FORMAT_ID}'."
+        )
+
+    dial_sec = cfg.get("dial") if isinstance(cfg.get("dial"), dict) else {}
+    console_sec = cfg.get("console") if isinstance(cfg.get("console"), dict) else {}
+    clutch_sec = cfg.get("clutch") if isinstance(cfg.get("clutch"), dict) else {}
+
+    dial_layer_raw = _pick_first_non_none(cfg.get("dial_layer"), dial_sec.get("layer"), 12)
+    dial_layer = int(dial_layer_raw)
+
+    prose_sec = dial_sec.get("prose") if isinstance(dial_sec.get("prose"), dict) else {}
+    tech_sec = dial_sec.get("tech") if isinstance(dial_sec.get("tech"), dict) else {}
+    prose_apply_b_dec = bool(
+        _pick_first_non_none(
+            prose_sec.get("apply_b_dec_to_input"),
+            dial_sec.get("prose_apply_b_dec_to_input"),
+            dial_sec.get("apply_b_dec_to_input"),
+            cfg.get("apply_b_dec_to_input"),
+            False,
+        )
+    )
+    tech_apply_b_dec = bool(
+        _pick_first_non_none(
+            tech_sec.get("apply_b_dec_to_input"),
+            dial_sec.get("tech_apply_b_dec_to_input"),
+            dial_sec.get("apply_b_dec_to_input"),
+            cfg.get("apply_b_dec_to_input"),
+            False,
+        )
+    )
+
+    slice_prose = AlidadeDialSlice(
+        layer=dial_layer,
+        factor_name="A",
+        feature_indices=np.ascontiguousarray(tensors["dial_prose_feature_indices"], dtype=np.int64),
+        W_enc=np.ascontiguousarray(tensors["dial_prose_W_enc"], dtype=np.float32),
+        b_enc=np.ascontiguousarray(tensors["dial_prose_b_enc"], dtype=np.float32),
+        theta=np.ascontiguousarray(tensors["dial_prose_theta"], dtype=np.float32),
+        ref_levels_p75=np.ascontiguousarray(tensors["dial_prose_ref_levels_p75"], dtype=np.float32),
+        apply_b_dec_to_input=prose_apply_b_dec,
+        b_dec=(
+            np.ascontiguousarray(tensors["dial_prose_b_dec"], dtype=np.float32)
+            if "dial_prose_b_dec" in tensors
+            else None
+        ),
+    )
+    slice_tech = AlidadeDialSlice(
+        layer=dial_layer,
+        factor_name="B",
+        feature_indices=np.ascontiguousarray(tensors["dial_tech_feature_indices"], dtype=np.int64),
+        W_enc=np.ascontiguousarray(tensors["dial_tech_W_enc"], dtype=np.float32),
+        b_enc=np.ascontiguousarray(tensors["dial_tech_b_enc"], dtype=np.float32),
+        theta=np.ascontiguousarray(tensors["dial_tech_theta"], dtype=np.float32),
+        ref_levels_p75=np.ascontiguousarray(tensors["dial_tech_ref_levels_p75"], dtype=np.float32),
+        apply_b_dec_to_input=tech_apply_b_dec,
+        b_dec=(
+            np.ascontiguousarray(tensors["dial_tech_b_dec"], dtype=np.float32)
+            if "dial_tech_b_dec" in tensors
+            else None
+        ),
+    )
+
+    # Discover console layer indices from config or tensor keys
+    raw_layers = _pick_first_non_none(cfg.get("console_layers"), console_sec.get("layers"))
+    if raw_layers is not None:
+        console_layer_ids = sorted(int(x) for x in raw_layers)
+    else:
+        discovered: Set[int] = set()
+        for k in tensors.keys():
+            m = re.match(r"^L(\d+)_(?:pos_indices|neg_indices|opening_anti_shell_dir)$", k)
+            if m:
+                discovered.add(int(m.group(1)))
+        console_layer_ids = sorted(discovered)
+
+    per_layer_cfg = (
+        console_sec.get("per_layer")
+        if isinstance(console_sec.get("per_layer"), dict)
+        else (cfg.get("console_slices") if isinstance(cfg.get("console_slices"), dict) else {})
+    )
+    default_console_apply_b_dec = _pick_first_non_none(
+        console_sec.get("apply_b_dec_to_input"), cfg.get("apply_b_dec_to_input"), False
+    )
+    default_d_content_guard = _pick_first_non_none(
+        console_sec.get("d_content_guard"), cfg.get("d_content_guard")
+    )
+    default_allow_pos_b_delta = _pick_first_non_none(
+        console_sec.get("allow_pos_b_delta"), cfg.get("allow_pos_b_delta"), False
+    )
+
+    console_slices: Dict[int, AlidadeConsoleSlice] = {}
+    for l_idx in console_layer_ids:
+        lp = f"L{l_idx}"
+        l_meta = (
+            per_layer_cfg.get(str(l_idx))
+            if isinstance(per_layer_cfg.get(str(l_idx)), dict)
+            else (per_layer_cfg.get(l_idx) if isinstance(per_layer_cfg.get(l_idx), dict) else {})
+        )
+        d_model = slice_prose.d_model
+        pos_idx = (
+            np.ascontiguousarray(tensors[f"{lp}_pos_indices"], dtype=np.int64)
+            if f"{lp}_pos_indices" in tensors
+            else np.zeros((0,), dtype=np.int64)
+        )
+        m_pos = int(pos_idx.shape[0])
+        neg_idx = (
+            np.ascontiguousarray(tensors[f"{lp}_neg_indices"], dtype=np.int64)
+            if f"{lp}_neg_indices" in tensors
+            else np.zeros((0,), dtype=np.int64)
+        )
+        m_neg = int(neg_idx.shape[0])
+
+        cs = AlidadeConsoleSlice(
+            layer=l_idx,
+            pos_indices=pos_idx,
+            W_enc_pos=(
+                tensors[f"{lp}_W_enc_pos"]
+                if f"{lp}_W_enc_pos" in tensors
+                else np.zeros((m_pos, d_model), dtype=np.float32)
+            ),
+            b_enc_pos=(
+                tensors[f"{lp}_b_enc_pos"]
+                if f"{lp}_b_enc_pos" in tensors
+                else np.zeros((m_pos,), dtype=np.float32)
+            ),
+            W_dec_pos=(
+                tensors[f"{lp}_W_dec_pos"]
+                if f"{lp}_W_dec_pos" in tensors
+                else np.zeros((d_model, m_pos), dtype=np.float32)
+            ),
+            theta_pos=(
+                tensors[f"{lp}_theta_pos"]
+                if f"{lp}_theta_pos" in tensors
+                else np.zeros((m_pos,), dtype=np.float32)
+            ),
+            band_width_pos=(
+                tensors[f"{lp}_band_width_pos"]
+                if f"{lp}_band_width_pos" in tensors
+                else np.full((m_pos,), 0.05, dtype=np.float32)
+            ),
+            target_levels_pos=(
+                tensors[f"{lp}_target_levels_pos"]
+                if f"{lp}_target_levels_pos" in tensors
+                else np.ones((m_pos,), dtype=np.float32)
+            ),
+            q85_neutral_pos=(
+                tensors[f"{lp}_q85_neutral_pos"]
+                if f"{lp}_q85_neutral_pos" in tensors
+                else np.zeros((m_pos,), dtype=np.float32)
+            ),
+            sensitivity_G_pos=(
+                tensors[f"{lp}_sensitivity_G_pos"]
+                if f"{lp}_sensitivity_G_pos" in tensors
+                else np.zeros((m_pos,), dtype=np.float32)
+            ),
+            neg_indices=neg_idx,
+            W_enc_neg=(
+                tensors[f"{lp}_W_enc_neg"]
+                if f"{lp}_W_enc_neg" in tensors
+                else np.zeros((m_neg, d_model), dtype=np.float32)
+            ),
+            b_enc_neg=(
+                tensors[f"{lp}_b_enc_neg"]
+                if f"{lp}_b_enc_neg" in tensors
+                else np.zeros((m_neg,), dtype=np.float32)
+            ),
+            W_dec_neg=(
+                tensors[f"{lp}_W_dec_neg"]
+                if f"{lp}_W_dec_neg" in tensors
+                else np.zeros((d_model, m_neg), dtype=np.float32)
+            ),
+            theta_neg=(
+                tensors[f"{lp}_theta_neg"]
+                if f"{lp}_theta_neg" in tensors
+                else np.zeros((m_neg,), dtype=np.float32)
+            ),
+            band_width_neg=(
+                tensors[f"{lp}_band_width_neg"]
+                if f"{lp}_band_width_neg" in tensors
+                else np.full((m_neg,), 0.05, dtype=np.float32)
+            ),
+            opening_anti_shell_dir=(
+                tensors[f"{lp}_opening_anti_shell_dir"]
+                if f"{lp}_opening_anti_shell_dir" in tensors
+                else np.zeros((d_model,), dtype=np.float32)
+            ),
+            opening_dir_scale=float(_pick_first_non_none(l_meta.get("opening_dir_scale"), 1.0)),
+            apply_b_dec_to_input=bool(
+                _pick_first_non_none(l_meta.get("apply_b_dec_to_input"), default_console_apply_b_dec)
+            ),
+            b_dec=(
+                np.ascontiguousarray(tensors[f"{lp}_b_dec"], dtype=np.float32)
+                if f"{lp}_b_dec" in tensors
+                else None
+            ),
+            d_content_guard=_pick_first_non_none(
+                l_meta.get("d_content_guard"), default_d_content_guard
+            ),
+            allow_pos_b_delta=bool(
+                _pick_first_non_none(l_meta.get("allow_pos_b_delta"), default_allow_pos_b_delta)
+            ),
+        )
+        console_slices[l_idx] = cs
+
+    stem_name = os.path.splitext(os.path.basename(st_path))[0]
+    p_clutch = (
+        np.ascontiguousarray(tensors["clutch_p_soft"], dtype=np.float32)
+        if "clutch_p_soft" in tensors and tensors["clutch_p_soft"].size > 0
+        else None
+    )
+
+    return AlidadeRuntimeConfig(
+        alidade_id=str(_pick_first_non_none(cfg.get("alidade_id"), stem_name)),
+        model_repo=str(_pick_first_non_none(cfg.get("model_repo"), cfg.get("base_model"), "Qwen/Qwen3-8B")),
+        dial_layer=dial_layer,
+        slice_prose_intent=slice_prose,
+        slice_tech_intent=slice_tech,
+        w_prose=np.ascontiguousarray(tensors["dial_w_prose"], dtype=np.float32),
+        w_tech=np.ascontiguousarray(tensors["dial_w_tech"], dtype=np.float32),
+        bias=float(_pick_first_non_none(dial_sec.get("bias"), cfg.get("bias"), 0.0)),
+        temperature=float(
+            _pick_first_non_none(dial_sec.get("temperature"), cfg.get("temperature"), 1.0)
+        ),
+        gate_deadzone=float(
+            _pick_first_non_none(dial_sec.get("gate_deadzone"), cfg.get("gate_deadzone"), 0.25)
+        ),
+        latest_turn_window_tokens=int(
+            _pick_first_non_none(
+                dial_sec.get("latest_turn_window_tokens"), cfg.get("latest_turn_window_tokens"), 96
+            )
+        ),
+        skip_prefix_positions=int(
+            _pick_first_non_none(
+                dial_sec.get("skip_prefix_positions"), cfg.get("skip_prefix_positions"), 2
+            )
+        ),
+        console_slices=console_slices,
+        opening_window_steps=int(
+            _pick_first_non_none(
+                console_sec.get("opening_window_steps"), cfg.get("opening_window_steps"), 24
+            )
+        ),
+        sensitization_kappa=float(
+            _pick_first_non_none(
+                console_sec.get("sensitization_kappa"), cfg.get("sensitization_kappa"), 0.30
+            )
+        ),
+        alpha_pos=float(_pick_first_non_none(console_sec.get("alpha_pos"), cfg.get("alpha_pos"), 0.35)),
+        alpha_neg=float(_pick_first_non_none(console_sec.get("alpha_neg"), cfg.get("alpha_neg"), 0.65)),
+        opening_dir_gain=float(
+            _pick_first_non_none(console_sec.get("opening_dir_gain"), cfg.get("opening_dir_gain"), 0.0)
+        ),
+        steady_register_floor=float(
+            _pick_first_non_none(
+                console_sec.get("steady_register_floor"), cfg.get("steady_register_floor"), 0.0
+            )
+        ),
+        max_delta_ratio=float(
+            _pick_first_non_none(console_sec.get("max_delta_ratio"), cfg.get("max_delta_ratio"), 0.22)
+        ),
+        clamp_mode=str(
+            _pick_first_non_none(
+                console_sec.get("clamp_mode"), cfg.get("clamp_mode"), "group_b_threshold_band"
+            )
+        ),
+        p_clutch=p_clutch,
+        clutch_r0=float(_pick_first_non_none(clutch_sec.get("r0"), cfg.get("clutch_r0"), 1.0)),
+        clutch_manifold_band_ratio=float(
+            _pick_first_non_none(
+                clutch_sec.get("manifold_band_ratio"), cfg.get("clutch_manifold_band_ratio"), 0.25
+            )
+        ),
+    )
+
+
+def save_alidade_furnace_safetensors(
+    path: str,
+    config: AlidadeRuntimeConfig,
+) -> Tuple[str, str]:
+    """
+    Serialize an `AlidadeRuntimeConfig` into upstream-compatible
+    `alidade_context_gated_register_furnace_v1` `.safetensors` + `<stem>_config.json`.
+    """
+    if os.path.isdir(path) or not path.endswith(".safetensors"):
+        os.makedirs(path, exist_ok=True)
+        out_st_path = os.path.join(path, f"{config.alidade_id}.safetensors")
+    else:
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        out_st_path = path
+
+    sp = config.slice_prose_intent
+    st = config.slice_tech_intent
+    assert sp is not None and st is not None
+
+    tensors: Dict[str, np.ndarray] = {
+        "dial_prose_feature_indices": np.ascontiguousarray(sp.feature_indices, dtype=np.int64),
+        "dial_prose_W_enc": np.ascontiguousarray(sp.W_enc, dtype=np.float32),
+        "dial_prose_b_enc": np.ascontiguousarray(sp.b_enc, dtype=np.float32),
+        "dial_prose_theta": np.ascontiguousarray(sp.theta, dtype=np.float32),
+        "dial_prose_ref_levels_p75": np.ascontiguousarray(sp.ref_levels_p75, dtype=np.float32),
+        "dial_tech_feature_indices": np.ascontiguousarray(st.feature_indices, dtype=np.int64),
+        "dial_tech_W_enc": np.ascontiguousarray(st.W_enc, dtype=np.float32),
+        "dial_tech_b_enc": np.ascontiguousarray(st.b_enc, dtype=np.float32),
+        "dial_tech_theta": np.ascontiguousarray(st.theta, dtype=np.float32),
+        "dial_tech_ref_levels_p75": np.ascontiguousarray(st.ref_levels_p75, dtype=np.float32),
+        "dial_w_prose": np.ascontiguousarray(config.w_prose, dtype=np.float32),
+        "dial_w_tech": np.ascontiguousarray(config.w_tech, dtype=np.float32),
+    }
+    if sp.b_dec is not None:
+        tensors["dial_prose_b_dec"] = np.ascontiguousarray(sp.b_dec, dtype=np.float32)
+    if st.b_dec is not None:
+        tensors["dial_tech_b_dec"] = np.ascontiguousarray(st.b_dec, dtype=np.float32)
+
+    per_layer_cfg: Dict[str, Any] = {}
+    for l_idx, cs in sorted(config.console_slices.items()):
+        lp = f"L{l_idx}"
+        tensors[f"{lp}_pos_indices"] = np.ascontiguousarray(cs.pos_indices, dtype=np.int64)
+        tensors[f"{lp}_W_enc_pos"] = np.ascontiguousarray(cs.W_enc_pos, dtype=np.float32)
+        tensors[f"{lp}_b_enc_pos"] = np.ascontiguousarray(cs.b_enc_pos, dtype=np.float32)
+        tensors[f"{lp}_W_dec_pos"] = np.ascontiguousarray(cs.W_dec_pos, dtype=np.float32)
+        tensors[f"{lp}_theta_pos"] = np.ascontiguousarray(cs.theta_pos, dtype=np.float32)
+        tensors[f"{lp}_band_width_pos"] = np.ascontiguousarray(cs.band_width_pos, dtype=np.float32)
+        tensors[f"{lp}_target_levels_pos"] = np.ascontiguousarray(cs.target_levels_pos, dtype=np.float32)
+        tensors[f"{lp}_q85_neutral_pos"] = np.ascontiguousarray(cs.q85_neutral_pos, dtype=np.float32)
+        tensors[f"{lp}_sensitivity_G_pos"] = np.ascontiguousarray(cs.sensitivity_G_pos, dtype=np.float32)
+        tensors[f"{lp}_neg_indices"] = np.ascontiguousarray(cs.neg_indices, dtype=np.int64)
+        tensors[f"{lp}_W_enc_neg"] = np.ascontiguousarray(cs.W_enc_neg, dtype=np.float32)
+        tensors[f"{lp}_b_enc_neg"] = np.ascontiguousarray(cs.b_enc_neg, dtype=np.float32)
+        tensors[f"{lp}_W_dec_neg"] = np.ascontiguousarray(cs.W_dec_neg, dtype=np.float32)
+        tensors[f"{lp}_theta_neg"] = np.ascontiguousarray(cs.theta_neg, dtype=np.float32)
+        tensors[f"{lp}_band_width_neg"] = np.ascontiguousarray(cs.band_width_neg, dtype=np.float32)
+        tensors[f"{lp}_opening_anti_shell_dir"] = np.ascontiguousarray(
+            cs.opening_anti_shell_dir, dtype=np.float32
+        )
+        if cs.b_dec is not None:
+            tensors[f"{lp}_b_dec"] = np.ascontiguousarray(cs.b_dec, dtype=np.float32)
+
+        per_layer_cfg[str(l_idx)] = {
+            "opening_dir_scale": float(cs.opening_dir_scale),
+            "apply_b_dec_to_input": bool(cs.apply_b_dec_to_input),
+            "d_content_guard": int(cs.d_content_guard) if cs.d_content_guard is not None else None,
+            "allow_pos_b_delta": bool(cs.allow_pos_b_delta),
+        }
+
+    if config.p_clutch is not None:
+        tensors["clutch_p_soft"] = np.ascontiguousarray(config.p_clutch, dtype=np.float32)
+
+    alidade_cfg: Dict[str, Any] = {
+        "format": ALIDADE_FORMAT_ID,
+        "alidade_id": config.alidade_id,
+        "model_repo": config.model_repo,
+        "dial_layer": int(config.dial_layer),
+        "dial": {
+            "layer": int(config.dial_layer),
+            "bias": float(config.bias),
+            "temperature": float(config.temperature),
+            "gate_deadzone": float(config.gate_deadzone),
+            "latest_turn_window_tokens": int(config.latest_turn_window_tokens),
+            "skip_prefix_positions": int(config.skip_prefix_positions),
+            "prose_apply_b_dec_to_input": bool(sp.apply_b_dec_to_input),
+            "tech_apply_b_dec_to_input": bool(st.apply_b_dec_to_input),
+        },
+        "console": {
+            "layers": sorted(config.console_slices.keys()),
+            "clamp_mode": config.clamp_mode,
+            "opening_window_steps": int(config.opening_window_steps),
+            "sensitization_kappa": float(config.sensitization_kappa),
+            "alpha_pos": float(config.alpha_pos),
+            "alpha_neg": float(config.alpha_neg),
+            "opening_dir_gain": float(config.opening_dir_gain),
+            "steady_register_floor": float(config.steady_register_floor),
+            "max_delta_ratio": float(config.max_delta_ratio),
+            "per_layer": per_layer_cfg,
+        },
+        "clutch": {
+            "has_p_clutch": config.p_clutch is not None,
+            "num_soft_tokens": int(config.p_clutch.shape[0]) if config.p_clutch is not None else 0,
+            "r0": float(config.clutch_r0),
+            "manifold_band_ratio": float(config.clutch_manifold_band_ratio),
+        },
+    }
+
+    metadata = {
+        "format": ALIDADE_FORMAT_ID,
+        "alidade_config": json.dumps(alidade_cfg, ensure_ascii=False),
+    }
+    save_safetensors_numpy(tensors, out_st_path, metadata=metadata)
+
+    stem, _ = os.path.splitext(out_st_path)
+    cfg_path = f"{stem}_config.json"
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        json.dump(alidade_cfg, f, ensure_ascii=False, indent=2)
+
+    return out_st_path, cfg_path
+
+
 class DynamicThresholdPlasticityController:
     """
     False Free Will v2 Cross-Turn Dynamic Threshold Sensitization Controller (`theta_t`).
@@ -554,7 +2905,7 @@ class LegacyWaterLevelController:
 
 @dataclass
 class CartridgeRuntimeConfig:
-    """Framework-agnostic runtime representation of a v1, v2.0, or v2.1 Cartridge bundle."""
+    """Framework-agnostic runtime representation of a v1, v2.0, v2.1, or v2.2 Cartridge bundle."""
 
     name: str = "Unnamed"
     version: str = "2.0"
@@ -608,6 +2959,19 @@ class CartridgeRuntimeConfig:
     warmth_trigger_threshold: float = 0.15
     warmth_shock_gain: float = 1.5
     dynamic_c_t_override_by_layer: Dict[int, np.ndarray] = field(default_factory=dict)
+
+    # Cartridge v2.2 Slot 5: Conditional Dormant Synaptic Bridges (Phase 1 stateless)
+    bridges: List[SynapticBridgeItem] = field(default_factory=list)
+    bridges_state_mode: str = "per_turn_stateless"
+    bridges_enabled: bool = True
+    bridge_coeff: float = 1.0
+
+    # Alidade Console BIOS Prose Clutch (Declarative Upstream invoker #018)
+    alidade: Optional[AlidadeRuntimeConfig] = None
+    alidade_enabled: bool = True
+    alidade_enable_clutch: bool = True
+    alidade_clutch_console_scale: float = 0.0
+    alidade_require_chat_turn: bool = True
 
 
 def resolve_backend_name(backend: str = "auto") -> str:
@@ -1126,7 +3490,9 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
         `style_sae_slice.safetensors`, `concept.mode == "lexical_match_only"`, `logic_prompt.safetensors`)
       - **v2.1** multi-layer Invoker/Mother-Furnace & False Free Will v2 cartridges
         (`style`/`cognition`/`concept`/`logic` SAE slices, per-layer gain & norm-cap envelopes,
-        and `"plasticity"` threshold sensitization parameters).
+        and `"plasticity"` threshold sensitization parameters)
+      - **v2.2** Slot 5 `"bridges"` (`synaptic_bridge_bank`, `per_turn_stateless`, pure conjunctive
+        dual-factor `A ⊗ B -> C` conditional dormant bridges).
     """
     if not os.path.isdir(cartridge_dir):
         raise FileNotFoundError(f"Cartridge directory not found: {cartridge_dir}")
@@ -1422,6 +3788,108 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
                     cfg.logic_prompt = lvec
                     break
 
+    # --- 5. Optional Slot 5: Conditional Dormant Synaptic Bridges (v2.2, Phase 1 stateless) ---
+    bridges_meta = manifest.get("bridges")
+    if isinstance(bridges_meta, dict) and bridges_meta:
+        bank_type = str(bridges_meta.get("type", "synaptic_bridge_bank")).strip().lower()
+        if bank_type not in LEGAL_BRIDGE_BANK_TYPES:
+            raise ValueError(
+                f"Unsupported bridges.type='{bank_type}'. Expected one of {LEGAL_BRIDGE_BANK_TYPES}."
+            )
+        state_mode = str(bridges_meta.get("state_mode", "per_turn_stateless")).strip().lower()
+        if state_mode not in LEGAL_BRIDGE_STATE_MODES:
+            raise ValueError(
+                f"Unsupported bridges.state_mode='{state_mode}'. "
+                f"Phase 1 strictly requires one of {LEGAL_BRIDGE_STATE_MODES}."
+            )
+        cfg.bridges_state_mode = state_mode
+        if bridges_meta.get("enabled") is not None:
+            cfg.bridges_enabled = bool(bridges_meta["enabled"])
+        if bridges_meta.get("default_coeff") is not None or bridges_meta.get("coeff") is not None:
+            cfg.bridge_coeff = float(
+                _pick_first_non_none(bridges_meta.get("default_coeff"), bridges_meta.get("coeff"))
+            )
+
+        if bridges_meta.get("default_clamp_mode") is not None:
+            validate_clamp_mode(str(bridges_meta["default_clamp_mode"]), allow_legacy_v2_0=False)
+        if bridges_meta.get("default_sensitization_kappa") is not None:
+            def_kappa = float(bridges_meta["default_sensitization_kappa"])
+            if not (0.0 <= def_kappa <= 1.0):
+                raise ValueError(
+                    f"bridges.default_sensitization_kappa must be in [0.0, 1.0], got {def_kappa}."
+                )
+        if bridges_meta.get("default_gate_deadzone") is not None:
+            def_dz = float(bridges_meta["default_gate_deadzone"])
+            if not (0.0 <= def_dz < 1.0):
+                raise ValueError(
+                    f"bridges.default_gate_deadzone must be in [0.0, 1.0), got {def_dz}."
+                )
+
+        section_defaults: Dict[str, Any] = {
+            "gate_deadzone": bridges_meta.get("default_gate_deadzone"),
+            "sensitization_kappa": bridges_meta.get("default_sensitization_kappa"),
+            "clamp_mode": bridges_meta.get("default_clamp_mode"),
+            "alpha_pos": bridges_meta.get("default_alpha_pos"),
+            "alpha_neg": bridges_meta.get("default_alpha_neg"),
+            "max_delta_ratio": bridges_meta.get("default_max_delta_ratio"),
+            "skip_prefix_positions": bridges_meta.get(
+                "skip_prefix_positions", cfg.skip_prefix_positions
+            ),
+            "d_content_guard": bridges_meta.get("d_content_guard"),
+            "apply_b_dec_to_input": bridges_meta.get("apply_b_dec_to_input"),
+        }
+
+        items_raw = bridges_meta.get("items") or []
+        if not isinstance(items_raw, list):
+            raise ValueError("manifest['bridges']['items'] must be a list.")
+
+        seen_ids: Set[str] = set()
+        for item_meta in items_raw:
+            if not isinstance(item_meta, dict):
+                raise ValueError("Each entry in manifest['bridges']['items'] must be an object.")
+            rel_file = item_meta.get("file")
+            if not rel_file:
+                raise ValueError("Each bridge item in manifest['bridges']['items'] must specify 'file'.")
+            item_path = (
+                str(rel_file)
+                if os.path.isabs(str(rel_file))
+                else os.path.join(cartridge_dir, str(rel_file))
+            )
+            bridge_item = load_synaptic_bridge_safetensors(
+                item_path,
+                bridge_id=item_meta.get("id"),
+                overrides=item_meta,
+                section_defaults=section_defaults,
+            )
+            if bridge_item.bridge_id in seen_ids:
+                raise ValueError(
+                    f"Duplicate bridge id '{bridge_item.bridge_id}' in manifest['bridges']['items']."
+                )
+            seen_ids.add(bridge_item.bridge_id)
+            cfg.bridges.append(bridge_item)
+
+    # --- 6. Optional Console BIOS Alidade Prose Clutch ---
+    alidade_meta = manifest.get("alidade")
+    if isinstance(alidade_meta, dict) and alidade_meta:
+        alidade_ref = _pick_first_non_none(
+            alidade_meta.get("file"), alidade_meta.get("dir"), alidade_meta.get("path")
+        )
+        if alidade_ref:
+            alidade_path = (
+                str(alidade_ref)
+                if os.path.isabs(str(alidade_ref))
+                else os.path.join(cartridge_dir, str(alidade_ref))
+            )
+            cfg.alidade = load_alidade_furnace_safetensors(alidade_path)
+        if alidade_meta.get("enabled") is not None:
+            cfg.alidade_enabled = bool(alidade_meta["enabled"])
+        if alidade_meta.get("enable_clutch") is not None:
+            cfg.alidade_enable_clutch = bool(alidade_meta["enable_clutch"])
+        if alidade_meta.get("clutch_console_scale") is not None:
+            cfg.alidade_clutch_console_scale = float(alidade_meta["clutch_console_scale"])
+        if alidade_meta.get("require_chat_turn") is not None:
+            cfg.alidade_require_chat_turn = bool(alidade_meta["require_chat_turn"])
+
     return cfg
 
 
@@ -1540,6 +4008,8 @@ def _build_manifest_dict(
     composed: CartridgeRuntimeConfig,
     section_files: Optional[Dict[str, Dict[int, str]]] = None,
     *,
+    bridge_files: Optional[Dict[str, str]] = None,
+    alidade_file: Optional[str] = None,
     force_static_plasticity: bool = False,
 ) -> Dict[str, Any]:
     files_map = section_files or {}
@@ -1682,6 +4152,49 @@ def _build_manifest_dict(
     if logic_items or composed.logic_prompt is not None:
         manifest["logic"] = logic_meta
 
+    # 5. Optional Slot 5: Bridges section
+    if composed.bridges:
+        b_files = bridge_files or {}
+        items_list: List[Dict[str, Any]] = []
+        for b in composed.bridges:
+            entry: Dict[str, Any] = {
+                "id": b.bridge_id,
+                "file": b_files.get(b.bridge_id, f"bridges/{b.bridge_id}.safetensors"),
+                "src_layer": int(b.src_layer),
+                "dst_layer": int(b.dst_layer),
+                "rule_name": b.rule_name,
+                "enabled": bool(b.enabled),
+                "clamp_mode": b.clamp_mode,
+                "gate_deadzone": float(b.gate_deadzone),
+                "sensitization_kappa": float(b.sensitization_kappa),
+                "alpha_pos": float(b.alpha_pos),
+                "alpha_neg": float(b.alpha_neg),
+                "max_delta_ratio": float(b.max_delta_ratio) if b.max_delta_ratio is not None else None,
+                "skip_prefix_positions": int(b.skip_prefix_positions),
+            }
+            if b.d_content_guard is not None:
+                entry["d_content_guard"] = int(b.d_content_guard)
+            items_list.append(entry)
+        manifest["bridges"] = {
+            "type": "synaptic_bridge_bank",
+            "state_mode": composed.bridges_state_mode,
+            "enabled": bool(composed.bridges_enabled),
+            "default_coeff": float(composed.bridge_coeff),
+            "items": items_list,
+        }
+
+    # 6. Optional Alidade BIOS section (omitted when alidade is None for 100% backward compatibility)
+    if composed.alidade is not None:
+        manifest["alidade"] = {
+            "format": ALIDADE_FORMAT_ID,
+            "alidade_id": composed.alidade.alidade_id,
+            "file": alidade_file or f"alidade/{composed.alidade.alidade_id}.safetensors",
+            "enabled": bool(composed.alidade_enabled),
+            "enable_clutch": bool(composed.alidade_enable_clutch),
+            "clutch_console_scale": float(composed.alidade_clutch_console_scale),
+            "require_chat_turn": bool(composed.alidade_require_chat_turn),
+        }
+
     return manifest
 
 
@@ -1692,12 +4205,15 @@ def compose_cartridges(
     cognition_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
     concept_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
     logic_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+    bridges_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+    extra_bridges: Optional[Sequence[Union[str, SynapticBridgeItem]]] = None,
     name: Optional[str] = None,
     max_delta_ratio_by_layer: Optional[Dict[int, float]] = None,
 ) -> CartridgeRuntimeConfig:
     """
-    Compose a 4-slot Cartridge v2.1 runtime configuration by selectively hot-swapping
-    `style`, `cognition`, `concept`, and/or `logic` slots from donor cartridges onto `base_cartridge`.
+    Compose a 4+1-slot Cartridge v2.1/v2.2 runtime configuration by selectively hot-swapping
+    `style`, `cognition`, `concept`, `logic`, and/or `bridges` slots from donor cartridges
+    onto `base_cartridge`, with optional `extra_bridges` appending.
     """
     base_cfg = _resolve_cartridge_cfg(base_cartridge)
     composed = copy.deepcopy(base_cfg)
@@ -1778,6 +4294,33 @@ def compose_cartridges(
             composed.logic_prompt = copy.deepcopy(donor.logic_prompt)
             composed.logic_coeff = float(donor.logic_coeff)
 
+    if bridges_from is not None:
+        donor_b = _resolve_cartridge_cfg(bridges_from)
+        _validate_donor_base_model(composed.base_model, donor_b.base_model, "bridges")
+        if not composed.base_model and donor_b.base_model:
+            composed.base_model = donor_b.base_model
+        composed.bridges = copy.deepcopy(donor_b.bridges)
+        composed.bridges_state_mode = donor_b.bridges_state_mode
+        composed.bridges_enabled = bool(donor_b.bridges_enabled)
+        composed.bridge_coeff = float(donor_b.bridge_coeff)
+
+    if extra_bridges is not None:
+        existing_ids = {b.bridge_id for b in composed.bridges}
+        for eb in extra_bridges:
+            if isinstance(eb, SynapticBridgeItem):
+                b_item = copy.deepcopy(eb)
+            else:
+                b_item = load_synaptic_bridge_safetensors(str(eb))
+            if b_item.bridge_id in existing_ids:
+                raise ValueError(
+                    f"Duplicate bridge_id '{b_item.bridge_id}' in compose_cartridges extra_bridges."
+                )
+            existing_ids.add(b_item.bridge_id)
+            composed.bridges.append(b_item)
+
+    if composed.bridges and composed.clamp_mode == "legacy_v2_0_softplus":
+        composed.clamp_mode = composed.bridges[0].clamp_mode
+
     # Clear any empty layer lists
     composed.layer_slices = {
         l_idx: sls for l_idx, sls in sorted(composed.layer_slices.items()) if sls
@@ -1802,11 +4345,13 @@ def export_composed_cartridge(
     cognition_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
     concept_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
     logic_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+    bridges_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+    extra_bridges: Optional[Sequence[Union[str, SynapticBridgeItem]]] = None,
     name: Optional[str] = None,
     max_delta_ratio_by_layer: Optional[Dict[int, float]] = None,
 ) -> str:
     """
-    Compose and serialize a self-contained v2.1 Cartridge bundle to `output_dir`,
+    Compose and serialize a self-contained v2.1/v2.2 Cartridge bundle to `output_dir`,
     verifying round-trip reloadability via `load_cartridge_bundle(output_dir)`.
     """
     composed = compose_cartridges(
@@ -1815,6 +4360,8 @@ def export_composed_cartridge(
         cognition_from=cognition_from,
         concept_from=concept_from,
         logic_from=logic_from,
+        bridges_from=bridges_from,
+        extra_bridges=extra_bridges,
         name=name,
         max_delta_ratio_by_layer=max_delta_ratio_by_layer,
     )
@@ -1898,9 +4445,29 @@ def export_composed_cartridge(
             os.path.join(output_dir, "logic_prompt.safetensors"),
         )
 
+    # Save optional Slot 5 bridges
+    bridge_files: Dict[str, str] = {}
+    if composed.bridges:
+        bridges_dir = os.path.join(output_dir, "bridges")
+        os.makedirs(bridges_dir, exist_ok=True)
+        for b in composed.bridges:
+            rel_b = f"bridges/{b.bridge_id}.safetensors"
+            save_synaptic_bridge_safetensors(os.path.join(output_dir, rel_b), b)
+            bridge_files[b.bridge_id] = rel_b
+
+    # Save optional Alidade BIOS asset
+    alidade_file_rel: Optional[str] = None
+    if composed.alidade is not None:
+        alidade_dir = os.path.join(output_dir, "alidade")
+        os.makedirs(alidade_dir, exist_ok=True)
+        alidade_file_rel = f"alidade/{composed.alidade.alidade_id}.safetensors"
+        save_alidade_furnace_safetensors(os.path.join(output_dir, alidade_file_rel), composed.alidade)
+
     manifest = _build_manifest_dict(
         composed,
         section_files=section_files,
+        bridge_files=bridge_files,
+        alidade_file=alidade_file_rel,
         force_static_plasticity=True,
     )
     with open(os.path.join(output_dir, "manifest.json"), "w", encoding="utf-8") as f:
@@ -1939,13 +4506,43 @@ class CartridgeBackend(ABC):
         style_coeff: Optional[float] = None,
         concept_coeff: Optional[float] = None,
         logic_coeff: Optional[float] = None,
+        bridge_coeff: Optional[float] = None,
         special_token_ids: Optional[Iterable[int]] = None,
+        preprobed_alidade_gate: Optional[float] = None,
     ) -> None:
-        """Attach Style, Concept, Cognition, and Logic runtime hooks to `model`."""
+        """Attach Style, Concept, Cognition, Logic, Bridges, and Alidade BIOS hooks to `model`."""
 
     @abstractmethod
     def remove_hooks(self, model: Optional[Any] = None) -> None:
         """Cleanly remove all active hooks and restore original module/class methods."""
+
+    def reset_bridge_state(self) -> None:
+        """Reset transient per-turn bridge state and telemetry counters."""
+        return None
+
+    def get_last_bridge_telemetry(self) -> Dict[str, Dict[str, Any]]:
+        """Return a deep copy of bridge telemetry from the most recent or active session."""
+        return {}
+
+    def probe_alidade_gate(
+        self,
+        model: Any,
+        tokenizer: Optional[Any],
+        token_ids: Sequence[int],
+        config: CartridgeRuntimeConfig,
+    ) -> Tuple[float, Dict[str, Any]]:
+        """Run pre-generation read-only latest-turn dial probe (default 0.0)."""
+        return 0.0, default_alidade_telemetry(
+            enabled=bool(config.alidade is not None and config.alidade_enabled)
+        )
+
+    def reset_alidade_state(self) -> None:
+        """Reset transient Alidade BIOS gate/decode-step state and telemetry counters."""
+        return None
+
+    def get_last_alidade_telemetry(self) -> Dict[str, Any]:
+        """Return a deep copy of Alidade BIOS telemetry from the most recent or active session."""
+        return default_alidade_telemetry(enabled=False)
 
     @abstractmethod
     def extract_layer_activations(
@@ -1977,8 +4574,32 @@ class CartridgeBackend(ABC):
         style_coeff: Optional[float] = None,
         concept_coeff: Optional[float] = None,
         logic_coeff: Optional[float] = None,
+        bridge_coeff: Optional[float] = None,
+        preprobed_alidade_gate: Optional[float] = None,
     ) -> str:
         """Generate text with optional `cartridge` attached and guaranteed cleanup in `finally`."""
+
+    def prepare_token_ids_with_prefixes(
+        self,
+        token_ids: List[int],
+        config: Optional[CartridgeRuntimeConfig],
+        tokenizer: Optional[Any] = None,
+        logic_coeff: Optional[float] = None,
+        alidade_gate_g: Optional[float] = None,
+    ) -> List[int]:
+        """Prepend `num_clutch` + `num_logic` dummy `pad_id` tokens before real `token_ids`."""
+        num_clutch, num_logic = compute_alidade_prefix_layout(
+            config, logic_coeff=logic_coeff, alidade_gate_g=alidade_gate_g
+        )
+        total_soft = num_clutch + num_logic
+        if total_soft <= 0:
+            return list(token_ids)
+        pad_id = 0
+        if tokenizer is not None:
+            cand = getattr(tokenizer, "pad_token_id", None)
+            if isinstance(cand, int) and cand >= 0:
+                pad_id = cand
+        return [pad_id] * total_soft + list(token_ids)
 
     def prepare_token_ids_with_logic(
         self,
@@ -1988,15 +4609,10 @@ class CartridgeBackend(ABC):
         logic_coeff: Optional[float] = None,
     ) -> List[int]:
         """Prepend `num_soft_tokens` dummy token IDs when `config.logic_prompt` is active."""
-        if config is None or config.logic_prompt is None:
-            return list(token_ids)
-        l_coeff = config.logic_coeff if logic_coeff is None else float(logic_coeff)
-        if l_coeff <= 0.0:
-            return list(token_ids)
-        num_soft = int(config.logic_prompt.shape[0])
-        pad_id = 0
-        if tokenizer is not None:
-            cand = getattr(tokenizer, "pad_token_id", None)
-            if isinstance(cand, int) and cand >= 0:
-                pad_id = cand
-        return [pad_id] * num_soft + list(token_ids)
+        return self.prepare_token_ids_with_prefixes(
+            token_ids,
+            config,
+            tokenizer=tokenizer,
+            logic_coeff=logic_coeff,
+            alidade_gate_g=None,
+        )

@@ -1,7 +1,7 @@
 """
-PyTorch / CUDA / MPS / CPU Backend for LSA-Cartridge v2 & v2.1 (`pipeline/backends/torch_backend.py`).
+PyTorch / CUDA / MPS / CPU Backend for LSA-Cartridge v2, v2.1 & v2.2 (`pipeline/backends/torch_backend.py`).
 
-[BUG FIX & PARITY NOTE - Layer Output Hooking, Multimodal Qwen3.5 & v2.1 Sensitized Threshold-Band Parity]
+[BUG FIX & PARITY NOTE - Layer Output Hooking, Multimodal Qwen3.5, v2.1 Sensitized Threshold-Band & v2.2 Synaptic Bridges]
 1. Problem fixed: Legacy `assembler_pt.py` indexed `outputs.hidden_states[layer_idx]`, which in
    HuggingFace Transformers is off-by-one relative to `layers[layer_idx]` because `hidden_states[0]`
    is the input token embedding! In addition, legacy `play_pt.py` lacked Logic Soft Prompt prefix
@@ -10,12 +10,15 @@ PyTorch / CUDA / MPS / CPU Backend for LSA-Cartridge v2 & v2.1 (`pipeline/backen
    for both activation extraction and runtime steering (achieving < 1e-5 numerical parity with
    `MLXBackend`), hooks `embed_tokens` symmetrically for first-pass Logic Soft Prompt injection and
    special-token / attention-sink mask construction, supports adaptive precision (`auto|bf16|fp16|8bit|4bit`) +
-   `gradient_checkpointing`, enforces the v2.1 4-bit prohibition, and executes v2.1 zero-softplus
+   `gradient_checkpointing`, enforces the v2.1/v2.2 4-bit prohibition, executes v2.1 zero-softplus
    bidirectional multi-layer threshold-band clamping with False Free Will v2 negative-`q85_neutral`
-   dynamic threshold sensitization (`theta_t`).
+   dynamic threshold sensitization (`theta_t`), and executes v2.2 Slot 5 pure conjunctive dual-factor
+   dormant synaptic bridges (`A ⊗ B -> C`, `per_turn_stateless`) with single-GEMM same-source batching
+   and O(1) dormant short-circuiting.
 3. Caveats: Always invoke `remove_hooks()` in `finally` blocks so forward hook handles never leak.
 """
 
+import copy
 import json
 import logging
 import os
@@ -25,15 +28,27 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Un
 import numpy as np
 
 from pipeline.backends.base import (
+    LEGAL_BRIDGE_STATE_MODES,
     LEGAL_V2_1_CLAMP_MODES,
+    AlidadeConsoleSlice,
+    AlidadeProbeStop,
+    AlidadeRuntimeConfig,
     CartridgeBackend,
     CartridgeRuntimeConfig,
     LayerActivationItem,
     LayerSaeSlice,
+    SynapticBridgeItem,
+    compute_alidade_opening_weight,
+    compute_alidade_prefix_layout,
+    default_alidade_telemetry,
+    extract_latest_user_probe_ids,
     get_embed_tokens,
     get_special_token_ids,
     get_transformer_layers,
+    has_chat_turn_marker,
     match_lexical_concept_vector,
+    resolve_alidade_runtime_flags,
+    resolve_chat_role_token_ids,
     resolve_model_path,
     validate_clamp_mode,
     validate_v2_1_precision,
@@ -59,6 +74,75 @@ class _TorchSliceSpec:
     W_enc_neg_np: Optional[np.ndarray] = None
     W_dec_neg_T_np: Optional[np.ndarray] = None
     b_enc_neg_np: Optional[np.ndarray] = None
+    theta_neg_np: Optional[np.ndarray] = None
+    band_width_neg_np: Optional[np.ndarray] = None
+
+
+@dataclass
+class _TorchBatchedProbeBankSpec:
+    src_layer: int
+    W_probe_all_np: np.ndarray     # [K_total, d_model] float32
+    b_probe_all_np: np.ndarray     # [K_total] float32
+    theta_probe_all_np: np.ndarray # [K_total] float32
+    ref_p75_probe_all_np: np.ndarray # [K_total] float32
+
+
+@dataclass
+class _TorchBridgeSpec:
+    bridge_id: str
+    src_layer: int
+    dst_layer: int
+    clamp_mode: str
+    a_start: int
+    a_end: int
+    b_start: int
+    b_end: int
+    k_a: int
+    k_b: int
+    gate_deadzone: float
+    sensitization_kappa: float
+    eff_alpha_pos: float
+    eff_alpha_neg: float
+    max_delta_ratio: Optional[float]
+    apply_b_dec_to_input_C: bool
+    C_b_dec_np: Optional[np.ndarray]
+    M_pos_T_np: np.ndarray             # [k_a * k_b, M_pos]
+    C_W_enc_pos_np: np.ndarray         # [M_pos, d_model]
+    C_b_enc_pos_np: np.ndarray         # [M_pos]
+    C_W_dec_pos_T_np: np.ndarray       # [M_pos, d_model]
+    C_theta_base_pos_np: np.ndarray    # [M_pos]
+    C_sensitivity_G_pos_np: np.ndarray # [M_pos]
+    C_band_width_pos_np: np.ndarray    # [M_pos]
+    C_target_levels_pos_np: np.ndarray # [M_pos]
+    has_neg: bool = False
+    C_W_enc_neg_np: Optional[np.ndarray] = None
+    C_b_enc_neg_np: Optional[np.ndarray] = None
+    C_W_dec_neg_T_np: Optional[np.ndarray] = None
+    C_theta_neg_np: Optional[np.ndarray] = None
+    C_band_width_neg_np: Optional[np.ndarray] = None
+
+
+@dataclass
+class _TorchAlidadeConsoleSpec:
+    layer: int
+    clamp_mode: str
+    num_pos: int
+    num_neg: int
+    apply_b_dec_to_input: bool
+    b_dec_np: Optional[np.ndarray]
+    opening_anti_shell_dir_np: np.ndarray
+    opening_dir_scale: float
+    has_opening_dir: bool
+    W_enc_pos_np: Optional[np.ndarray] = None
+    b_enc_pos_np: Optional[np.ndarray] = None
+    W_dec_pos_T_np: Optional[np.ndarray] = None
+    theta_pos_np: Optional[np.ndarray] = None
+    band_width_pos_np: Optional[np.ndarray] = None
+    target_levels_pos_np: Optional[np.ndarray] = None
+    sensitivity_G_pos_np: Optional[np.ndarray] = None
+    W_enc_neg_np: Optional[np.ndarray] = None
+    b_enc_neg_np: Optional[np.ndarray] = None
+    W_dec_neg_T_np: Optional[np.ndarray] = None
     theta_neg_np: Optional[np.ndarray] = None
     band_width_neg_np: Optional[np.ndarray] = None
 
@@ -98,9 +182,59 @@ class _TorchHookState:
     # Special token masking
     special_ids_sorted: List[int] = field(default_factory=list)
     current_clamp_mask: Optional[Any] = None  # torch.Tensor [B, L, 1] or [L, 1] float32
+    current_non_spec_mask: Optional[Any] = None  # torch.Tensor [B, L, 1] or [L, 1] float32
 
     # Per-device cached tensors (handles multi-GPU device_map="auto" transparently)
     device_cache: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+    # v2.2 Slot 5 Bridges (per_turn_stateless)
+    bridge_skip_prefix_positions: int = 2
+    current_bridge_probe_mask: Optional[Any] = None
+    bridge_src_banks: Dict[int, _TorchBatchedProbeBankSpec] = field(default_factory=dict)
+    bridge_dst_specs: Dict[int, List[_TorchBridgeSpec]] = field(default_factory=dict)
+    bridge_src_device_cache: Dict[Tuple[int, str], Dict[str, Any]] = field(default_factory=dict)
+    bridge_dst_device_cache: Dict[Tuple[int, str], List[Dict[str, Any]]] = field(default_factory=dict)
+    bridge_pending_all: Dict[int, Any] = field(default_factory=dict)
+    bridge_ctx_all: Dict[int, Any] = field(default_factory=dict)
+    bridge_src_batch_shape: Dict[int, Tuple[int, ...]] = field(default_factory=dict)
+    bridge_telemetry: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+    # Alidade Console BIOS Prose Clutch
+    alidade_active: bool = False
+    alidade_cfg: Optional[AlidadeRuntimeConfig] = None
+    alidade_require_chat_turn: bool = True
+    alidade_role_ids: Optional[Dict[str, Any]] = None
+    alidade_special_ids: Set[int] = field(default_factory=set)
+    alidade_gate_latched: bool = True
+    alidade_gate_g: float = 0.0
+    alidade_clutch_active: bool = False
+    alidade_clutch_p_soft_np: Optional[np.ndarray] = None
+    alidade_console_active: bool = False
+    alidade_console_scale: float = 0.0
+    alidade_eff_g: float = 0.0
+    alidade_decode_step: int = 0
+    alidade_max_console_layer: int = -1
+    alidade_last_token_ids: Optional[List[int]] = None
+    alidade_long_prefill_decode_only: bool = False
+    explicit_max_delta_ratio_layers: Set[int] = field(default_factory=set)
+    alidade_console_specs: Dict[int, _TorchAlidadeConsoleSpec] = field(default_factory=dict)
+    alidade_console_device_cache: Dict[Tuple[int, str], Dict[str, Any]] = field(default_factory=dict)
+    alidade_telemetry: Dict[str, Any] = field(default_factory=lambda: default_alidade_telemetry(False))
+
+
+def _snapshot_alidade_telemetry(state: Optional[_TorchHookState]) -> Dict[str, Any]:
+    if state is None:
+        return default_alidade_telemetry(False)
+    return copy.deepcopy(state.alidade_telemetry)
+
+
+def _snapshot_bridge_telemetry(state: Optional[_TorchHookState]) -> Dict[str, Dict[str, Any]]:
+    if state is None or not state.bridge_telemetry:
+        return {}
+    snap: Dict[str, Dict[str, Any]] = {}
+    for bid, entry in state.bridge_telemetry.items():
+        snap[bid] = {k: copy.deepcopy(v) for k, v in entry.items() if not k.startswith("_")}
+    return snap
 
 
 def _inspect_torch_model_4bit(model: Any) -> Optional[str]:
@@ -141,7 +275,7 @@ def _inspect_torch_model_4bit(model: Any) -> Optional[str]:
 
 
 class TorchBackend(CartridgeBackend):
-    """PyTorch / CUDA runtime backend implementing v1 RepE, v2.0 Soft Clamping, and v2.1 Sensitized Threshold-Band Clamping."""
+    """PyTorch / CUDA runtime backend implementing v1 RepE, v2.0 Soft Clamping, v2.1 Sensitized Threshold-Band Clamping, and v2.2 Synaptic Bridges."""
 
     name: str = "torch"
 
@@ -151,6 +285,134 @@ class TorchBackend(CartridgeBackend):
         self._hook_handles: List[Any] = []
         self._loaded_precision: str = precision
         self._loaded_model_path: str = ""
+        self._active_state: Optional[_TorchHookState] = None
+        self._last_bridge_telemetry: Dict[str, Dict[str, Any]] = {}
+        self._last_alidade_telemetry: Dict[str, Any] = default_alidade_telemetry(False)
+        self._last_probe_alidade_meta: Optional[Dict[str, Any]] = None
+
+    def reset_bridge_state(self) -> None:
+        if self._active_state is not None:
+            self._active_state.bridge_pending_all.clear()
+            self._active_state.bridge_ctx_all.clear()
+            self._active_state.bridge_src_batch_shape.clear()
+            self._active_state.current_bridge_probe_mask = None
+            for tel in self._active_state.bridge_telemetry.values():
+                tel["triggered"] = False
+                tel["active_steps"] = 0
+                tel["dormant_steps"] = 0
+                tel["max_gate_s"] = 0.0
+                tel["mean_gate_s"] = 0.0
+                tel["max_delta_norm_ratio"] = 0.0
+                tel["_sum_mean_gate_s"] = 0.0
+        else:
+            self._last_bridge_telemetry.clear()
+
+    def get_last_bridge_telemetry(self) -> Dict[str, Dict[str, Any]]:
+        if self._active_state is not None:
+            return _snapshot_bridge_telemetry(self._active_state)
+        return copy.deepcopy(self._last_bridge_telemetry)
+
+    def reset_alidade_state(self) -> None:
+        self._last_probe_alidade_meta = None
+        if self._active_state is not None:
+            self._active_state.alidade_gate_g = 0.0
+            self._active_state.alidade_eff_g = 0.0
+            self._active_state.alidade_decode_step = 0
+            self._active_state.alidade_last_token_ids = None
+            self._active_state.alidade_gate_latched = not self._active_state.alidade_active
+            self._active_state.alidade_telemetry = default_alidade_telemetry(
+                enabled=self._active_state.alidade_active
+            )
+        else:
+            self._last_alidade_telemetry = default_alidade_telemetry(False)
+
+    def get_last_alidade_telemetry(self) -> Dict[str, Any]:
+        if self._active_state is not None:
+            return _snapshot_alidade_telemetry(self._active_state)
+        return copy.deepcopy(self._last_alidade_telemetry)
+
+    def probe_alidade_gate(
+        self,
+        model: Any,
+        tokenizer: Optional[Any],
+        token_ids: Sequence[int],
+        config: CartridgeRuntimeConfig,
+    ) -> Tuple[float, Dict[str, Any]]:
+        alidade = config.alidade
+        if alidade is None or not config.alidade_enabled:
+            tel = default_alidade_telemetry(enabled=False)
+            self._last_probe_alidade_meta = tel
+            return 0.0, tel
+
+        ids_list = [int(t) for t in token_ids]
+        role_ids = resolve_chat_role_token_ids(tokenizer)
+        chat_detected = has_chat_turn_marker(ids_list, role_ids)
+        tel = default_alidade_telemetry(enabled=True)
+        tel["chat_turn_detected"] = bool(chat_detected)
+
+        if len(ids_list) <= 1:
+            self._last_probe_alidade_meta = tel
+            return 0.0, tel
+
+        if (
+            config.alidade_require_chat_turn
+            and role_ids.get("turn_start_ids")
+            and not chat_detected
+        ):
+            tel["short_circuited"] = True
+            self._last_probe_alidade_meta = tel
+            return 0.0, tel
+
+        import torch
+
+        layers = get_transformer_layers(model)
+        num_layers = len(layers)
+        if not (0 <= alidade.dial_layer < num_layers):
+            raise ValueError(
+                f"Alidade dial_layer={alidade.dial_layer} out of bounds for model with {num_layers} layers."
+            )
+
+        probe_ids = extract_latest_user_probe_ids(ids_list, role_ids)
+        if not probe_ids:
+            probe_ids = ids_list
+
+        dev = self._infer_model_device(model)
+        captured: List[np.ndarray] = []
+
+        def probe_hook(module: Any, args: Tuple[Any, ...], output: Any) -> None:
+            h = output[0] if isinstance(output, tuple) else output
+            captured.append(h.detach().to(device="cpu", dtype=torch.float32).numpy())
+            raise AlidadeProbeStop()
+
+        handle = layers[alidade.dial_layer].register_forward_hook(probe_hook)
+        try:
+            with torch.no_grad():
+                input_ids = torch.tensor([probe_ids], dtype=torch.long, device=dev)
+                try:
+                    _ = model(input_ids)
+                except AlidadeProbeStop:
+                    pass
+        finally:
+            handle.remove()
+
+        if not captured:
+            raise RuntimeError(
+                f"Alidade dial_layer={alidade.dial_layer} was not executed during probe pass."
+            )
+
+        merged_special: Set[int] = set(config.special_token_ids)
+        merged_special.update(role_ids.get("special_ids") or set())
+        gate_g = float(
+            alidade.compute_gate(
+                captured[0],
+                token_ids=probe_ids,
+                role_ids=role_ids,
+                special_token_ids=merged_special,
+            )
+        )
+        tel["gate_g"] = gate_g
+        self._last_probe_alidade_meta = tel
+        return gate_g, copy.deepcopy(tel)
 
     def _resolve_torch_dtype_and_quant(self, precision: str) -> Tuple[Any, Optional[Any]]:
         import torch
@@ -254,13 +516,11 @@ class TorchBackend(CartridgeBackend):
         try:
             model = AutoModelForCausalLM.from_pretrained(resolved_path, **load_kwargs)
         except TypeError:
-            # Older transformers versions expecting `torch_dtype` instead of `dtype`
             load_kwargs.pop("dtype", None)
             if quant_cfg is None:
                 load_kwargs["torch_dtype"] = torch_dtype
             model = AutoModelForCausalLM.from_pretrained(resolved_path, **load_kwargs)
         except ValueError:
-            # Multimodal conditional generation fallback if not mapped in AutoModelForCausalLM
             from transformers import AutoModelForImageTextToText
 
             model = AutoModelForImageTextToText.from_pretrained(resolved_path, **load_kwargs)
@@ -310,6 +570,10 @@ class TorchBackend(CartridgeBackend):
             )
         if state.logic_prompt_scaled_np is not None:
             entry["logic_prompt"] = torch.from_numpy(state.logic_prompt_scaled_np).to(
+                device=device, dtype=torch.float32
+            )
+        if state.alidade_clutch_active and state.alidade_clutch_p_soft_np is not None:
+            entry["alidade_clutch_p_soft"] = torch.from_numpy(state.alidade_clutch_p_soft_np).to(
                 device=device, dtype=torch.float32
             )
         if state.special_ids_sorted:
@@ -381,6 +645,191 @@ class TorchBackend(CartridgeBackend):
         state.v21_device_cache[cache_key] = compiled
         return compiled
 
+    @staticmethod
+    def _get_bridge_src_device_bank(
+        state: _TorchHookState, src_layer: int, device: Any
+    ) -> Optional[Dict[str, Any]]:
+        import torch
+
+        bank_spec = state.bridge_src_banks.get(src_layer)
+        if bank_spec is None:
+            return None
+        cache_key = (src_layer, str(device))
+        if cache_key in state.bridge_src_device_cache:
+            return state.bridge_src_device_cache[cache_key]
+
+        compiled = {
+            "src_layer": bank_spec.src_layer,
+            "W_probe_all": torch.from_numpy(bank_spec.W_probe_all_np).to(
+                device=device, dtype=torch.float32
+            ),
+            "b_probe_all": torch.from_numpy(bank_spec.b_probe_all_np).to(
+                device=device, dtype=torch.float32
+            ),
+            "theta_probe_all": torch.from_numpy(bank_spec.theta_probe_all_np).to(
+                device=device, dtype=torch.float32
+            ),
+            "ref_p75_probe_all": torch.from_numpy(bank_spec.ref_p75_probe_all_np).to(
+                device=device, dtype=torch.float32
+            ),
+        }
+        state.bridge_src_device_cache[cache_key] = compiled
+        return compiled
+
+    @staticmethod
+    def _get_bridge_dst_device_items(
+        state: _TorchHookState, dst_layer: int, device: Any
+    ) -> List[Dict[str, Any]]:
+        import torch
+
+        specs = state.bridge_dst_specs.get(dst_layer, [])
+        if not specs:
+            return []
+        cache_key = (dst_layer, str(device))
+        if cache_key in state.bridge_dst_device_cache:
+            return state.bridge_dst_device_cache[cache_key]
+
+        compiled: List[Dict[str, Any]] = []
+        for bs in specs:
+            item: Dict[str, Any] = {
+                "bridge_id": bs.bridge_id,
+                "src_layer": bs.src_layer,
+                "dst_layer": bs.dst_layer,
+                "clamp_mode": bs.clamp_mode,
+                "a_start": bs.a_start,
+                "a_end": bs.a_end,
+                "b_start": bs.b_start,
+                "b_end": bs.b_end,
+                "k_a": bs.k_a,
+                "k_b": bs.k_b,
+                "gate_deadzone": bs.gate_deadzone,
+                "sensitization_kappa": bs.sensitization_kappa,
+                "eff_alpha_pos": bs.eff_alpha_pos,
+                "eff_alpha_neg": bs.eff_alpha_neg,
+                "max_delta_ratio": bs.max_delta_ratio,
+                "apply_b_dec_to_input_C": bs.apply_b_dec_to_input_C,
+                "C_b_dec": (
+                    torch.from_numpy(bs.C_b_dec_np).to(device=device, dtype=torch.float32)
+                    if bs.C_b_dec_np is not None
+                    else None
+                ),
+                "M_pos_T": torch.from_numpy(bs.M_pos_T_np).to(device=device, dtype=torch.float32),
+                "C_W_enc_pos": torch.from_numpy(bs.C_W_enc_pos_np).to(
+                    device=device, dtype=torch.float32
+                ),
+                "C_b_enc_pos": torch.from_numpy(bs.C_b_enc_pos_np).to(
+                    device=device, dtype=torch.float32
+                ),
+                "C_W_dec_pos_T": torch.from_numpy(bs.C_W_dec_pos_T_np).to(
+                    device=device, dtype=torch.float32
+                ),
+                "C_theta_base_pos": torch.from_numpy(bs.C_theta_base_pos_np).to(
+                    device=device, dtype=torch.float32
+                ),
+                "C_sensitivity_G_pos": torch.from_numpy(bs.C_sensitivity_G_pos_np).to(
+                    device=device, dtype=torch.float32
+                ),
+                "C_band_width_pos": torch.from_numpy(bs.C_band_width_pos_np).to(
+                    device=device, dtype=torch.float32
+                ),
+                "C_target_levels_pos": torch.from_numpy(bs.C_target_levels_pos_np).to(
+                    device=device, dtype=torch.float32
+                ),
+                "has_neg": bs.has_neg,
+            }
+            if bs.has_neg and bs.C_W_enc_neg_np is not None:
+                item["C_W_enc_neg"] = torch.from_numpy(bs.C_W_enc_neg_np).to(
+                    device=device, dtype=torch.float32
+                )
+                item["C_b_enc_neg"] = torch.from_numpy(bs.C_b_enc_neg_np).to(
+                    device=device, dtype=torch.float32
+                )
+                item["C_W_dec_neg_T"] = torch.from_numpy(bs.C_W_dec_neg_T_np).to(
+                    device=device, dtype=torch.float32
+                )
+                item["C_theta_neg"] = torch.from_numpy(bs.C_theta_neg_np).to(
+                    device=device, dtype=torch.float32
+                )
+                item["C_band_width_neg"] = torch.from_numpy(bs.C_band_width_neg_np).to(
+                    device=device, dtype=torch.float32
+                )
+            compiled.append(item)
+
+        state.bridge_dst_device_cache[cache_key] = compiled
+        return compiled
+
+    @staticmethod
+    def _get_alidade_console_device_slice(
+        state: _TorchHookState, layer_idx: int, device: Any
+    ) -> Optional[Dict[str, Any]]:
+        import torch
+
+        spec = state.alidade_console_specs.get(layer_idx)
+        if spec is None:
+            return None
+        cache_key = (layer_idx, str(device))
+        if cache_key in state.alidade_console_device_cache:
+            return state.alidade_console_device_cache[cache_key]
+
+        item: Dict[str, Any] = {
+            "layer": spec.layer,
+            "clamp_mode": spec.clamp_mode,
+            "num_pos": spec.num_pos,
+            "num_neg": spec.num_neg,
+            "apply_b_dec_to_input": spec.apply_b_dec_to_input,
+            "b_dec": (
+                torch.from_numpy(spec.b_dec_np).to(device=device, dtype=torch.float32)
+                if spec.b_dec_np is not None
+                else None
+            ),
+            "opening_anti_shell_dir": torch.from_numpy(spec.opening_anti_shell_dir_np).to(
+                device=device, dtype=torch.float32
+            ),
+            "opening_dir_scale": spec.opening_dir_scale,
+            "has_opening_dir": spec.has_opening_dir,
+        }
+        if spec.num_pos > 0 and spec.W_enc_pos_np is not None:
+            item["W_enc_pos"] = torch.from_numpy(spec.W_enc_pos_np).to(
+                device=device, dtype=torch.float32
+            )
+            item["b_enc_pos"] = torch.from_numpy(spec.b_enc_pos_np).to(
+                device=device, dtype=torch.float32
+            )
+            item["W_dec_pos_T"] = torch.from_numpy(spec.W_dec_pos_T_np).to(
+                device=device, dtype=torch.float32
+            )
+            item["theta_pos"] = torch.from_numpy(spec.theta_pos_np).to(
+                device=device, dtype=torch.float32
+            )
+            item["band_width_pos"] = torch.from_numpy(spec.band_width_pos_np).to(
+                device=device, dtype=torch.float32
+            )
+            item["target_levels_pos"] = torch.from_numpy(spec.target_levels_pos_np).to(
+                device=device, dtype=torch.float32
+            )
+            item["sensitivity_G_pos"] = torch.from_numpy(spec.sensitivity_G_pos_np).to(
+                device=device, dtype=torch.float32
+            )
+        if spec.num_neg > 0 and spec.W_enc_neg_np is not None:
+            item["W_enc_neg"] = torch.from_numpy(spec.W_enc_neg_np).to(
+                device=device, dtype=torch.float32
+            )
+            item["b_enc_neg"] = torch.from_numpy(spec.b_enc_neg_np).to(
+                device=device, dtype=torch.float32
+            )
+            item["W_dec_neg_T"] = torch.from_numpy(spec.W_dec_neg_T_np).to(
+                device=device, dtype=torch.float32
+            )
+            item["theta_neg"] = torch.from_numpy(spec.theta_neg_np).to(
+                device=device, dtype=torch.float32
+            )
+            item["band_width_neg"] = torch.from_numpy(spec.band_width_neg_np).to(
+                device=device, dtype=torch.float32
+            )
+
+        state.alidade_console_device_cache[cache_key] = item
+        return item
+
     def attach_cartridge(
         self,
         model: Any,
@@ -390,17 +839,33 @@ class TorchBackend(CartridgeBackend):
         style_coeff: Optional[float] = None,
         concept_coeff: Optional[float] = None,
         logic_coeff: Optional[float] = None,
+        bridge_coeff: Optional[float] = None,
         special_token_ids: Optional[Iterable[int]] = None,
+        preprobed_alidade_gate: Optional[float] = None,
     ) -> None:
         import torch
         import torch.nn.functional as F
 
+        probe_meta = self._last_probe_alidade_meta
+        self._last_probe_alidade_meta = None
         self.remove_hooks(model)
 
-        # Validate clamp_mode and 4-bit prohibition for v2.1 cartridges
+        # Validate clamp_mode, bridge state_mode, and 4-bit prohibition for v2.1/v2.2 cartridges
         validate_clamp_mode(config.clamp_mode, allow_legacy_v2_0=True)
+        state_mode = str(config.bridges_state_mode or "per_turn_stateless").strip().lower()
+        if state_mode not in LEGAL_BRIDGE_STATE_MODES:
+            raise ValueError(
+                f"Unsupported bridges_state_mode '{config.bridges_state_mode}'. "
+                f"Phase 1 strictly requires one of {LEGAL_BRIDGE_STATE_MODES}."
+            )
+
+        alidade_cfg = config.alidade
+        alidade_active = bool(alidade_cfg is not None and config.alidade_enabled)
+
         is_v2_1 = (
             bool(config.layer_slices)
+            or bool(config.bridges)
+            or alidade_active
             or (config.clamp_mode in LEGAL_V2_1_CLAMP_MODES)
         )
         if is_v2_1:
@@ -415,10 +880,32 @@ class TorchBackend(CartridgeBackend):
 
         layers = get_transformer_layers(model)
         embed = get_embed_tokens(model)
+        num_layers = len(layers)
 
         s_coeff = config.style_coeff if style_coeff is None else float(style_coeff)
         c_coeff = config.concept_coeff if concept_coeff is None else float(concept_coeff)
         l_coeff = config.logic_coeff if logic_coeff is None else float(logic_coeff)
+        b_coeff = config.bridge_coeff if bridge_coeff is None else float(bridge_coeff)
+
+        active_bridges: List[SynapticBridgeItem] = (
+            [b for b in config.bridges if b.enabled]
+            if (config.bridges_enabled and b_coeff > 0.0)
+            else []
+        )
+        for b in active_bridges:
+            if not (0 <= b.src_layer < b.dst_layer < num_layers):
+                raise ValueError(
+                    f"Bridge '{b.bridge_id}' layer indices (src={b.src_layer}, dst={b.dst_layer}) "
+                    f"invalid for model with {num_layers} layers."
+                )
+
+        bridge_skip_prefix = int(config.skip_prefix_positions)
+        if active_bridges and bridge_skip_prefix == 2:
+            unique_skips = {int(b.skip_prefix_positions) for b in active_bridges}
+            if len(unique_skips) == 1:
+                bridge_skip_prefix = next(iter(unique_skips))
+            elif any(s != 2 for s in unique_skips):
+                bridge_skip_prefix = max(unique_skips)
 
         # Build effective v2.1 per-layer slices (including single-slice v2.1 fallback)
         effective_layer_slices: Dict[int, List[LayerSaeSlice]] = dict(config.layer_slices)
@@ -586,6 +1073,217 @@ class TorchBackend(CartridgeBackend):
                 else:
                     v21_max_ratio_by_layer[l_idx] = float(config.max_delta_ratio)
 
+        # Build same-source BatchedProbeBanks & downstream BridgeSpecs
+        bridge_src_banks: Dict[int, _TorchBatchedProbeBankSpec] = {}
+        bridge_dst_specs: Dict[int, List[_TorchBridgeSpec]] = {}
+        bridge_offsets: Dict[str, Tuple[int, int, int, int]] = {}
+        bridge_telemetry: Dict[str, Dict[str, Any]] = {}
+
+        bridges_by_src: Dict[int, List[SynapticBridgeItem]] = {}
+        bridges_by_dst: Dict[int, List[SynapticBridgeItem]] = {}
+        for b in active_bridges:
+            bridges_by_src.setdefault(b.src_layer, []).append(b)
+            bridges_by_dst.setdefault(b.dst_layer, []).append(b)
+            bridge_telemetry[b.bridge_id] = {
+                "src_layer": int(b.src_layer),
+                "dst_layer": int(b.dst_layer),
+                "triggered": False,
+                "active_steps": 0,
+                "dormant_steps": 0,
+                "max_gate_s": 0.0,
+                "mean_gate_s": 0.0,
+                "max_delta_norm_ratio": 0.0,
+                "_sum_mean_gate_s": 0.0,
+            }
+
+        for src_l, src_list in bridges_by_src.items():
+            w_parts: List[np.ndarray] = []
+            b_parts: List[np.ndarray] = []
+            t_parts: List[np.ndarray] = []
+            r_parts: List[np.ndarray] = []
+            offset = 0
+            for b in src_list:
+                a_start = offset
+                a_end = a_start + b.k_a
+                b_start = a_end
+                b_end = b_start + b.k_b
+                offset = b_end
+                bridge_offsets[b.bridge_id] = (a_start, a_end, b_start, b_end)
+
+                w_parts.extend([b.A_W_enc, b.B_W_enc])
+                b_parts.extend([b.effective_probe_bias_A(), b.effective_probe_bias_B()])
+                t_parts.extend([b.A_theta, b.B_theta])
+                r_parts.extend([b.A_ref_levels_p75, b.B_ref_levels_p75])
+
+            bridge_src_banks[src_l] = _TorchBatchedProbeBankSpec(
+                src_layer=src_l,
+                W_probe_all_np=np.ascontiguousarray(np.concatenate(w_parts, axis=0), dtype=np.float32),
+                b_probe_all_np=np.ascontiguousarray(np.concatenate(b_parts, axis=0), dtype=np.float32),
+                theta_probe_all_np=np.ascontiguousarray(np.concatenate(t_parts, axis=0), dtype=np.float32),
+                ref_p75_probe_all_np=np.ascontiguousarray(np.concatenate(r_parts, axis=0), dtype=np.float32),
+            )
+
+        for dst_l, dst_list in bridges_by_dst.items():
+            spec_b_list: List[_TorchBridgeSpec] = []
+            for b in dst_list:
+                a_start, a_end, b_start, b_end = bridge_offsets[b.bridge_id]
+                eff_a_pos = float(b_coeff) * float(b.alpha_pos)
+                eff_a_neg = float(b_coeff) * float(b.alpha_neg)
+                has_neg = b.num_neg > 0 and eff_a_neg > 0.0
+                bs = _TorchBridgeSpec(
+                    bridge_id=b.bridge_id,
+                    src_layer=b.src_layer,
+                    dst_layer=b.dst_layer,
+                    clamp_mode=b.clamp_mode,
+                    a_start=a_start,
+                    a_end=a_end,
+                    b_start=b_start,
+                    b_end=b_end,
+                    k_a=b.k_a,
+                    k_b=b.k_b,
+                    gate_deadzone=float(b.gate_deadzone),
+                    sensitization_kappa=float(b.sensitization_kappa),
+                    eff_alpha_pos=eff_a_pos,
+                    eff_alpha_neg=eff_a_neg,
+                    max_delta_ratio=b.max_delta_ratio,
+                    apply_b_dec_to_input_C=bool(b.apply_b_dec_to_input_C),
+                    C_b_dec_np=(
+                        np.ascontiguousarray(b.C_b_dec, dtype=np.float32)
+                        if (b.apply_b_dec_to_input_C and b.C_b_dec is not None)
+                        else None
+                    ),
+                    M_pos_T_np=np.ascontiguousarray(b.M_pos.T, dtype=np.float32),
+                    C_W_enc_pos_np=np.ascontiguousarray(b.C_W_enc_pos, dtype=np.float32),
+                    C_b_enc_pos_np=np.ascontiguousarray(b.C_b_enc_pos, dtype=np.float32),
+                    C_W_dec_pos_T_np=np.ascontiguousarray(b.C_W_dec_pos.T, dtype=np.float32),
+                    C_theta_base_pos_np=np.ascontiguousarray(b.C_theta_base_pos, dtype=np.float32),
+                    C_sensitivity_G_pos_np=np.ascontiguousarray(
+                        b.C_sensitivity_G_pos, dtype=np.float32
+                    ),
+                    C_band_width_pos_np=np.ascontiguousarray(b.C_band_width_pos, dtype=np.float32),
+                    C_target_levels_pos_np=np.ascontiguousarray(
+                        b.C_target_levels_pos, dtype=np.float32
+                    ),
+                    has_neg=has_neg,
+                )
+                if has_neg:
+                    bs.C_W_enc_neg_np = np.ascontiguousarray(b.C_W_enc_neg, dtype=np.float32)
+                    bs.C_b_enc_neg_np = np.ascontiguousarray(b.C_b_enc_neg, dtype=np.float32)
+                    bs.C_W_dec_neg_T_np = np.ascontiguousarray(b.C_W_dec_neg.T, dtype=np.float32)
+                    bs.C_theta_neg_np = np.ascontiguousarray(b.C_theta_neg, dtype=np.float32)
+                    bs.C_band_width_neg_np = np.ascontiguousarray(b.C_band_width_neg, dtype=np.float32)
+                spec_b_list.append(bs)
+            bridge_dst_specs[dst_l] = spec_b_list
+
+            # Layer total L2 cap hierarchy:
+            # max_delta_ratio_by_layer[l_idx] > v21_slices cap > single-bridge max_delta_ratio > config.max_delta_ratio
+            if dst_l not in v21_max_ratio_by_layer:
+                if dst_l in config.max_delta_ratio_by_layer:
+                    v21_max_ratio_by_layer[dst_l] = float(config.max_delta_ratio_by_layer[dst_l])
+                elif len(dst_list) == 1 and dst_list[0].max_delta_ratio is not None:
+                    v21_max_ratio_by_layer[dst_l] = float(dst_list[0].max_delta_ratio)
+                else:
+                    v21_max_ratio_by_layer[dst_l] = float(config.max_delta_ratio)
+
+        # Build Alidade Console BIOS specs
+        alidade_role_ids = resolve_chat_role_token_ids(tokenizer) if alidade_active else None
+        alidade_flags = resolve_alidade_runtime_flags(
+            config,
+            preprobed_alidade_gate,
+            chat_detected=bool(probe_meta.get("chat_turn_detected", False)) if probe_meta else False,
+            short_circuited=bool(probe_meta.get("short_circuited", False)) if probe_meta else False,
+        )
+        alidade_console_specs: Dict[int, _TorchAlidadeConsoleSpec] = {}
+        alidade_dial_layer: Optional[int] = None
+        alidade_max_console_layer = -1
+        alidade_clutch_p_soft_np: Optional[np.ndarray] = None
+        alidade_special_ids: Set[int] = set(merged_special)
+
+        if alidade_active and alidade_cfg is not None:
+            if not (0 <= alidade_cfg.dial_layer < num_layers):
+                raise ValueError(
+                    f"Alidade dial_layer={alidade_cfg.dial_layer} invalid for model with {num_layers} layers."
+                )
+            alidade_dial_layer = int(alidade_cfg.dial_layer)
+            if alidade_role_ids:
+                alidade_special_ids.update(alidade_role_ids.get("special_ids") or set())
+
+            if alidade_flags["clutch_active"] and alidade_cfg.p_clutch is not None:
+                alidade_clutch_p_soft_np = np.ascontiguousarray(
+                    alidade_cfg.p_clutch, dtype=np.float32
+                )
+
+            for l_idx, cs in sorted(alidade_cfg.console_slices.items()):
+                if not (0 <= l_idx < num_layers):
+                    raise ValueError(
+                        f"Alidade console layer={l_idx} invalid for model with {num_layers} layers."
+                    )
+                if l_idx > alidade_max_console_layer:
+                    alidade_max_console_layer = int(l_idx)
+                has_pos_c = cs.num_pos > 0
+                has_neg_c = cs.num_neg > 0
+                alidade_console_specs[l_idx] = _TorchAlidadeConsoleSpec(
+                    layer=int(l_idx),
+                    clamp_mode=alidade_cfg.clamp_mode,
+                    num_pos=cs.num_pos,
+                    num_neg=cs.num_neg,
+                    apply_b_dec_to_input=bool(cs.apply_b_dec_to_input),
+                    b_dec_np=(
+                        np.ascontiguousarray(cs.b_dec, dtype=np.float32)
+                        if (cs.apply_b_dec_to_input and cs.b_dec is not None)
+                        else None
+                    ),
+                    opening_anti_shell_dir_np=np.ascontiguousarray(
+                        cs.opening_anti_shell_dir, dtype=np.float32
+                    ),
+                    opening_dir_scale=float(cs.opening_dir_scale),
+                    has_opening_dir=bool(np.any(cs.opening_anti_shell_dir != 0.0)),
+                    W_enc_pos_np=(
+                        np.ascontiguousarray(cs.W_enc_pos, dtype=np.float32) if has_pos_c else None
+                    ),
+                    b_enc_pos_np=(
+                        np.ascontiguousarray(cs.b_enc_pos, dtype=np.float32) if has_pos_c else None
+                    ),
+                    W_dec_pos_T_np=(
+                        np.ascontiguousarray(cs.W_dec_pos.T, dtype=np.float32) if has_pos_c else None
+                    ),
+                    theta_pos_np=(
+                        np.ascontiguousarray(cs.theta_pos, dtype=np.float32) if has_pos_c else None
+                    ),
+                    band_width_pos_np=(
+                        np.ascontiguousarray(cs.band_width_pos, dtype=np.float32)
+                        if has_pos_c
+                        else None
+                    ),
+                    target_levels_pos_np=(
+                        np.ascontiguousarray(cs.target_levels_pos, dtype=np.float32)
+                        if has_pos_c
+                        else None
+                    ),
+                    sensitivity_G_pos_np=(
+                        np.ascontiguousarray(cs.sensitivity_G_pos, dtype=np.float32)
+                        if has_pos_c
+                        else None
+                    ),
+                    W_enc_neg_np=(
+                        np.ascontiguousarray(cs.W_enc_neg, dtype=np.float32) if has_neg_c else None
+                    ),
+                    b_enc_neg_np=(
+                        np.ascontiguousarray(cs.b_enc_neg, dtype=np.float32) if has_neg_c else None
+                    ),
+                    W_dec_neg_T_np=(
+                        np.ascontiguousarray(cs.W_dec_neg.T, dtype=np.float32) if has_neg_c else None
+                    ),
+                    theta_neg_np=(
+                        np.ascontiguousarray(cs.theta_neg, dtype=np.float32) if has_neg_c else None
+                    ),
+                    band_width_neg_np=(
+                        np.ascontiguousarray(cs.band_width_neg, dtype=np.float32)
+                        if has_neg_c
+                        else None
+                    ),
+                )
+
         state = _TorchHookState(
             style_type=config.style_type,
             style_coeff=s_coeff,
@@ -611,9 +1309,30 @@ class TorchBackend(CartridgeBackend):
             logic_prompt_scaled_np=logic_np,
             is_first_pass=True,
             special_ids_sorted=sorted(merged_special),
+            bridge_skip_prefix_positions=bridge_skip_prefix,
+            bridge_src_banks=bridge_src_banks,
+            bridge_dst_specs=bridge_dst_specs,
+            bridge_telemetry=bridge_telemetry,
+            alidade_active=alidade_active,
+            alidade_cfg=alidade_cfg,
+            alidade_require_chat_turn=bool(config.alidade_require_chat_turn),
+            alidade_role_ids=alidade_role_ids,
+            alidade_special_ids=alidade_special_ids,
+            alidade_gate_latched=bool(alidade_flags["gate_latched"]),
+            alidade_gate_g=float(alidade_flags["gate_g"]),
+            alidade_clutch_active=bool(alidade_flags["clutch_active"]),
+            alidade_clutch_p_soft_np=alidade_clutch_p_soft_np,
+            alidade_console_active=bool(alidade_flags["console_active"]),
+            alidade_console_scale=float(alidade_flags["console_scale"]),
+            alidade_eff_g=float(alidade_flags["eff_g"]),
+            alidade_decode_step=0,
+            alidade_max_console_layer=alidade_max_console_layer,
+            explicit_max_delta_ratio_layers=set(config.max_delta_ratio_by_layer.keys()),
+            alidade_console_specs=alidade_console_specs,
+            alidade_telemetry=alidade_flags["telemetry"],
         )
 
-        # 1. Register embedding forward hook (Logic prefix replacement + special-token / sink clamp mask)
+        # 1. Register embedding forward hook (Alidade clutch + Logic prefix replacement + clamp masks)
         def embed_hook(module: Any, args: Tuple[Any, ...], output: Any) -> Any:
             if not args or not isinstance(args[0], torch.Tensor):
                 return output
@@ -626,17 +1345,48 @@ class TorchBackend(CartridgeBackend):
             bsz, seq_len = x_2d.shape
             num_soft_replaced = 0
 
-            if "logic_prompt" in dev_tensors and state.is_first_pass:
-                lp = dev_tensors["logic_prompt"].to(dtype=emb.dtype)
-                num_soft = lp.shape[0]
-                if seq_len >= num_soft:
+            clutch_p = dev_tensors.get("alidade_clutch_p_soft") if state.alidade_clutch_active else None
+            lp = dev_tensors.get("logic_prompt")
+            num_clutch = int(clutch_p.shape[0]) if clutch_p is not None else 0
+            num_logic = int(lp.shape[0]) if lp is not None else 0
+            num_total_soft = num_clutch + num_logic
+
+            if num_total_soft > 0 and state.is_first_pass and seq_len >= num_total_soft:
+                prefix_parts: List[Any] = []
+                for p_t in (clutch_p, lp):
+                    if p_t is None:
+                        continue
+                    p_cast = p_t.to(dtype=emb.dtype)
                     if is_1d:
-                        emb = torch.cat([lp, emb[num_soft:, :]], dim=0)
+                        prefix_parts.append(p_cast)
                     else:
-                        soft_emb = lp.unsqueeze(0).expand(bsz, num_soft, lp.shape[1])
-                        emb = torch.cat([soft_emb, emb[:, num_soft:, :]], dim=1)
-                    state.is_first_pass = False
-                    num_soft_replaced = num_soft
+                        prefix_parts.append(p_cast.unsqueeze(0).expand(bsz, p_cast.shape[0], p_cast.shape[1]))
+                if is_1d:
+                    emb = torch.cat(prefix_parts + [emb[num_total_soft:, :]], dim=0)
+                else:
+                    emb = torch.cat(prefix_parts + [emb[:, num_total_soft:, :]], dim=1)
+                state.is_first_pass = False
+                num_soft_replaced = num_total_soft
+
+            # Direct attach_cartridge Alidade fallback (when preprobed_alidade_gate was None)
+            if state.alidade_active and not state.alidade_gate_latched and seq_len > 1:
+                raw_ids = [int(t) for t in x_2d[0, num_soft_replaced:].detach().cpu().tolist()]
+                state.alidade_last_token_ids = raw_ids
+                chat_det = has_chat_turn_marker(raw_ids, state.alidade_role_ids)
+                state.alidade_telemetry["chat_turn_detected"] = bool(chat_det)
+                if (
+                    state.alidade_require_chat_turn
+                    and state.alidade_role_ids
+                    and state.alidade_role_ids.get("turn_start_ids")
+                    and not chat_det
+                ):
+                    state.alidade_gate_g = 0.0
+                    state.alidade_gate_latched = True
+                    state.alidade_console_active = False
+                    state.alidade_console_scale = 0.0
+                    state.alidade_eff_g = 0.0
+                    state.alidade_telemetry["gate_g"] = 0.0
+                    state.alidade_telemetry["short_circuited"] = True
 
             # Automatic lexical match fallback if prompt_text was not explicitly passed
             if (
@@ -659,125 +1409,554 @@ class TorchBackend(CartridgeBackend):
                     pass
 
             # Build special control token & prefill mode mask: (B, L, 1) or (L, 1)
-            if state.clamp_prefill_mode == "all":
-                mask = torch.ones((bsz, seq_len, 1), device=emb.device, dtype=torch.float32)
-            elif "special_ids" in dev_tensors:
+            if "special_ids" in dev_tensors:
                 spec_ids = dev_tensors["special_ids"].to(device=x_2d.device)
                 is_spec = (x_2d.unsqueeze(-1) == spec_ids).any(dim=-1)
-                mask = (~is_spec).to(device=emb.device, dtype=torch.float32).unsqueeze(-1)
+                base_non_spec_mask = (~is_spec).to(device=emb.device, dtype=torch.float32).unsqueeze(-1)
             else:
+                base_non_spec_mask = torch.ones((bsz, seq_len, 1), device=emb.device, dtype=torch.float32)
+            state.current_non_spec_mask = base_non_spec_mask[0] if is_1d else base_non_spec_mask
+
+            if state.clamp_prefill_mode == "all":
                 mask = torch.ones((bsz, seq_len, 1), device=emb.device, dtype=torch.float32)
+            else:
+                mask = base_non_spec_mask
 
             if num_soft_replaced > 0:
                 mask = mask.clone()
                 mask[:, :num_soft_replaced, :] = 0.0
 
-            # v2.1 Attention Sink protection: mask positions < skip_prefix_positions when seq_len > 2
-            if state.is_v2_1 and state.skip_prefix_positions > 0 and seq_len > 2:
-                n_skip = min(state.skip_prefix_positions, seq_len)
+            # v2.1 Attention Sink protection: mask skip_prefix_positions AFTER num_soft_replaced
+            if (
+                state.is_v2_1
+                and state.skip_prefix_positions > 0
+                and seq_len > (num_soft_replaced + state.skip_prefix_positions)
+            ):
+                n_skip = min(num_soft_replaced + state.skip_prefix_positions, seq_len)
                 mask = mask.clone()
                 mask[:, :n_skip, :] = 0.0
 
-            if state.clamp_prefill_mode == "decode_or_last" and seq_len > 1:
+            eff_real_len = max(0, int(seq_len) - int(num_soft_replaced))
+            if (
+                seq_len > 1
+                and state.alidade_clutch_active
+                and state.clamp_prefill_mode == "non_special"
+                and eff_real_len > 128
+            ):
+                state.alidade_long_prefill_decode_only = True
+
+            if seq_len > 1 and (
+                state.clamp_prefill_mode == "decode_or_last"
+                or (
+                    state.alidade_clutch_active
+                    and state.clamp_prefill_mode == "non_special"
+                    and (eff_real_len > 128 or state.alidade_long_prefill_decode_only)
+                )
+            ):
                 mask = mask.clone()
                 mask[:, :-1, :] = 0.0
 
             state.current_clamp_mask = mask[0] if is_1d else mask
+
+            # Dedicated bridge probe mask (never zeroes [:, :-1, :] under decode_or_last,
+            # and protects attention sinks AFTER num_soft_replaced)
+            b_mask = base_non_spec_mask.clone()
+            if num_soft_replaced > 0:
+                b_mask[:, :num_soft_replaced, :] = 0.0
+            if (
+                state.bridge_skip_prefix_positions > 0
+                and seq_len > 1
+                and seq_len > (num_soft_replaced + state.bridge_skip_prefix_positions)
+            ):
+                b_mask[:, : (num_soft_replaced + state.bridge_skip_prefix_positions), :] = 0.0
+            state.current_bridge_probe_mask = b_mask[0] if is_1d else b_mask
+
             return emb
 
         self._hook_handles.append(embed.register_forward_hook(embed_hook))
+
+        def _build_fallback_bridge_mask(h_tensor: Any, n_skip: int) -> Any:
+            seq_len = int(h_tensor.shape[-2])
+            mask_fb = torch.ones((*h_tensor.shape[:-1], 1), device=h_tensor.device, dtype=torch.float32)
+            if n_skip > 0 and seq_len > 1 and seq_len > n_skip:
+                mask_fb[..., :n_skip, :] = 0.0
+            return mask_fb
 
         # 2. Register unified layer forward hooks on target layers
         style_set = set(config.style_layers)
         concept_set = set(config.concept_layers)
         slice_set = set(v21_specs_by_layer.keys())
+        bridge_src_set = set(bridge_src_banks.keys())
+        bridge_dst_set = set(bridge_dst_specs.keys())
+        alidade_dial_set = {alidade_dial_layer} if alidade_dial_layer is not None else set()
+        alidade_console_set = set(alidade_console_specs.keys())
         target_indices = sorted(
-            idx for idx in (style_set | concept_set | slice_set) if 0 <= idx < len(layers)
+            idx
+            for idx in (
+                style_set
+                | concept_set
+                | slice_set
+                | bridge_src_set
+                | bridge_dst_set
+                | alidade_dial_set
+                | alidade_console_set
+            )
+            if 0 <= idx < num_layers
         )
 
         for idx in target_indices:
             is_style = idx in style_set
             is_concept = idx in concept_set
             has_v21 = idx in slice_set
+            is_bridge_src = idx in bridge_src_set
+            is_bridge_dst = idx in bridge_dst_set
+            is_alidade_dial = idx in alidade_dial_set
+            is_alidade_console = idx in alidade_console_set
 
-            def _make_layer_hook(layer_idx: int, do_style: bool, do_concept: bool, do_v21: bool) -> Any:
+            def _make_layer_hook(
+                layer_idx: int,
+                do_style: bool,
+                do_concept: bool,
+                do_v21: bool,
+                do_b_src: bool,
+                do_b_dst: bool,
+                do_a_dial: bool,
+                do_a_console: bool,
+            ) -> Any:
                 def layer_hook(module: Any, args: Tuple[Any, ...], output: Any) -> Any:
                     is_tuple = isinstance(output, tuple)
                     h = output[0] if is_tuple else output
                     orig_dtype = h.dtype
+                    seq_len_h = int(h.shape[-2])
                     dev_tensors = self._get_device_tensors(state, h.device)
 
+                    # 0a. Alidade Read-Only Dial Observer (direct attach fallback when not preprobed)
+                    if (
+                        do_a_dial
+                        and state.alidade_active
+                        and not state.alidade_gate_latched
+                        and state.alidade_cfg is not None
+                    ):
+                        h_obs_np = h.detach().to(device="cpu", dtype=torch.float32).numpy()
+                        g_obs = float(
+                            state.alidade_cfg.compute_gate(
+                                h_obs_np,
+                                token_ids=state.alidade_last_token_ids,
+                                role_ids=state.alidade_role_ids,
+                                special_token_ids=state.alidade_special_ids,
+                            )
+                        )
+                        state.alidade_gate_g = g_obs
+                        state.alidade_gate_latched = True
+                        state.alidade_console_active = g_obs > 0.0
+                        state.alidade_console_scale = 1.0 if g_obs > 0.0 else 0.0
+                        state.alidade_eff_g = g_obs
+                        state.alidade_telemetry["gate_g"] = g_obs
+                        state.alidade_telemetry["console_active"] = state.alidade_console_active
+                        state.alidade_telemetry["console_scale"] = state.alidade_console_scale
+
+                    # 0b. Upstream Bridge Probe Observation (read-only on raw h BEFORE any layer steering!)
+                    bridge_probe_mask_cached: Optional[Any] = None
+                    if do_b_src:
+                        src_bank = self._get_bridge_src_device_bank(state, layer_idx, h.device)
+                        if src_bank is not None:
+                            b_mask = state.current_bridge_probe_mask
+                            if b_mask is None or int(b_mask.shape[-2]) != seq_len_h:
+                                bridge_probe_mask_cached = _build_fallback_bridge_mask(
+                                    h, state.bridge_skip_prefix_positions
+                                )
+                            else:
+                                bridge_probe_mask_cached = b_mask.to(
+                                    device=h.device, dtype=torch.float32
+                                )
+
+                            x_raw_f32 = h.to(torch.float32)
+                            pre_all = F.linear(
+                                x_raw_f32, src_bank["W_probe_all"], src_bank["b_probe_all"]
+                            )
+                            f_all = (
+                                F.relu(pre_all)
+                                * (pre_all > src_bank["theta_probe_all"]).to(torch.float32)
+                                * bridge_probe_mask_cached
+                            )
+                            norm_all = torch.clamp(
+                                f_all / torch.clamp(src_bank["ref_p75_probe_all"], min=1e-4),
+                                0.0,
+                                3.0,
+                            )
+                            batch_shape = tuple(int(d) for d in h.shape[:-2])
+                            if seq_len_h > 1:
+                                causal_all = torch.cummax(norm_all, dim=-2).values
+                                state.bridge_pending_all[layer_idx] = causal_all
+                                state.bridge_ctx_all[layer_idx] = causal_all[..., -1:, :]
+                                state.bridge_src_batch_shape[layer_idx] = batch_shape
+                            else:
+                                prev_ctx = state.bridge_ctx_all.get(layer_idx)
+                                if (
+                                    prev_ctx is not None
+                                    and state.bridge_src_batch_shape.get(layer_idx) == batch_shape
+                                ):
+                                    latched = torch.maximum(
+                                        prev_ctx.to(device=h.device, dtype=torch.float32),
+                                        norm_all,
+                                    )
+                                else:
+                                    latched = norm_all
+                                    state.bridge_src_batch_shape[layer_idx] = batch_shape
+                                state.bridge_ctx_all[layer_idx] = latched
+                                state.bridge_pending_all[layer_idx] = latched
+
                     mask = state.current_clamp_mask
-                    if mask is None or mask.shape[-2] != h.shape[-2]:
+                    if mask is None or int(mask.shape[-2]) != seq_len_h:
                         mask_eff: Any = 1.0
+                        bridge_mask_eff: Optional[Any] = None
                     else:
                         mask_eff = mask.to(device=h.device, dtype=torch.float32)
+                        bridge_mask_eff = mask_eff
 
-                    if do_v21:
-                        v21_slices = self._get_v21_layer_device_slices(state, layer_idx, h.device)
-                        if v21_slices:
-                            x_f32 = h.to(torch.float32)
-                            delta_x_raw: Optional[Any] = None
-                            norm_x: Optional[Any] = None
+                    alidade_console_run = bool(
+                        do_a_console
+                        and state.alidade_active
+                        and state.alidade_console_active
+                        and state.alidade_eff_g > 0.0
+                        and state.alidade_cfg is not None
+                    )
+                    modified = False
 
-                            for sl in v21_slices:
-                                d_slice: Optional[Any] = None
-                                if "W_enc_pos" in sl and sl["eff_alpha_pos"] > 0.0:
-                                    pre_pos = F.linear(x_f32, sl["W_enc_pos"], sl["b_enc_pos"])
-                                    theta_eff = sl["theta_eff_pos"]
-                                    if sl["is_sensitized"]:
-                                        active_pos = pre_pos > theta_eff
+                    if do_v21 or do_b_dst or alidade_console_run:
+                        x_f32: Optional[Any] = None
+                        delta_x_raw: Optional[Any] = None
+                        norm_x: Optional[Any] = None
+
+                        if do_v21:
+                            v21_slices = self._get_v21_layer_device_slices(
+                                state, layer_idx, h.device
+                            )
+                            if v21_slices:
+                                x_f32 = h.to(torch.float32)
+                                for sl in v21_slices:
+                                    d_slice: Optional[Any] = None
+                                    if "W_enc_pos" in sl and sl["eff_alpha_pos"] > 0.0:
+                                        pre_pos = F.linear(
+                                            x_f32, sl["W_enc_pos"], sl["b_enc_pos"]
+                                        )
+                                        theta_eff = sl["theta_eff_pos"]
+                                        if sl["is_sensitized"]:
+                                            active_pos = pre_pos > theta_eff
+                                        else:
+                                            active_pos = (pre_pos > theta_eff) & (pre_pos > 0.0)
+                                        boost = sl["eff_alpha_pos"] * sl["target_levels_pos"]
+
+                                        if sl["clamp_mode"] == "group_a_active_only":
+                                            delta_f_pos = torch.where(
+                                                active_pos, boost, torch.zeros_like(pre_pos)
+                                            )
+                                        else:
+                                            bw = torch.clamp(sl["band_width_pos"], min=1e-6)
+                                            in_band = (
+                                                (~active_pos)
+                                                & (pre_pos >= (theta_eff - bw))
+                                                & (pre_pos <= theta_eff)
+                                            )
+                                            band_pos = torch.clamp(
+                                                (pre_pos - (theta_eff - bw)) / bw, 0.0, 1.0
+                                            )
+                                            soft_floor = boost * (0.25 + 0.75 * band_pos)
+                                            delta_f_pos = torch.where(
+                                                active_pos,
+                                                boost,
+                                                torch.where(
+                                                    in_band, soft_floor, torch.zeros_like(pre_pos)
+                                                ),
+                                            )
+
+                                        d_pos = (delta_f_pos * mask_eff) @ sl["W_dec_pos_T"]
+                                        d_slice = d_pos
+
+                                    if "W_enc_neg" in sl and sl["eff_alpha_neg"] > 0.0:
+                                        pre_neg = F.linear(
+                                            x_f32, sl["W_enc_neg"], sl["b_enc_neg"]
+                                        )
+                                        theta_neg = sl["theta_neg"]
+                                        f_neg = F.relu(pre_neg) * (pre_neg > theta_neg).to(
+                                            torch.float32
+                                        )
+                                        active_neg = f_neg > 0.0
+                                        eff_a_neg = sl["eff_alpha_neg"]
+
+                                        if eff_a_neg <= 1.0:
+                                            delta_f_neg = torch.where(
+                                                active_neg,
+                                                -eff_a_neg * f_neg,
+                                                torch.zeros_like(pre_neg),
+                                            )
+                                        else:
+                                            bw_neg = torch.clamp(sl["band_width_neg"], min=1e-6)
+                                            in_band_neg = (
+                                                (~active_neg)
+                                                & (pre_neg >= (theta_neg - bw_neg))
+                                                & (pre_neg <= theta_neg)
+                                            )
+                                            band_coef = min(eff_a_neg - 1.0, 1.0)
+                                            band_atten = -band_coef * F.relu(pre_neg)
+                                            delta_f_neg = torch.where(
+                                                active_neg,
+                                                -1.0 * f_neg,
+                                                torch.where(
+                                                    in_band_neg,
+                                                    band_atten,
+                                                    torch.zeros_like(pre_neg),
+                                                ),
+                                            )
+
+                                        d_neg = (delta_f_neg * mask_eff) @ sl["W_dec_neg_T"]
+                                        d_slice = d_neg if d_slice is None else (d_slice + d_neg)
+
+                                    if d_slice is not None:
+                                        sl_cap = sl["sl_max_delta_ratio"]
+                                        if sl_cap is not None:
+                                            if norm_x is None:
+                                                norm_x = torch.linalg.vector_norm(
+                                                    x_f32, ord=2, dim=-1, keepdim=True
+                                                )
+                                            norm_ds = torch.linalg.vector_norm(
+                                                d_slice, ord=2, dim=-1, keepdim=True
+                                            )
+                                            s_scale = torch.where(
+                                                norm_ds > sl_cap * norm_x,
+                                                (sl_cap * norm_x) / torch.clamp(norm_ds, min=1e-12),
+                                                torch.ones_like(norm_ds),
+                                            )
+                                            d_slice = d_slice * s_scale
+                                        delta_x_raw = (
+                                            d_slice if delta_x_raw is None else (delta_x_raw + d_slice)
+                                        )
+
+                        if do_b_dst:
+                            dst_bridges = self._get_bridge_dst_device_items(
+                                state, layer_idx, h.device
+                            )
+                            if dst_bridges:
+                                if bridge_mask_eff is None:
+                                    if bridge_probe_mask_cached is not None:
+                                        bridge_mask_eff = bridge_probe_mask_cached
                                     else:
-                                        active_pos = (pre_pos > theta_eff) & (pre_pos > 0.0)
-                                    boost = sl["eff_alpha_pos"] * sl["target_levels_pos"]
+                                        b_mask = state.current_bridge_probe_mask
+                                        if b_mask is None or int(b_mask.shape[-2]) != seq_len_h:
+                                            bridge_mask_eff = _build_fallback_bridge_mask(
+                                                h, state.bridge_skip_prefix_positions
+                                            )
+                                        else:
+                                            bridge_mask_eff = b_mask.to(
+                                                device=h.device, dtype=torch.float32
+                                            )
 
-                                    if sl["clamp_mode"] == "group_a_active_only":
-                                        delta_f_pos = torch.where(
-                                            active_pos, boost, torch.zeros_like(pre_pos)
+                                for pb in dst_bridges:
+                                    tel = state.bridge_telemetry[pb["bridge_id"]]
+                                    src_tensor = state.bridge_pending_all.get(pb["src_layer"])
+                                    if src_tensor is None:
+                                        src_tensor = state.bridge_ctx_all.get(pb["src_layer"])
+                                    if src_tensor is None:
+                                        tel["dormant_steps"] += 1
+                                        continue
+
+                                    a_t = src_tensor[..., pb["a_start"] : pb["a_end"]].to(
+                                        device=h.device, dtype=torch.float32
+                                    )
+                                    b_t = src_tensor[..., pb["b_start"] : pb["b_end"]].to(
+                                        device=h.device, dtype=torch.float32
+                                    )
+                                    if int(a_t.shape[-2]) == 1 and seq_len_h > 1:
+                                        a_t = a_t.expand(*h.shape[:-1], pb["k_a"])
+                                        b_t = b_t.expand(*h.shape[:-1], pb["k_b"])
+
+                                    prefix_shape = a_t.shape[:-1]
+                                    phi_t = (a_t.unsqueeze(-1) * b_t.unsqueeze(-2)).reshape(
+                                        *prefix_shape, pb["k_a"] * pb["k_b"]
+                                    )
+                                    u_t = phi_t @ pb["M_pos_T"]
+                                    s_raw = torch.tanh(
+                                        u_t / (pb["C_target_levels_pos"] + 1e-6)
+                                    )
+                                    s_bridge = torch.where(
+                                        s_raw > pb["gate_deadzone"],
+                                        s_raw,
+                                        torch.zeros_like(s_raw),
+                                    )
+
+                                    max_s_val = float(s_bridge.max().item())
+                                    if max_s_val <= 0.0:
+                                        tel["dormant_steps"] += 1
+                                        continue
+
+                                    tel["triggered"] = True
+                                    tel["active_steps"] += 1
+                                    if max_s_val > tel["max_gate_s"]:
+                                        tel["max_gate_s"] = max_s_val
+                                    tel["_sum_mean_gate_s"] += float(s_bridge.mean().item())
+                                    tel["mean_gate_s"] = (
+                                        tel["_sum_mean_gate_s"] / tel["active_steps"]
+                                    )
+
+                                    if x_f32 is None:
+                                        x_f32 = h.to(torch.float32)
+                                    x_in = (
+                                        (x_f32 - pb["C_b_dec"])
+                                        if (
+                                            pb["apply_b_dec_to_input_C"]
+                                            and pb["C_b_dec"] is not None
                                         )
-                                    else:
-                                        bw = torch.clamp(sl["band_width_pos"], min=1e-6)
-                                        in_band = (
-                                            (~active_pos)
-                                            & (pre_pos >= (theta_eff - bw))
-                                            & (pre_pos <= theta_eff)
+                                        else x_f32
+                                    )
+
+                                    d_bridge: Optional[Any] = None
+                                    if pb["eff_alpha_pos"] > 0.0:
+                                        pre_pos = F.linear(
+                                            x_in, pb["C_W_enc_pos"], pb["C_b_enc_pos"]
                                         )
-                                        band_pos = torch.clamp(
-                                            (pre_pos - (theta_eff - bw)) / bw, 0.0, 1.0
+                                        theta_eff = (
+                                            pb["C_theta_base_pos"]
+                                            - pb["sensitization_kappa"]
+                                            * s_bridge
+                                            * pb["C_sensitivity_G_pos"]
                                         )
-                                        soft_floor = boost * (0.25 + 0.75 * band_pos)
-                                        delta_f_pos = torch.where(
-                                            active_pos,
-                                            boost,
+                                        sensitized_active_pos = pre_pos > theta_eff
+                                        active_pos = torch.where(
+                                            s_bridge > 0.0,
+                                            sensitized_active_pos,
+                                            (pre_pos > pb["C_theta_base_pos"]) & (pre_pos > 0.0),
+                                        )
+                                        boost = (
+                                            pb["eff_alpha_pos"]
+                                            * s_bridge
+                                            * pb["C_target_levels_pos"]
+                                        )
+                                        if pb["clamp_mode"] == "group_a_active_only":
+                                            delta_f_pos = torch.where(
+                                                active_pos, boost, torch.zeros_like(pre_pos)
+                                            )
+                                        else:
+                                            bw = torch.clamp(pb["C_band_width_pos"], min=1e-6)
+                                            in_band = (
+                                                (~active_pos)
+                                                & (pre_pos >= (theta_eff - bw))
+                                                & (pre_pos <= theta_eff)
+                                            )
+                                            band_pos = torch.clamp(
+                                                (pre_pos - (theta_eff - bw)) / bw, 0.0, 1.0
+                                            )
+                                            soft_floor = boost * (0.25 + 0.75 * band_pos)
+                                            delta_f_pos = torch.where(
+                                                active_pos,
+                                                boost,
+                                                torch.where(
+                                                    in_band, soft_floor, torch.zeros_like(pre_pos)
+                                                ),
+                                            )
+                                        d_bridge = (delta_f_pos * bridge_mask_eff) @ pb[
+                                            "C_W_dec_pos_T"
+                                        ]
+
+                                    if pb["has_neg"] and pb["eff_alpha_neg"] > 0.0:
+                                        pre_neg = F.linear(
+                                            x_in, pb["C_W_enc_neg"], pb["C_b_enc_neg"]
+                                        )
+                                        f_neg = F.relu(pre_neg) * (
+                                            pre_neg > pb["C_theta_neg"]
+                                        ).to(torch.float32)
+                                        eff_a_neg_t = torch.clamp(
+                                            pb["eff_alpha_neg"]
+                                            * s_bridge.mean(dim=-1, keepdim=True),
+                                            max=1.0,
+                                        )
+                                        delta_f_neg = (
                                             torch.where(
-                                                in_band, soft_floor, torch.zeros_like(pre_pos)
-                                            ),
+                                                f_neg > 0.0,
+                                                -eff_a_neg_t * f_neg,
+                                                torch.zeros_like(f_neg),
+                                            )
+                                            * bridge_mask_eff
+                                        )
+                                        d_neg = delta_f_neg @ pb["C_W_dec_neg_T"]
+                                        d_bridge = (
+                                            d_neg if d_bridge is None else (d_bridge + d_neg)
                                         )
 
-                                    d_pos = (delta_f_pos * mask_eff) @ sl["W_dec_pos_T"]
-                                    d_slice = d_pos
+                                    if d_bridge is not None:
+                                        if norm_x is None:
+                                            norm_x = torch.linalg.vector_norm(
+                                                x_f32, ord=2, dim=-1, keepdim=True
+                                            )
+                                        norm_db = torch.linalg.vector_norm(
+                                            d_bridge, ord=2, dim=-1, keepdim=True
+                                        )
+                                        b_cap = pb["max_delta_ratio"]
+                                        if b_cap is not None:
+                                            b_scale = torch.where(
+                                                norm_db > b_cap * norm_x,
+                                                (b_cap * norm_x) / torch.clamp(norm_db, min=1e-12),
+                                                torch.ones_like(norm_db),
+                                            )
+                                            d_bridge = d_bridge * b_scale
+                                            norm_db_eff = norm_db * b_scale
+                                        else:
+                                            norm_db_eff = norm_db
 
-                                if "W_enc_neg" in sl and sl["eff_alpha_neg"] > 0.0:
-                                    pre_neg = F.linear(x_f32, sl["W_enc_neg"], sl["b_enc_neg"])
-                                    theta_neg = sl["theta_neg"]
+                                        ratio_t = torch.where(
+                                            norm_x > 1e-12,
+                                            norm_db_eff / torch.clamp(norm_x, min=1e-12),
+                                            torch.zeros_like(norm_x),
+                                        )
+                                        max_r = float(ratio_t.max().item())
+                                        if max_r > tel["max_delta_norm_ratio"]:
+                                            tel["max_delta_norm_ratio"] = max_r
+
+                                        delta_x_raw = (
+                                            d_bridge
+                                            if delta_x_raw is None
+                                            else (delta_x_raw + d_bridge)
+                                        )
+
+                        alidade_applied = False
+                        if alidade_console_run and state.alidade_cfg is not None:
+                            acs = self._get_alidade_console_device_slice(
+                                state, layer_idx, h.device
+                            )
+                            if acs is not None:
+                                if x_f32 is None:
+                                    x_f32 = h.to(torch.float32)
+                                x_last = x_f32[..., -1:, :]
+                                x_in_last = (
+                                    (x_last - acs["b_dec"])
+                                    if (acs["apply_b_dec_to_input"] and acs["b_dec"] is not None)
+                                    else x_last
+                                )
+                                a_cfg = state.alidade_cfg
+                                eff_g = float(state.alidade_eff_g)
+                                cur_step = 0 if seq_len_h > 1 else int(state.alidade_decode_step)
+
+                                d_console: Optional[Any] = None
+                                eff_alpha_neg = float(a_cfg.alpha_neg) * eff_g
+                                if acs["num_neg"] > 0 and eff_alpha_neg > 0.0 and "W_enc_neg" in acs:
+                                    pre_neg = F.linear(x_in_last, acs["W_enc_neg"], acs["b_enc_neg"])
+                                    theta_neg = acs["theta_neg"]
                                     f_neg = F.relu(pre_neg) * (pre_neg > theta_neg).to(torch.float32)
                                     active_neg = f_neg > 0.0
-                                    eff_a_neg = sl["eff_alpha_neg"]
-
-                                    if eff_a_neg <= 1.0:
+                                    active_scale = min(eff_alpha_neg, 1.0)
+                                    if acs["clamp_mode"] == "group_a_active_only" or eff_alpha_neg <= 1.0:
                                         delta_f_neg = torch.where(
                                             active_neg,
-                                            -eff_a_neg * f_neg,
+                                            -active_scale * f_neg,
                                             torch.zeros_like(pre_neg),
                                         )
                                     else:
-                                        bw_neg = torch.clamp(sl["band_width_neg"], min=1e-6)
+                                        bw_neg = torch.clamp(acs["band_width_neg"], min=1e-6)
                                         in_band_neg = (
                                             (~active_neg)
                                             & (pre_neg >= (theta_neg - bw_neg))
                                             & (pre_neg <= theta_neg)
                                         )
-                                        band_coef = min(eff_a_neg - 1.0, 1.0)
+                                        band_coef = min(max(eff_alpha_neg - 1.0, 0.0), 1.0)
                                         band_atten = -band_coef * F.relu(pre_neg)
                                         delta_f_neg = torch.where(
                                             active_neg,
@@ -788,50 +1967,134 @@ class TorchBackend(CartridgeBackend):
                                                 torch.zeros_like(pre_neg),
                                             ),
                                         )
+                                    d_console = delta_f_neg @ acs["W_dec_neg_T"]
 
-                                    d_neg = (delta_f_neg * mask_eff) @ sl["W_dec_neg_T"]
-                                    d_slice = d_neg if d_slice is None else (d_slice + d_neg)
+                                eff_alpha_pos = float(a_cfg.alpha_pos) * eff_g
+                                if acs["num_pos"] > 0 and eff_alpha_pos > 0.0 and "W_enc_pos" in acs:
+                                    pre_pos = F.linear(x_in_last, acs["W_enc_pos"], acs["b_enc_pos"])
+                                    theta_eff = (
+                                        acs["theta_pos"]
+                                        - float(a_cfg.sensitization_kappa)
+                                        * eff_g
+                                        * acs["sensitivity_G_pos"]
+                                    )
+                                    sensitized_active = pre_pos > theta_eff
+                                    boost = eff_alpha_pos * acs["target_levels_pos"]
+                                    if acs["clamp_mode"] == "group_a_active_only":
+                                        delta_f_pos = torch.where(
+                                            sensitized_active, boost, torch.zeros_like(pre_pos)
+                                        )
+                                    else:
+                                        bw_pos = torch.clamp(acs["band_width_pos"], min=1e-6)
+                                        in_band_pos = (
+                                            (~sensitized_active)
+                                            & (pre_pos >= (theta_eff - bw_pos))
+                                            & (pre_pos <= theta_eff)
+                                        )
+                                        band_pos = torch.clamp(
+                                            (pre_pos - (theta_eff - bw_pos)) / bw_pos, 0.0, 1.0
+                                        )
+                                        soft_floor = boost * (0.25 + 0.75 * band_pos)
+                                        delta_f_pos = torch.where(
+                                            sensitized_active,
+                                            boost,
+                                            torch.where(
+                                                in_band_pos, soft_floor, torch.zeros_like(pre_pos)
+                                            ),
+                                        )
+                                    d_pos = delta_f_pos @ acs["W_dec_pos_T"]
+                                    d_console = d_pos if d_console is None else (d_console + d_pos)
 
-                                if d_slice is not None:
-                                    sl_cap = sl["sl_max_delta_ratio"]
-                                    if sl_cap is not None:
-                                        if norm_x is None:
-                                            norm_x = torch.linalg.vector_norm(
-                                                x_f32, ord=2, dim=-1, keepdim=True
+                                w_open = compute_alidade_opening_weight(
+                                    cur_step,
+                                    a_cfg.opening_window_steps,
+                                    a_cfg.steady_register_floor,
+                                )
+                                eff_open_gain = (
+                                    float(a_cfg.opening_dir_gain) * acs["opening_dir_scale"] * w_open
+                                )
+                                if eff_open_gain > 0.0 and acs["has_opening_dir"]:
+                                    d_open = eff_open_gain * acs["opening_anti_shell_dir"]
+                                    d_console = d_open if d_console is None else (d_console + d_open)
+
+                                if d_console is not None:
+                                    non_spec = state.current_non_spec_mask
+                                    if non_spec is not None and int(non_spec.shape[-2]) == seq_len_h:
+                                        d_console = d_console * non_spec[..., -1:, :].to(
+                                            device=h.device, dtype=torch.float32
+                                        )
+                                    norm_x_last = torch.linalg.vector_norm(
+                                        x_last, ord=2, dim=-1, keepdim=True
+                                    )
+                                    norm_dc = torch.linalg.vector_norm(
+                                        d_console, ord=2, dim=-1, keepdim=True
+                                    )
+                                    c_cap = float(a_cfg.max_delta_ratio)
+                                    c_scale = torch.where(
+                                        norm_dc > c_cap * norm_x_last,
+                                        (c_cap * norm_x_last) / torch.clamp(norm_dc, min=1e-12),
+                                        torch.ones_like(norm_dc),
+                                    )
+                                    d_console = d_console * c_scale
+
+                                    if delta_x_raw is None:
+                                        if seq_len_h == 1:
+                                            delta_x_raw = d_console
+                                        else:
+                                            delta_x_raw = torch.zeros_like(x_f32)
+                                            delta_x_raw[..., -1:, :] = d_console
+                                    else:
+                                        if seq_len_h == 1:
+                                            delta_x_raw = delta_x_raw + d_console
+                                        else:
+                                            delta_x_raw = delta_x_raw.clone()
+                                            delta_x_raw[..., -1:, :] = (
+                                                delta_x_raw[..., -1:, :] + d_console
                                             )
-                                        norm_ds = torch.linalg.vector_norm(
-                                            d_slice, ord=2, dim=-1, keepdim=True
-                                        )
-                                        s_scale = torch.where(
-                                            norm_ds > sl_cap * norm_x,
-                                            (sl_cap * norm_x) / torch.clamp(norm_ds, min=1e-12),
-                                            torch.ones_like(norm_ds),
-                                        )
-                                        d_slice = d_slice * s_scale
-                                    delta_x_raw = (
-                                        d_slice if delta_x_raw is None else (delta_x_raw + d_slice)
-                                    )
+                                    alidade_applied = True
 
-                            if delta_x_raw is not None:
-                                layer_max_ratio = state.v21_max_ratio_by_layer.get(
-                                    layer_idx, state.max_delta_ratio
-                                )
-                                if norm_x is None:
-                                    norm_x = torch.linalg.vector_norm(
-                                        x_f32, ord=2, dim=-1, keepdim=True
+                                if layer_idx == state.alidade_max_console_layer:
+                                    state.alidade_decode_step = (
+                                        1 if seq_len_h > 1 else (cur_step + 1)
                                     )
-                                norm_dx = torch.linalg.vector_norm(
-                                    delta_x_raw, ord=2, dim=-1, keepdim=True
+                                    state.alidade_telemetry["decode_step"] = int(
+                                        state.alidade_decode_step
+                                    )
+                                    state.alidade_telemetry["console_steps"] += 1
+
+                        if delta_x_raw is not None:
+                            layer_max_ratio = state.v21_max_ratio_by_layer.get(
+                                layer_idx, state.max_delta_ratio
+                            )
+                            if (
+                                alidade_applied
+                                and state.alidade_cfg is not None
+                                and layer_idx not in state.explicit_max_delta_ratio_layers
+                            ):
+                                if do_v21 or do_b_dst:
+                                    layer_max_ratio = max(
+                                        layer_max_ratio, float(state.alidade_cfg.max_delta_ratio)
+                                    )
+                                else:
+                                    layer_max_ratio = float(state.alidade_cfg.max_delta_ratio)
+                            if norm_x is None:
+                                norm_x = torch.linalg.vector_norm(
+                                    x_f32, ord=2, dim=-1, keepdim=True
                                 )
-                                scale = torch.where(
-                                    norm_dx > layer_max_ratio * norm_x,
-                                    (layer_max_ratio * norm_x) / torch.clamp(norm_dx, min=1e-12),
-                                    torch.ones_like(norm_dx),
-                                )
-                                h = h + (delta_x_raw * scale).to(orig_dtype)
+                            norm_dx = torch.linalg.vector_norm(
+                                delta_x_raw, ord=2, dim=-1, keepdim=True
+                            )
+                            scale = torch.where(
+                                norm_dx > layer_max_ratio * norm_x,
+                                (layer_max_ratio * norm_x) / torch.clamp(norm_dx, min=1e-12),
+                                torch.ones_like(norm_dx),
+                            )
+                            h = h + (delta_x_raw * scale).to(orig_dtype)
+                            modified = True
                     elif not state.is_v2_1 and do_style and state.style_coeff > 0.0:
                         if state.style_type == "repe_vector" and "style_vec" in dev_tensors:
                             h = h + (state.style_coeff * dev_tensors["style_vec"]).to(orig_dtype)
+                            modified = True
                         elif state.style_type == "sae_soft_clamp" and "W_enc_slice" in dev_tensors:
                             x_f32 = h.to(torch.float32)
                             z = F.linear(
@@ -850,6 +2113,7 @@ class TorchBackend(CartridgeBackend):
                                 (state.max_delta_ratio * norm_x) / (norm_dx + 1e-6), max=1.0
                             )
                             h = h + (delta_x * scale).to(orig_dtype)
+                            modified = True
 
                     if do_concept and state.concept_coeff > 0.0 and "concept_vec" in dev_tensors:
                         if state.concept_mode == "lexical_match_only":
@@ -859,7 +2123,10 @@ class TorchBackend(CartridgeBackend):
                             h = h + (state.concept_coeff * dev_tensors["concept_vec"]).to(
                                 orig_dtype
                             )
+                        modified = True
 
+                    if not modified:
+                        return output
                     if is_tuple:
                         return (h,) + output[1:]
                     return h
@@ -867,11 +2134,26 @@ class TorchBackend(CartridgeBackend):
                 return layer_hook
 
             handle = layers[idx].register_forward_hook(
-                _make_layer_hook(idx, is_style, is_concept, has_v21)
+                _make_layer_hook(
+                    idx,
+                    is_style,
+                    is_concept,
+                    has_v21,
+                    is_bridge_src,
+                    is_bridge_dst,
+                    is_alidade_dial,
+                    is_alidade_console,
+                )
             )
             self._hook_handles.append(handle)
 
+        self._active_state = state
+
     def remove_hooks(self, model: Optional[Any] = None) -> None:
+        if self._active_state is not None:
+            self._last_bridge_telemetry = _snapshot_bridge_telemetry(self._active_state)
+            self._last_alidade_telemetry = _snapshot_alidade_telemetry(self._active_state)
+            self._active_state = None
         for handle in self._hook_handles:
             try:
                 handle.remove()
@@ -964,6 +2246,8 @@ class TorchBackend(CartridgeBackend):
         style_coeff: Optional[float] = None,
         concept_coeff: Optional[float] = None,
         logic_coeff: Optional[float] = None,
+        bridge_coeff: Optional[float] = None,
+        preprobed_alidade_gate: Optional[float] = None,
     ) -> str:
         import torch
 
@@ -971,6 +2255,16 @@ class TorchBackend(CartridgeBackend):
         try:
             raw_ids = list(tokenizer.encode(prompt, add_special_tokens=add_special_tokens))
             if cartridge is not None:
+                eff_alidade_gate = preprobed_alidade_gate
+                if (
+                    cartridge.alidade is not None
+                    and cartridge.alidade_enabled
+                    and eff_alidade_gate is None
+                ):
+                    eff_alidade_gate, _ = self.probe_alidade_gate(
+                        model, tokenizer, raw_ids, cartridge
+                    )
+
                 self.attach_cartridge(
                     model=model,
                     config=cartridge,
@@ -979,12 +2273,18 @@ class TorchBackend(CartridgeBackend):
                     style_coeff=style_coeff,
                     concept_coeff=concept_coeff,
                     logic_coeff=logic_coeff,
+                    bridge_coeff=bridge_coeff,
+                    preprobed_alidade_gate=eff_alidade_gate,
                 )
-                l_eff = cartridge.logic_coeff if logic_coeff is None else float(logic_coeff)
-                full_ids = self.prepare_token_ids_with_logic(
-                    raw_ids, cartridge, tokenizer=tokenizer, logic_coeff=l_eff
+                full_ids = self.prepare_token_ids_with_prefixes(
+                    raw_ids,
+                    cartridge,
+                    tokenizer=tokenizer,
+                    logic_coeff=logic_coeff,
+                    alidade_gate_g=eff_alidade_gate,
                 )
             else:
+                self.reset_alidade_state()
                 full_ids = raw_ids
 
             input_ids = torch.tensor([full_ids], dtype=torch.long, device=dev)
