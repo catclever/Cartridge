@@ -2,12 +2,11 @@
 Unified Dual-Backend Interactive Cartridge Player (`play.py`).
 
 Supports both Apple Silicon MLX (`mlx`) and PyTorch/CUDA/MPS/CPU (`torch`) backends via
-`pipeline.backends`, and runs legacy v1 (`repe_vector` + `global_vector`), v2.0
-(`sae_soft_clamp` + `lexical_match_only` + `logic_prompt`), v2.1 (Mother-Furnace
-multi-layer bidirectional `group_b_threshold_band` / `group_a_active_only` with per-layer
-envelopes, attention-sink protection, and False Free Will v2 dynamic threshold sensitization
-`theta_t = theta_base - s_t * G` + post-amnesia warmth persistence), and v2.2 (Slot 5
-`bridges`: pure conjunctive dual-factor `A ⊗ B -> C` conditional dormant synaptic bridges,
+`pipeline.backends`, and runs v2.0 (`sae_soft_clamp` + `lexical_match_only` + `logic_prompt`),
+v2.1 (Mother-Furnace multi-layer bidirectional `group_b_threshold_band` / `group_a_active_only`
+with per-layer envelopes, attention-sink protection, and False Free Will v2 dynamic threshold
+sensitization `theta_t = theta_base - s_t * G` + post-amnesia warmth persistence), and v2.2
+(Slot 5 `bridges`: pure conjunctive dual-factor `A ⊗ B -> C` conditional dormant synaptic bridges,
 `per_turn_stateless`) cartridges from a single `CartridgePlayer` interface.
 """
 
@@ -29,10 +28,14 @@ except ImportError:
 
 from pipeline.backends import (
     LEGAL_BRIDGE_STATE_MODES,
+    SUPPORTED_GEARBOX_LANGS,
     AlidadeRuntimeConfig,
     CartridgeBackend,
     CartridgeRuntimeConfig,
     DynamicThresholdPlasticityController,
+    FacetedConceptConfig,
+    GearboxFadeSchedule,
+    GearboxRuntimeConfig,
     LayerSaeSlice,
     SynapticBridgeItem,
     compose_cartridges,
@@ -40,6 +43,8 @@ from pipeline.backends import (
     get_transformer_layers,
     load_alidade_furnace_safetensors,
     load_cartridge_bundle,
+    load_faceted_concepts_safetensors,
+    load_gearbox_v2_safetensors,
     load_synaptic_bridge_safetensors,
     parse_layers,
     resolve_model_path,
@@ -49,6 +54,7 @@ from pipeline.backends.base import (
     SAE_SECTION_TYPES,
     validate_v2_1_precision,
 )
+from pipeline.libs.config_loader import load_pipeline_config
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -116,6 +122,108 @@ def _normalize_base_model_stem(model_id: str) -> str:
         parts = leaf.split("--")
         leaf = parts[-1] if parts else leaf
     return _QUANT_SUFFIX_RE.sub("", leaf).lower()
+
+
+def _resolve_chassis_default_gearbox_path(
+    model_hint: str,
+    config_path: str = "pipeline/config.yaml",
+) -> Optional[str]:
+    """
+    Resolve default chassis Gearbox v2 path for `model_hint` from `chassis.default_gearbox_by_model`
+    in `config_path`. Returns an existing file path or `None`.
+    """
+    if not model_hint or not config_path:
+        return None
+
+    repo_root = os.path.dirname(os.path.abspath(__file__))
+    resolved_cfg_path = config_path
+    if not os.path.isfile(resolved_cfg_path) and config_path == "pipeline/config.yaml":
+        candidate = os.path.join(repo_root, "pipeline", "config.yaml")
+        if os.path.isfile(candidate):
+            resolved_cfg_path = candidate
+
+    if not os.path.isfile(resolved_cfg_path):
+        return None
+
+    try:
+        cfg = load_pipeline_config(resolved_cfg_path)
+    except Exception:
+        return None
+
+    chassis_cfg = cfg.get("chassis") if isinstance(cfg, dict) else None
+    if not isinstance(chassis_cfg, dict):
+        return None
+    gb_map = chassis_cfg.get("default_gearbox_by_model")
+    if not isinstance(gb_map, dict) or not gb_map:
+        return None
+
+    hint_stem = _normalize_base_model_stem(_extract_model_identifier(model_hint))
+    if not hint_stem:
+        hint_stem = _normalize_base_model_stem(model_hint)
+    if not hint_stem:
+        return None
+
+    matched_rel: Optional[str] = None
+    for raw_key, raw_path in gb_map.items():
+        if not raw_path:
+            continue
+        key_stem = _normalize_base_model_stem(str(raw_key))
+        if key_stem and (
+            key_stem == hint_stem
+            or key_stem in hint_stem
+            or hint_stem in key_stem
+        ):
+            matched_rel = str(raw_path).strip()
+            break
+
+    if not matched_rel:
+        return None
+
+    resolved_gb = (
+        matched_rel
+        if os.path.isabs(matched_rel)
+        else os.path.join(repo_root, matched_rel)
+    )
+    if os.path.isfile(resolved_gb):
+        return resolved_gb
+    return None
+
+
+def _infer_loaded_model_hidden_size(model: Any) -> Optional[int]:
+    """Safely inspect loaded MLX/PyTorch model hidden dimension (`d_model`), or `None`."""
+    if model is None:
+        return None
+
+    for chain in (
+        ("args", "hidden_size"),
+        ("config", "hidden_size"),
+        ("config", "text_config", "hidden_size"),
+    ):
+        cur = model
+        try:
+            for attr in chain:
+                cur = getattr(cur, attr)
+            if isinstance(cur, (int, np.integer)) and int(cur) > 0:
+                return int(cur)
+        except Exception:
+            pass
+
+    for chain in (
+        ("model", "embed_tokens", "weight"),
+        ("language_model", "model", "embed_tokens", "weight"),
+        ("embed_tokens", "weight"),
+    ):
+        cur = model
+        try:
+            for attr in chain:
+                cur = getattr(cur, attr)
+            shape = getattr(cur, "shape", None)
+            if shape is not None and len(shape) >= 2 and int(shape[-1]) > 0:
+                return int(shape[-1])
+        except Exception:
+            pass
+
+    return None
 
 
 def _extract_model_identifier(model_path: str) -> str:
@@ -270,6 +378,8 @@ def _is_v2_1_cartridge(cfg: CartridgeRuntimeConfig) -> bool:
         (cfg.clamp_mode in LEGAL_V2_1_CLAMP_MODES)
         or bool(cfg.bridges)
         or (cfg.alidade is not None and cfg.alidade_enabled)
+        or (cfg.gearbox is not None and cfg.gearbox_enabled)
+        or (cfg.faceted_concepts is not None and cfg.faceted_concepts_enabled)
         or any(
             sl.clamp_mode in LEGAL_V2_1_CLAMP_MODES
             for slices in cfg.layer_slices.values()
@@ -285,6 +395,8 @@ def _manifest_is_v2_1(manifest: Dict[str, Any]) -> bool:
     logic = manifest.get("logic") if isinstance(manifest.get("logic"), dict) else {}
     bridges = manifest.get("bridges") if isinstance(manifest.get("bridges"), dict) else {}
     alidade = manifest.get("alidade") if isinstance(manifest.get("alidade"), dict) else {}
+    gearbox = manifest.get("gearbox") if isinstance(manifest.get("gearbox"), dict) else {}
+    concepts = manifest.get("concepts") if isinstance(manifest.get("concepts"), dict) else {}
     if isinstance(style.get("files"), dict) and style["files"]:
         return True
     if str(style.get("clamp_mode", "")).strip().lower() in LEGAL_V2_1_CLAMP_MODES:
@@ -304,6 +416,10 @@ def _manifest_is_v2_1(manifest: Dict[str, Any]) -> bool:
     if isinstance(bridges.get("items"), list) and len(bridges["items"]) > 0:
         return True
     if alidade and alidade.get("enabled", True):
+        return True
+    if gearbox and gearbox.get("enabled", True):
+        return True
+    if concepts and concepts.get("enabled", True):
         return True
     return False
 
@@ -347,8 +463,8 @@ class CartridgePlayer:
     Unified Dual-Backend (`auto | mlx | torch`) Cartridge Runtime Player.
 
     Supports both programmatic generation (`player.generate(...)`) and interactive terminal
-    sessions (`player.chat_loop()`), cleanly handling Cartridge v1 (`repe_vector`),
-    v2.0 (`sae_soft_clamp` + `lexical_match_only` + `logic_prompt`), v2.1 (Mother-Furnace
+    sessions (`player.chat_loop()`), cleanly handling Cartridge v2.0
+    (`sae_soft_clamp` + `lexical_match_only` + `logic_prompt`), v2.1 (Mother-Furnace
     multi-layer bidirectional threshold-band clamping & False Free Will v2 threshold plasticity),
     and v2.2 (Slot 5 pure conjunctive dual-factor dormant synaptic bridges `per_turn_stateless`).
     """
@@ -385,6 +501,16 @@ class CartridgePlayer:
         no_alidade: bool = False,
         alidade_no_clutch: bool = False,
         alidade_console_scale: Optional[float] = None,
+        gearbox_path: Optional[Union[str, GearboxRuntimeConfig]] = None,
+        no_gearbox: bool = False,
+        gearbox_lang: Optional[str] = None,
+        gearbox_fade_start: Optional[int] = None,
+        faceted_concepts_path: Optional[Union[str, FacetedConceptConfig]] = None,
+        no_faceted_concepts: bool = False,
+        concept_stage: Optional[int] = None,
+        concept_top_k: Optional[int] = None,
+        config_path: str = "pipeline/config.yaml",
+        auto_chassis_gearbox: bool = True,
     ):
         self.quiet = quiet
         self.precision = precision
@@ -406,6 +532,31 @@ class CartridgePlayer:
         self._alidade_console_scale_override = (
             float(alidade_console_scale) if alidade_console_scale is not None else None
         )
+        self._no_gearbox_override = bool(no_gearbox)
+        self._gearbox_lang_override = (
+            str(gearbox_lang).strip().lower() if gearbox_lang is not None else None
+        )
+        self._gearbox_fade_overridden = gearbox_fade_start is not None
+        if gearbox_fade_start is not None:
+            fs_int = int(gearbox_fade_start)
+            self._gearbox_fade_start_override: Optional[int] = None if fs_int < 0 else fs_int
+        else:
+            self._gearbox_fade_start_override = None
+        self._no_faceted_concepts_override = bool(no_faceted_concepts)
+        if concept_stage is not None:
+            cs_int = int(concept_stage)
+            if cs_int < 1:
+                raise ValueError(f"concept_stage must be >= 1, got {concept_stage}.")
+            self._concept_stage_override: Optional[int] = cs_int
+        else:
+            self._concept_stage_override = None
+        if concept_top_k is not None:
+            ck_int = int(concept_top_k)
+            if ck_int < 1:
+                raise ValueError(f"concept_top_k must be >= 1, got {concept_top_k}.")
+            self._concept_top_k_override: Optional[int] = ck_int
+        else:
+            self._concept_top_k_override = None
 
         if isinstance(backend, CartridgeBackend):
             self.backend: CartridgeBackend = backend
@@ -415,9 +566,14 @@ class CartridgePlayer:
                 backend_kwargs["device_map"] = device_map
             self.backend = create_backend(backend, precision=precision, **backend_kwargs)
 
-        # Resolve model_path and detect v2.1/v2.2 constraints prior to loading weights
+        # Resolve model_path and detect v2.1/v2.2/v2.3 constraints prior to loading weights
         base_model_hint = ""
-        precheck_v2_1 = bool(bridge_files) or (alidade_path is not None and not no_alidade)
+        precheck_v2_1 = (
+            bool(bridge_files)
+            or (alidade_path is not None and not no_alidade)
+            or (gearbox_path is not None and not no_gearbox)
+            or (faceted_concepts_path is not None and not no_faceted_concepts)
+        )
         for cand_card in (cartridge, style_card, cognition_card, concept_card, logic_card):
             if cand_card is None:
                 continue
@@ -447,6 +603,26 @@ class CartridgePlayer:
                 try:
                     loaded_a_hint = load_alidade_furnace_safetensors(alidade_path)
                     base_model_hint = loaded_a_hint.model_repo
+                except Exception:
+                    pass
+
+        if not base_model_hint and gearbox_path is not None:
+            if isinstance(gearbox_path, GearboxRuntimeConfig):
+                base_model_hint = gearbox_path.model_repo
+            elif isinstance(gearbox_path, str) and os.path.exists(gearbox_path):
+                try:
+                    loaded_g_hint = load_gearbox_v2_safetensors(gearbox_path)
+                    base_model_hint = loaded_g_hint.model_repo
+                except Exception:
+                    pass
+
+        if not base_model_hint and faceted_concepts_path is not None:
+            if isinstance(faceted_concepts_path, FacetedConceptConfig):
+                base_model_hint = faceted_concepts_path.model_repo
+            elif isinstance(faceted_concepts_path, str) and os.path.exists(faceted_concepts_path):
+                try:
+                    loaded_fc_hint = load_faceted_concepts_safetensors(faceted_concepts_path)
+                    base_model_hint = loaded_fc_hint.model_repo
                 except Exception:
                     pass
 
@@ -527,6 +703,15 @@ class CartridgePlayer:
             else 0.0
         )
         self.alidade_require_chat_turn: bool = True
+        self._gearbox_cfg: Optional[GearboxRuntimeConfig] = None
+        self.gearbox_enabled: bool = not self._no_gearbox_override
+        self.gearbox_lang: Optional[str] = self._gearbox_lang_override
+        self.gearbox_fade_start: Optional[int] = self._gearbox_fade_start_override
+        self.gearbox_require_chat_turn: Optional[bool] = None
+        self._faceted_concepts_cfg: Optional[FacetedConceptConfig] = None
+        self.faceted_concepts_enabled: bool = not self._no_faceted_concepts_override
+        self.concept_stage: Optional[int] = self._concept_stage_override
+        self.concept_top_k: Optional[int] = self._concept_top_k_override
         self.step_mode: bool = False
         self._step_mode_user_toggled: bool = False
 
@@ -558,6 +743,39 @@ class CartridgePlayer:
 
         if alidade_path is not None:
             self.mount_alidade(alidade_path)
+
+        if gearbox_path is not None:
+            self.mount_gearbox(gearbox_path)
+            if self._gearbox_lang_override is not None:
+                self.set_gearbox_lang(self._gearbox_lang_override)
+        elif (
+            auto_chassis_gearbox
+            and not self._no_gearbox_override
+            and self._gearbox_cfg is None
+            and self._alidade_cfg is None
+        ):
+            model_hint = (
+                self.model_path
+                if (self.model_path and self.model_path != "in-memory-model")
+                else (base_model_hint or (self.cartridge.base_model if self.cartridge else ""))
+            )
+            default_gb_path = _resolve_chassis_default_gearbox_path(
+                model_hint,
+                config_path=config_path,
+            )
+            if default_gb_path is not None:
+                try:
+                    candidate_cfg = load_gearbox_v2_safetensors(default_gb_path)
+                    loaded_d_model = _infer_loaded_model_hidden_size(self.model)
+                    if loaded_d_model is None or int(loaded_d_model) == int(candidate_cfg.d_model):
+                        self.mount_gearbox(candidate_cfg)
+                        if self._gearbox_lang_override is not None:
+                            self.set_gearbox_lang(self._gearbox_lang_override)
+                except Exception:
+                    pass
+
+        if faceted_concepts_path is not None:
+            self.mount_faceted_concepts(faceted_concepts_path)
 
     def _configure_instruct_and_template(
         self,
@@ -591,17 +809,6 @@ class CartridgePlayer:
         if has_chat_tmpl and "base" not in id_str:
             return True
         return False
-
-    def is_v2_cartridge(self) -> bool:
-        if self.cartridge is None:
-            return True
-        return (
-            self.cartridge.version.startswith("2")
-            or (self.cartridge.style_type == "sae_soft_clamp")
-            or bool(self.cartridge.layer_slices)
-            or bool(self.cartridge.bridges)
-            or (self.cartridge.clamp_mode in LEGAL_V2_1_CLAMP_MODES)
-        )
 
     def has_sensitizable_slices(self) -> bool:
         """Return True if the active Cartridge carries any `LayerSaeSlice` with positive `sensitivity_G_pos`."""
@@ -780,6 +987,37 @@ class CartridgePlayer:
                     else float(cfg.alidade_clutch_console_scale)
                 )
                 self.alidade_require_chat_turn = bool(cfg.alidade_require_chat_turn)
+            if cfg.gearbox is not None:
+                self._gearbox_cfg = copy.deepcopy(cfg.gearbox)
+                self.gearbox_enabled = (
+                    False if self._no_gearbox_override else bool(cfg.gearbox_enabled)
+                )
+                self.gearbox_lang = (
+                    self._gearbox_lang_override
+                    if self._gearbox_lang_override is not None
+                    else cfg.gearbox_lang_override
+                )
+                if not self._gearbox_fade_overridden and cfg.gearbox_fade_schedule_override is not None:
+                    self.gearbox_fade_start = cfg.gearbox_fade_schedule_override.fade_start_step
+                    self._gearbox_fade_overridden = True
+                self.gearbox_require_chat_turn = cfg.gearbox_require_chat_turn
+            if cfg.faceted_concepts is not None:
+                self._faceted_concepts_cfg = copy.deepcopy(cfg.faceted_concepts)
+                self.faceted_concepts_enabled = (
+                    False
+                    if self._no_faceted_concepts_override
+                    else bool(cfg.faceted_concepts_enabled)
+                )
+                self.concept_stage = (
+                    self._concept_stage_override
+                    if self._concept_stage_override is not None
+                    else cfg.concept_stage
+                )
+                self.concept_top_k = (
+                    self._concept_top_k_override
+                    if self._concept_top_k_override is not None
+                    else cfg.concept_top_k_override
+                )
             eff_s0 = (
                 self._warmth_override
                 if self._warmth_override is not None
@@ -920,6 +1158,127 @@ class CartridgePlayer:
         """Return Alidade BIOS telemetry from the most recent generation or active session."""
         return self.backend.get_last_alidade_telemetry()
 
+    def mount_gearbox(
+        self, path_or_cfg: Union[str, GearboxRuntimeConfig]
+    ) -> GearboxRuntimeConfig:
+        """Mount (or replace) the Gearbox v2 Turn-Local Ephemeral Clutch from file/dir or config."""
+        validate_v2_1_precision(self.precision)
+        if self.model_path and self.model_path != "in-memory-model":
+            validate_v2_1_precision(self.model_path)
+        _check_loaded_model_not_4bit(self.model)
+
+        if isinstance(path_or_cfg, GearboxRuntimeConfig):
+            cfg = copy.deepcopy(path_or_cfg)
+        else:
+            cfg = load_gearbox_v2_safetensors(str(path_or_cfg))
+        self._gearbox_cfg = cfg
+        return cfg
+
+    def unmount_gearbox(self) -> None:
+        """Unmount the Gearbox v2 Turn-Local Ephemeral Clutch."""
+        self._gearbox_cfg = None
+        if self.cartridge is not None:
+            self.cartridge.gearbox = None
+        self.backend.reset_gearbox_state()
+
+    def set_gearbox_enabled(self, enabled: bool) -> None:
+        """Enable or disable Gearbox v2 Turn-Local Ephemeral Clutch."""
+        self.gearbox_enabled = bool(enabled)
+        if not self.gearbox_enabled:
+            self.backend.reset_gearbox_state()
+
+    def set_gearbox_lang(self, lang: Optional[str]) -> None:
+        """Override (`zh | en | ja | fr`) or reset to auto (`None`) Gearbox v2 language routing."""
+        if lang is None or not str(lang).strip() or str(lang).strip().lower() == "auto":
+            self.gearbox_lang = None
+            return
+        l_norm = str(lang).strip().lower()
+        gb = self._gearbox_cfg or (self.cartridge.gearbox if self.cartridge is not None else None)
+        valid_langs = set(gb.langs) if gb is not None else set(SUPPORTED_GEARBOX_LANGS)
+        if l_norm not in valid_langs:
+            raise ValueError(
+                f"Unsupported Gearbox language '{l_norm}'; expected one of {sorted(valid_langs)}."
+            )
+        self.gearbox_lang = l_norm
+
+    def set_gearbox_fade_start(self, fade_start_step: Optional[int]) -> None:
+        """Override decode step at which additive mask fade begins (`None` disables fade)."""
+        if fade_start_step is not None:
+            fs = int(fade_start_step)
+            if fs < 0:
+                raise ValueError(f"gearbox_fade_start must be >= 0 or None, got {fade_start_step}.")
+            self.gearbox_fade_start = fs
+        else:
+            self.gearbox_fade_start = None
+        self._gearbox_fade_overridden = True
+
+    def reset_gearbox_fade_start(self) -> None:
+        """Restore Gearbox v2 fade schedule to the mounted artifact's default."""
+        self.gearbox_fade_start = None
+        self._gearbox_fade_overridden = False
+
+    def get_last_gearbox_telemetry(self) -> Dict[str, Any]:
+        """Return Gearbox v2 telemetry from the most recent generation or active session."""
+        return self.backend.get_last_gearbox_telemetry()
+
+    def gearbox_active(self) -> bool:
+        """Return True if a Gearbox v2 clutch is mounted and enabled."""
+        gb_cfg = self._gearbox_cfg or (self.cartridge.gearbox if self.cartridge is not None else None)
+        return bool(gb_cfg is not None and self.gearbox_enabled)
+
+    def mount_faceted_concepts(
+        self, path_or_cfg: Union[str, FacetedConceptConfig]
+    ) -> FacetedConceptConfig:
+        """Mount (or replace) a Slot 4 Compound Concept Prism Pack from file/dir or config."""
+        validate_v2_1_precision(self.precision)
+        if self.model_path and self.model_path != "in-memory-model":
+            validate_v2_1_precision(self.model_path)
+        _check_loaded_model_not_4bit(self.model)
+
+        if isinstance(path_or_cfg, FacetedConceptConfig):
+            cfg = copy.deepcopy(path_or_cfg)
+        else:
+            cfg = load_faceted_concepts_safetensors(str(path_or_cfg))
+        self._faceted_concepts_cfg = cfg
+        return cfg
+
+    def unmount_faceted_concepts(self) -> None:
+        """Unmount the Slot 4 Compound Concept Prism Pack."""
+        self._faceted_concepts_cfg = None
+        if self.cartridge is not None:
+            self.cartridge.faceted_concepts = None
+        self.backend.reset_faceted_concept_state()
+
+    def set_faceted_concepts_enabled(self, enabled: bool) -> None:
+        """Enable or disable Slot 4 Compound Concept Prism & Micro-Capsules."""
+        self.faceted_concepts_enabled = bool(enabled)
+        if not self.faceted_concepts_enabled:
+            self.backend.reset_faceted_concept_state()
+
+    def set_concept_stage(self, stage: Optional[int]) -> None:
+        """Set timeline stage filter (`int >= 1`) or `None` (unrestricted)."""
+        if stage is not None:
+            s = int(stage)
+            if s < 1:
+                raise ValueError(f"concept_stage must be >= 1 or None, got {stage}.")
+            self.concept_stage = s
+        else:
+            self.concept_stage = None
+
+    def set_concept_top_k(self, top_k: Optional[int]) -> None:
+        """Override Slot 4 winning facet `top_k` (`int >= 1`) or `None` (pack default)."""
+        if top_k is not None:
+            k = int(top_k)
+            if k < 1:
+                raise ValueError(f"concept_top_k must be >= 1 or None, got {top_k}.")
+            self.concept_top_k = k
+        else:
+            self.concept_top_k = None
+
+    def get_last_faceted_concept_telemetry(self) -> Dict[str, Any]:
+        """Return Slot 4 Faceted Concept telemetry from the most recent generation or active session."""
+        return self.backend.get_last_faceted_concept_telemetry()
+
     def swap_slot(
         self,
         slot: str,
@@ -955,18 +1314,63 @@ class CartridgePlayer:
             f"console_scale={self.alidade_console_scale:.2f}, dz={a_cfg.gate_deadzone:.2f})"
         )
 
+    def _format_gearbox_line(self) -> str:
+        gb_cfg = self._gearbox_cfg or (self.cartridge.gearbox if self.cartridge is not None else None)
+        if gb_cfg is None:
+            return "  - Gearbox v2        : None"
+        fade_step = (
+            self.gearbox_fade_start
+            if self._gearbox_fade_overridden
+            else gb_cfg.fade_schedule.fade_start_step
+        )
+        lang_str = self.gearbox_lang or "auto"
+        return (
+            f"  - Gearbox v2        : {gb_cfg.gearbox_id} ({gb_cfg.format_id}, "
+            f"langs={gb_cfg.langs}, clutch={gb_cfg.available_gears()[0]}, "
+            f"enabled={self.gearbox_enabled}, lang={lang_str}, fade_start={fade_step})"
+        )
+
+    def _format_concepts_line(self) -> str:
+        fc_cfg = self._faceted_concepts_cfg or (
+            self.cartridge.faceted_concepts if self.cartridge is not None else None
+        )
+        if fc_cfg is None:
+            return "  - Faceted Concepts  : None"
+        eff_top_k = self.concept_top_k if self.concept_top_k is not None else fc_cfg.top_k
+        st_str = str(self.concept_stage) if self.concept_stage is not None else "all"
+        return (
+            f"  - Faceted Concepts  : {fc_cfg.pack_id} (entities={len(fc_cfg.entities)}, "
+            f"facets={len(fc_cfg.facets)}, enabled={self.faceted_concepts_enabled}, "
+            f"stage={st_str}, top_k={eff_top_k}, fade_start={fc_cfg.fade_start_step})"
+        )
+
     def format_cartridge_info(self) -> str:
         """Build human-readable multi-line summary of the active Cartridge & runtime parameters."""
         if self.cartridge is None:
-            if self._alidade_cfg is not None:
-                return "\n".join(
-                    [
-                        f"{Colors.GREEN}✔ Alidade BIOS Standalone Active on [{self.backend.name.upper()}]{Colors.ENDC}",
-                        self._format_alidade_line(),
-                        f"  - Generation        : max_tokens={self.max_tokens}, temp={self.temp}, "
-                        f"output={'Step-by-step' if self.step_mode else 'Full smooth'}",
-                    ]
+            if (
+                self._gearbox_cfg is not None
+                or self._alidade_cfg is not None
+                or self._faceted_concepts_cfg is not None
+            ):
+                if self._gearbox_cfg is not None:
+                    title = "Gearbox v2"
+                elif self._faceted_concepts_cfg is not None:
+                    title = "Faceted Concepts v2.3"
+                else:
+                    title = "Alidade BIOS"
+                header = f"{Colors.GREEN}✔ {title} Standalone Active on [{self.backend.name.upper()}]{Colors.ENDC}"
+                lines_sa = [header]
+                if self._gearbox_cfg is not None:
+                    lines_sa.append(self._format_gearbox_line())
+                if self._faceted_concepts_cfg is not None:
+                    lines_sa.append(self._format_concepts_line())
+                if self._alidade_cfg is not None:
+                    lines_sa.append(self._format_alidade_line())
+                lines_sa.append(
+                    f"  - Generation        : max_tokens={self.max_tokens}, temp={self.temp}, "
+                    f"output={'Step-by-step' if self.step_mode else 'Full smooth'}"
                 )
+                return "\n".join(lines_sa)
             return f"{Colors.WARNING}No Cartridge currently loaded (Base Model only).{Colors.ENDC}"
 
         c = self.cartridge
@@ -999,10 +1403,6 @@ class CartridgePlayer:
                 f"alpha={self.style_coeff}, beta={c.beta}, max_delta_ratio={c.max_delta_ratio}, "
                 f"prefill={c.clamp_prefill_mode}, mode={c.clamp_mode})"
             )
-        elif c.style_type == "repe_vector":
-            lines.append(
-                f"  - Style Steering    : repe_vector (layers {self.style_layers}, coeff={self.style_coeff})"
-            )
         else:
             lines.append("  - Style Steering    : none")
 
@@ -1027,10 +1427,6 @@ class CartridgePlayer:
             lines.append(
                 f"  - Concept Steering  : lexical_match_only ({len(c.keyword_patches)} terms @ layers "
                 f"{self.concept_layers}, coeff={self.concept_coeff})"
-            )
-        elif c.concept_mode == "global_vector" and c.global_concept_vector is not None:
-            lines.append(
-                f"  - Concept Steering  : global_vector (layers {self.concept_layers}, coeff={self.concept_coeff})"
             )
         else:
             lines.append(f"  - Concept Steering  : {c.concept_mode}")
@@ -1091,6 +1487,8 @@ class CartridgePlayer:
             lines.append("  - Synaptic Bridges  : None")
 
         lines.append(self._format_alidade_line())
+        lines.append(self._format_gearbox_line())
+        lines.append(self._format_concepts_line())
 
         lines.append(
             f"  - Generation        : max_tokens={self.max_tokens}, temp={self.temp}, "
@@ -1132,19 +1530,58 @@ class CartridgePlayer:
             if self._alidade_cfg is not None
             else (self.cartridge.alidade if self.cartridge is not None else None)
         )
+        eff_gearbox = (
+            self._gearbox_cfg
+            if self._gearbox_cfg is not None
+            else (self.cartridge.gearbox if self.cartridge is not None else None)
+        )
+        eff_concepts = (
+            self._faceted_concepts_cfg
+            if self._faceted_concepts_cfg is not None
+            else (self.cartridge.faceted_concepts if self.cartridge is not None else None)
+        )
+        eff_fade_override: Optional[GearboxFadeSchedule] = None
+        if eff_gearbox is not None and self._gearbox_fade_overridden:
+            eff_fade_override = GearboxFadeSchedule(
+                fade_start_step=self.gearbox_fade_start,
+                fade_biases=eff_gearbox.fade_schedule.fade_biases,
+            )
+        elif self.cartridge is not None:
+            eff_fade_override = self.cartridge.gearbox_fade_schedule_override
+
         if self.cartridge is None:
-            if eff_alidade is None or not self.alidade_enabled:
+            has_alidade = eff_alidade is not None and self.alidade_enabled
+            has_gearbox = eff_gearbox is not None and self.gearbox_enabled
+            has_concepts = eff_concepts is not None and self.faceted_concepts_enabled
+            if not has_alidade and not has_gearbox and not has_concepts:
                 return None
             return CartridgeRuntimeConfig(
-                name="AlidadeOnly",
-                version="2.2",
+                name=(
+                    "GearboxOnly"
+                    if has_gearbox
+                    else ("FacetedConceptsOnly" if has_concepts else "AlidadeOnly")
+                ),
+                version="2.3" if has_concepts else "2.2",
                 base_model=self.model_path if self.model_path != "in-memory-model" else "",
-                clamp_mode=eff_alidade.clamp_mode,
+                clamp_mode=(
+                    "group_b_threshold_band"
+                    if (has_gearbox or has_concepts)
+                    else eff_alidade.clamp_mode
+                ),
                 alidade=eff_alidade,
                 alidade_enabled=bool(self.alidade_enabled),
                 alidade_enable_clutch=bool(self.alidade_enable_clutch),
                 alidade_clutch_console_scale=float(self.alidade_console_scale),
                 alidade_require_chat_turn=bool(self.alidade_require_chat_turn),
+                gearbox=eff_gearbox,
+                gearbox_enabled=bool(self.gearbox_enabled),
+                gearbox_lang_override=self.gearbox_lang,
+                gearbox_fade_schedule_override=eff_fade_override,
+                gearbox_require_chat_turn=self.gearbox_require_chat_turn,
+                faceted_concepts=eff_concepts,
+                faceted_concepts_enabled=bool(self.faceted_concepts_enabled),
+                concept_stage=self.concept_stage,
+                concept_top_k_override=self.concept_top_k,
             )
 
         layer_slices_copy = {
@@ -1178,6 +1615,15 @@ class CartridgePlayer:
                 alidade_enable_clutch=bool(self.alidade_enable_clutch),
                 alidade_clutch_console_scale=float(self.alidade_console_scale),
                 alidade_require_chat_turn=bool(self.alidade_require_chat_turn),
+                gearbox=eff_gearbox,
+                gearbox_enabled=bool(self.gearbox_enabled),
+                gearbox_lang_override=self.gearbox_lang,
+                gearbox_fade_schedule_override=eff_fade_override,
+                gearbox_require_chat_turn=self.gearbox_require_chat_turn,
+                faceted_concepts=eff_concepts,
+                faceted_concepts_enabled=bool(self.faceted_concepts_enabled),
+                concept_stage=self.concept_stage,
+                concept_top_k_override=self.concept_top_k,
             )
 
         return replace(
@@ -1194,6 +1640,15 @@ class CartridgePlayer:
             alidade_enable_clutch=bool(self.alidade_enable_clutch),
             alidade_clutch_console_scale=float(self.alidade_console_scale),
             alidade_require_chat_turn=bool(self.alidade_require_chat_turn),
+            gearbox=eff_gearbox,
+            gearbox_enabled=bool(self.gearbox_enabled),
+            gearbox_lang_override=self.gearbox_lang,
+            gearbox_fade_schedule_override=eff_fade_override,
+            gearbox_require_chat_turn=self.gearbox_require_chat_turn,
+            faceted_concepts=eff_concepts,
+            faceted_concepts_enabled=bool(self.faceted_concepts_enabled),
+            concept_stage=self.concept_stage,
+            concept_top_k_override=self.concept_top_k,
         )
 
     def generate(
@@ -1322,8 +1777,64 @@ class CartridgePlayer:
             f"steps={tel.get('console_steps', 0)}"
         )
 
+    def _print_gearbox_status(self) -> None:
+        gb_cfg = self._gearbox_cfg or (self.cartridge.gearbox if self.cartridge is not None else None)
+        if gb_cfg is None:
+            print(f"{Colors.WARNING}No Gearbox v2 Turn-Local Ephemeral Clutch mounted.{Colors.ENDC}")
+            return
+        tel = self.get_last_gearbox_telemetry()
+        fade_step = (
+            self.gearbox_fade_start
+            if self._gearbox_fade_overridden
+            else gb_cfg.fade_schedule.fade_start_step
+        )
+        print(
+            f"{Colors.WARNING}Gearbox v2 ({gb_cfg.gearbox_id}, enabled={self.gearbox_enabled}, "
+            f"lang={self.gearbox_lang or 'auto'}, fade_start={fade_step}):{Colors.ENDC}"
+        )
+        print(
+            f"  - langs={gb_cfg.langs} | clutch={gb_cfg.available_gears()} | "
+            f"last_lang={tel.get('lang') or '-'} | "
+            f"gate_g={tel.get('gate_g', 0.0):.4f} | clutch_active={tel.get('clutch_active', False)} | "
+            f"kv=[{tel.get('clutch_kv_start')}:{tel.get('clutch_kv_end')}] | "
+            f"fade_steps={tel.get('fade_steps_applied', 0)} | "
+            f"decode_step={tel.get('decode_step', 0)} | "
+            f"last_bias={tel.get('last_fade_bias', 0.0)} | "
+            f"short_circuited={tel.get('short_circuited', False)} ({tel.get('short_circuit_reason', '')})"
+        )
+
+    def _print_concepts_status(self, explain: bool = False) -> None:
+        fc_cfg = self._faceted_concepts_cfg or (
+            self.cartridge.faceted_concepts if self.cartridge is not None else None
+        )
+        if fc_cfg is None:
+            print(f"{Colors.WARNING}No Slot 4 Faceted Concept Pack mounted.{Colors.ENDC}")
+            return
+        tel = self.get_last_faceted_concept_telemetry()
+        eff_top_k = self.concept_top_k if self.concept_top_k is not None else fc_cfg.top_k
+        st_str = str(self.concept_stage) if self.concept_stage is not None else "all"
+        print(
+            f"{Colors.WARNING}Faceted Concepts ({fc_cfg.pack_id}, enabled={self.faceted_concepts_enabled}, "
+            f"stage={st_str}, top_k={eff_top_k}):{Colors.ENDC}"
+        )
+        print(
+            f"  - entities={list(fc_cfg.entities.keys())} | facets={len(fc_cfg.facets)} | "
+            f"matched={tel.get('matched_entities', [])} | winners={tel.get('winning_facets', [])} | "
+            f"type_ee={tel.get('type_ee_hits', [])} | capsule_active={tel.get('capsule_active', False)} | "
+            f"kv=[{tel.get('capsule_kv_start')}:{tel.get('capsule_kv_end')}] | "
+            f"fade_steps={tel.get('fade_steps_applied', 0)} | "
+            f"short_circuited={tel.get('short_circuited', False)} ({tel.get('short_circuit_reason', '')})"
+        )
+        if explain:
+            print(
+                f"  - type_ef_scores={tel.get('type_ef_scores', {})} | "
+                f"stage_blocked={tel.get('stage_blocked_facets', [])} | "
+                f"shield={tel.get('stage_shield_applied', False)} | "
+                f"capsule_text={tel.get('capsule_text', '')!r}"
+            )
+
     def chat_loop(self) -> None:
-        """Interactive terminal REPL supporting dynamic steering controls, `/warmth`, `/amnesia`, `/bridges`, and `/alidade`."""
+        """Interactive terminal REPL supporting dynamic steering controls, `/warmth`, `/amnesia`, `/bridges`, `/alidade`, `/gearbox`, and `/concepts`."""
         ver_str = f"v{self.cartridge.version}" if self.cartridge is not None else "Base"
         print(
             f"\n{Colors.BOLD}--- Cartridge Player Ready [{self.backend.name.upper()} | {ver_str}] ---{Colors.ENDC}"
@@ -1333,6 +1844,8 @@ class CartridgePlayer:
             "/swap_style <dir>, /warmth [val|gamma <g>|auto|reset], /amnesia, "
             "/bridges [on|off|coeff <v>|add <p>|remove <id>|reset|stats|<id> on|off], "
             "/alidade [on|off|clutch on|off|scale <v>|mount <p>|unmount|stats], "
+            "/gearbox [on|off|lang <auto|zh|en|ja|fr>|fade <step|off|default>|mount <p>|unmount|stats], "
+            "/concepts [on|off|stage <n|all>|topk <k>|mount <p>|unmount|stats|explain], "
             "/info, /mode, /step, /clear, /exit"
         )
         print(
@@ -1365,9 +1878,11 @@ class CartridgePlayer:
                     self.messages.clear()
                     self.reset_warmth()
                     self.reset_bridge_state()
+                    self.backend.reset_gearbox_state()
+                    self.backend.reset_faceted_concept_state()
                     print(
                         f"{Colors.WARNING}Context and warmth cleared "
-                        f"(s_t={self.plasticity.s_t:.4f}, bridge state reset).{Colors.ENDC}"
+                        f"(s_t={self.plasticity.s_t:.4f}, bridge, gearbox & concepts state reset).{Colors.ENDC}"
                     )
                     continue
                 if cmd_lower == "/amnesia":
@@ -1479,6 +1994,131 @@ class CartridgePlayer:
                     else:
                         print(
                             "Usage: /alidade [on|off|clutch on|off|scale <v>|mount <p>|unmount|stats]"
+                        )
+                    continue
+                if cmd_lower == "/gearbox" or cmd_lower.startswith("/gearbox "):
+                    parts = user_input.split()
+                    if len(parts) == 1 or parts[1].lower() in ("stats", "status", "telemetry"):
+                        self._print_gearbox_status()
+                    elif parts[1].lower() in ("on", "off"):
+                        self.set_gearbox_enabled(parts[1].lower() == "on")
+                        print(
+                            f"{Colors.WARNING}Gearbox v2 set to "
+                            f"{'ON' if self.gearbox_enabled else 'OFF'}.{Colors.ENDC}"
+                        )
+                    elif parts[1].lower() == "lang":
+                        if len(parts) < 3:
+                            print("Usage: /gearbox lang <auto|zh|en|ja|fr>")
+                        else:
+                            try:
+                                self.set_gearbox_lang(parts[2])
+                                print(
+                                    f"{Colors.WARNING}Gearbox v2 lang set to "
+                                    f"{self.gearbox_lang or 'auto'}.{Colors.ENDC}"
+                                )
+                            except Exception as l_err:
+                                print(f"{Colors.FAIL}Invalid lang: {l_err}{Colors.ENDC}")
+                    elif parts[1].lower() == "fade":
+                        if len(parts) < 3:
+                            print("Usage: /gearbox fade <step|off|default>")
+                        else:
+                            f_arg = parts[2].lower()
+                            try:
+                                if f_arg in ("off", "none", "disable"):
+                                    self.set_gearbox_fade_start(None)
+                                    print(f"{Colors.WARNING}Gearbox v2 fade disabled (fade_start=None).{Colors.ENDC}")
+                                elif f_arg == "default":
+                                    self.reset_gearbox_fade_start()
+                                    print(f"{Colors.WARNING}Gearbox v2 fade reset to artifact default.{Colors.ENDC}")
+                                else:
+                                    self.set_gearbox_fade_start(int(f_arg))
+                                    print(
+                                        f"{Colors.WARNING}Gearbox v2 fade_start set to {self.gearbox_fade_start}.{Colors.ENDC}"
+                                    )
+                            except Exception as f_err:
+                                print(f"{Colors.FAIL}Invalid fade step: {f_err}{Colors.ENDC}")
+                    elif parts[1].lower() == "mount":
+                        if len(parts) < 3:
+                            print("Usage: /gearbox mount <path_or_dir>")
+                        else:
+                            try:
+                                mounted = self.mount_gearbox(" ".join(parts[2:]))
+                                print(
+                                    f"{Colors.GREEN}Mounted Gearbox v2 '{mounted.gearbox_id}' "
+                                    f"(langs={mounted.langs}).{Colors.ENDC}"
+                                )
+                            except Exception as gb_err:
+                                print(f"{Colors.FAIL}Failed to mount Gearbox v2: {gb_err}{Colors.ENDC}")
+                    elif parts[1].lower() == "unmount":
+                        self.unmount_gearbox()
+                        print(f"{Colors.WARNING}Gearbox v2 unmounted.{Colors.ENDC}")
+                    else:
+                        print(
+                            "Usage: /gearbox [on|off|lang <auto|zh|en|ja|fr>|fade <step|off|default>|mount <p>|unmount|stats]"
+                        )
+                    continue
+                if cmd_lower == "/concepts" or cmd_lower.startswith("/concepts "):
+                    parts = user_input.split()
+                    if len(parts) == 1 or parts[1].lower() in ("stats", "status", "telemetry"):
+                        self._print_concepts_status(explain=False)
+                    elif parts[1].lower() == "explain":
+                        self._print_concepts_status(explain=True)
+                    elif parts[1].lower() in ("on", "off"):
+                        self.set_faceted_concepts_enabled(parts[1].lower() == "on")
+                        print(
+                            f"{Colors.WARNING}Faceted Concepts set to "
+                            f"{'ON' if self.faceted_concepts_enabled else 'OFF'}.{Colors.ENDC}"
+                        )
+                    elif parts[1].lower() == "stage":
+                        if len(parts) < 3:
+                            print("Usage: /concepts stage <n|all>")
+                        else:
+                            s_arg = parts[2].lower()
+                            try:
+                                if s_arg in ("all", "none", "off"):
+                                    self.set_concept_stage(None)
+                                else:
+                                    self.set_concept_stage(int(s_arg))
+                                print(
+                                    f"{Colors.WARNING}Concept stage set to "
+                                    f"{self.concept_stage if self.concept_stage is not None else 'all'}.{Colors.ENDC}"
+                                )
+                            except Exception as s_err:
+                                print(f"{Colors.FAIL}Invalid stage: {s_err}{Colors.ENDC}")
+                    elif parts[1].lower() == "topk":
+                        if len(parts) < 3:
+                            print("Usage: /concepts topk <k|default>")
+                        else:
+                            k_arg = parts[2].lower()
+                            try:
+                                if k_arg in ("default", "auto", "none"):
+                                    self.set_concept_top_k(None)
+                                else:
+                                    self.set_concept_top_k(int(k_arg))
+                                print(
+                                    f"{Colors.WARNING}Concept top_k set to "
+                                    f"{self.concept_top_k if self.concept_top_k is not None else 'default'}.{Colors.ENDC}"
+                                )
+                            except Exception as k_err:
+                                print(f"{Colors.FAIL}Invalid topk: {k_err}{Colors.ENDC}")
+                    elif parts[1].lower() == "mount":
+                        if len(parts) < 3:
+                            print("Usage: /concepts mount <path_or_dir>")
+                        else:
+                            try:
+                                mounted = self.mount_faceted_concepts(" ".join(parts[2:]))
+                                print(
+                                    f"{Colors.GREEN}Mounted Faceted Concepts '{mounted.pack_id}' "
+                                    f"(entities={len(mounted.entities)}, facets={len(mounted.facets)}).{Colors.ENDC}"
+                                )
+                            except Exception as fc_err:
+                                print(f"{Colors.FAIL}Failed to mount Faceted Concepts: {fc_err}{Colors.ENDC}")
+                    elif parts[1].lower() == "unmount":
+                        self.unmount_faceted_concepts()
+                        print(f"{Colors.WARNING}Faceted Concepts unmounted.{Colors.ENDC}")
+                    else:
+                        print(
+                            "Usage: /concepts [on|off|stage <n|all>|topk <k>|mount <p>|unmount|stats|explain]"
                         )
                     continue
                 if cmd_lower == "/warmth" or cmd_lower.startswith("/warmth "):
@@ -1629,26 +2269,18 @@ class CartridgePlayer:
                 clean_response = resp.strip("\r\n")
                 print("\r" + " " * 72 + "\r", end="")
 
-                is_legacy_v1_repe = (
-                    self.cartridge is not None and not self.is_v2_cartridge()
-                )
-
-                if not self.step_mode and not is_legacy_v1_repe:
+                if not self.step_mode:
                     accepted_text = clean_response
                     print(f"{Colors.GREEN}AI > {accepted_text}{Colors.ENDC}")
                 else:
                     lines = clean_response.split("\n")
-                    prev_line: Optional[str] = None
                     accepted_lines: List[str] = []
                     non_empty_lines = [ln.strip() for ln in lines if ln.strip()]
                     for i, line_clean in enumerate(non_empty_lines):
-                        if is_legacy_v1_repe and line_clean == prev_line:
-                            break
                         print(f"{Colors.GREEN}AI > {line_clean}{Colors.ENDC}")
                         accepted_lines.append(line_clean)
-                        prev_line = line_clean
 
-                        if self.step_mode and i < len(non_empty_lines) - 1:
+                        if i < len(non_empty_lines) - 1:
                             cont = input(
                                 f"{Colors.CYAN}(Press Enter for next line, or type anything to stop){Colors.ENDC}"
                             )
@@ -1668,10 +2300,6 @@ class CartridgePlayer:
             except Exception as e:
                 print(f"\n{Colors.FAIL}Error: {e}{Colors.ENDC}")
                 self.remove_hooks()
-
-
-# Backward-compatibility alias for legacy v1 MLX scripts
-MLXCartridgePlayer = CartridgePlayer
 
 
 def build_arg_parser(default_backend: str = "auto") -> argparse.ArgumentParser:
@@ -1769,6 +2397,53 @@ def build_arg_parser(default_backend: str = "auto") -> argparse.ArgumentParser:
         help="Residual console scale when L0 Alidade clutch is active (default: 0.0)",
     )
     parser.add_argument(
+        "--gearbox",
+        type=str,
+        default=None,
+        help="Path to Gearbox v2 Turn-Local Ephemeral Clutch .safetensors file or directory",
+    )
+    parser.add_argument(
+        "--no_gearbox",
+        action="store_true",
+        help="Disable Gearbox v2 Turn-Local Ephemeral Clutch even if mounted or in manifest",
+    )
+    parser.add_argument(
+        "--gearbox_lang",
+        type=str,
+        choices=["zh", "en", "ja", "fr"],
+        default=None,
+        help="Override Gearbox v2 deterministic language router",
+    )
+    parser.add_argument(
+        "--gearbox_fade_start",
+        type=int,
+        default=None,
+        help="Override decode step at which Gearbox v2 additive mask fade starts (use -1 for no fade)",
+    )
+    parser.add_argument(
+        "--faceted_concepts",
+        type=str,
+        default=None,
+        help="Path to Slot 4 Faceted Concept Pack .safetensors file or directory",
+    )
+    parser.add_argument(
+        "--concept_stage",
+        type=int,
+        default=None,
+        help="Timeline stage lock (int >= 1) for Slot 4 Faceted Concepts",
+    )
+    parser.add_argument(
+        "--concept_top_k",
+        type=int,
+        default=None,
+        help="Override Slot 4 Faceted Concepts winning facet top_k (int >= 1)",
+    )
+    parser.add_argument(
+        "--no_faceted_concepts",
+        action="store_true",
+        help="Disable Slot 4 Faceted Concepts even if mounted or in manifest",
+    )
+    parser.add_argument(
         "--instruct",
         type=str,
         choices=["true", "false", "auto"],
@@ -1786,7 +2461,7 @@ def build_arg_parser(default_backend: str = "auto") -> argparse.ArgumentParser:
         "--style_coeff",
         type=float,
         default=None,
-        help="Override style coefficient / alpha (defaults to cartridge manifest: 1.0 for v2, 0.5 for v1)",
+        help="Override style coefficient / alpha (defaults to cartridge manifest, typically 1.0)",
     )
     parser.add_argument(
         "--concept_coeff",
@@ -1829,6 +2504,12 @@ def build_arg_parser(default_backend: str = "auto") -> argparse.ArgumentParser:
         default=0.7,
         help="Sampling temperature (default: 0.7; use 0.0 for greedy)",
     )
+    parser.add_argument(
+        "--config",
+        type=str,
+        default="pipeline/config.yaml",
+        help="Path to pipeline YAML config for chassis defaults (default: pipeline/config.yaml)",
+    )
     return parser
 
 
@@ -1839,8 +2520,14 @@ def main(
     parser = build_arg_parser(default_backend=default_backend)
     args = parser.parse_args(argv)
 
-    if not args.cartridge and not args.bridge and not args.alidade:
-        parser.error("Provide --cartridge, --bridge, and/or --alidade.")
+    if (
+        not args.cartridge
+        and not args.bridge
+        and not args.alidade
+        and not args.gearbox
+        and not args.faceted_concepts
+    ):
+        parser.error("Provide --cartridge, --bridge, --alidade, --gearbox, and/or --faceted_concepts.")
 
     try:
         player = CartridgePlayer(
@@ -1869,6 +2556,15 @@ def main(
             no_alidade=args.no_alidade,
             alidade_no_clutch=args.alidade_no_clutch,
             alidade_console_scale=args.alidade_console_scale,
+            gearbox_path=args.gearbox,
+            no_gearbox=args.no_gearbox,
+            gearbox_lang=args.gearbox_lang,
+            gearbox_fade_start=args.gearbox_fade_start,
+            faceted_concepts_path=args.faceted_concepts,
+            no_faceted_concepts=args.no_faceted_concepts,
+            concept_stage=args.concept_stage,
+            concept_top_k=args.concept_top_k,
+            config_path=args.config,
         )
     except ValueError as err:
         print(f"{Colors.FAIL}✘ {err}{Colors.ENDC}")
@@ -1881,7 +2577,6 @@ __all__ = [
     "CHAT_TEMPLATES",
     "CartridgePlayer",
     "Colors",
-    "MLXCartridgePlayer",
     "build_arg_parser",
     "find_model_from_cache",
     "infer_model_path_from_cartridge",

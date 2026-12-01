@@ -34,18 +34,27 @@ from pipeline.backends.base import (
     AlidadeRuntimeConfig,
     CartridgeBackend,
     CartridgeRuntimeConfig,
+    GearboxFadeSchedule,
+    GearboxRuntimeConfig,
     LayerActivationItem,
     LayerSaeSlice,
     SynapticBridgeItem,
+    _make_faceted_concept_route_dict,
     compute_alidade_opening_weight,
     compute_alidade_prefix_layout,
     default_alidade_telemetry,
+    default_faceted_concept_telemetry,
+    default_gearbox_telemetry,
     extract_latest_user_probe_ids,
+    finalize_faceted_concept_route,
+    finalize_gearbox_probe_route,
     get_embed_tokens,
     get_special_token_ids,
     get_transformer_layers,
     has_chat_turn_marker,
     match_lexical_concept_vector,
+    prepare_faceted_concept_probe_context,
+    prepare_gearbox_probe_context,
     resolve_alidade_runtime_flags,
     resolve_chat_role_token_ids,
     resolve_model_path,
@@ -136,6 +145,11 @@ class _MLXPreparedBridge:
     C_W_dec_neg_T: Optional[Any] = None
     C_theta_neg: Optional[Any] = None
     C_band_width_neg: Optional[Any] = None
+    direct_anchor_k: int = 0
+    has_direct_anchor: bool = False
+    direct_gate_min: float = 0.50
+    direct_floor_scale: float = 0.75
+    C_direct_anchor_mask: Optional[Any] = None
 
 
 @dataclass
@@ -167,7 +181,6 @@ class _MLXPreparedAlidadeConsole:
 class _MLXHookState:
     style_type: str
     style_coeff: float
-    style_vec: Optional[Any] = None
 
     # v2.0 legacy SAE Soft Clamping arrays (float32 mx.array)
     W_enc_slice_T: Optional[Any] = None  # [d_model, M]
@@ -203,6 +216,8 @@ class _MLXHookState:
 
     # v2.2 Slot 5 Bridges (per_turn_stateless)
     bridge_skip_prefix_positions: int = 2
+    bridge_marginal_max_delta_ratio: float = 0.0
+    bridge_combined_max_delta_ratio: float = 0.38
     current_bridge_probe_mask: Optional[Any] = None
     bridge_pending_all: Dict[int, Any] = field(default_factory=dict)
     bridge_ctx_all: Dict[int, Any] = field(default_factory=dict)
@@ -228,6 +243,48 @@ class _MLXHookState:
     alidade_long_prefill_decode_only: bool = False
     explicit_max_delta_ratio_layers: Set[int] = field(default_factory=set)
     alidade_telemetry: Dict[str, Any] = field(default_factory=lambda: default_alidade_telemetry(False))
+
+    # Gearbox v2 Turn-Local Ephemeral Clutch
+    gearbox_active: bool = False
+    gearbox_clutch_active: bool = False
+    gearbox_p_soft: Optional[Any] = None  # [K_soft, d_model] float32
+    gearbox_clutch_kv_start: int = 0
+    gearbox_clutch_kv_end: int = 0
+    gearbox_fade_schedule: GearboxFadeSchedule = field(default_factory=GearboxFadeSchedule)
+    gearbox_seen_tokens: int = 0
+    gearbox_injected: bool = False
+    gearbox_decode_step: int = 0
+    gearbox_step_audit: List[Dict[str, Any]] = field(default_factory=list)
+    gearbox_telemetry: Dict[str, Any] = field(default_factory=lambda: default_gearbox_telemetry(False))
+
+    # Cartridge v2.3 Slot 4: Compound Concept Prism Micro-Capsule & Shared Ephemeral Span
+    concepts_active: bool = False
+    capsule_active: bool = False
+    capsule_kv_start: int = 0
+    capsule_kv_end: int = 0
+    ephemeral_active: bool = False
+    ephemeral_track_tokens: bool = False
+    ephemeral_seen_tokens: int = 0
+    ephemeral_kv_start: int = 0
+    ephemeral_kv_end: int = 0
+    ephemeral_fade_schedule: GearboxFadeSchedule = field(default_factory=GearboxFadeSchedule)
+    ephemeral_injected: bool = False
+    ephemeral_decode_step: int = 0
+    faceted_concept_telemetry: Dict[str, Any] = field(
+        default_factory=lambda: default_faceted_concept_telemetry(False)
+    )
+
+
+def _snapshot_faceted_concept_telemetry(state: Optional[_MLXHookState]) -> Dict[str, Any]:
+    if state is None:
+        return default_faceted_concept_telemetry(False)
+    return copy.deepcopy(state.faceted_concept_telemetry)
+
+
+def _snapshot_gearbox_telemetry(state: Optional[_MLXHookState]) -> Dict[str, Any]:
+    if state is None:
+        return default_gearbox_telemetry(False)
+    return copy.deepcopy(state.gearbox_telemetry)
 
 
 def _snapshot_alidade_telemetry(state: Optional[_MLXHookState]) -> Dict[str, Any]:
@@ -283,7 +340,7 @@ def _inspect_mlx_model_4bit(model: Any) -> Optional[str]:
 
 
 class MLXBackend(CartridgeBackend):
-    """Apple Metal MLX runtime backend implementing v1 RepE, v2.0 Soft Clamping, v2.1 Sensitized Threshold-Band Clamping, and v2.2 Synaptic Bridges."""
+    """Apple Metal MLX runtime backend implementing v2.0 Soft Clamping, v2.1 Sensitized Threshold-Band Clamping, and v2.2 Synaptic Bridges."""
 
     name: str = "mlx"
 
@@ -297,6 +354,10 @@ class MLXBackend(CartridgeBackend):
         self._last_bridge_telemetry: Dict[str, Dict[str, Any]] = {}
         self._last_alidade_telemetry: Dict[str, Any] = default_alidade_telemetry(False)
         self._last_probe_alidade_meta: Optional[Dict[str, Any]] = None
+        self._last_gearbox_telemetry: Dict[str, Any] = default_gearbox_telemetry(False)
+        self._last_probe_gearbox_meta: Optional[Dict[str, Any]] = None
+        self._last_faceted_concept_telemetry: Dict[str, Any] = default_faceted_concept_telemetry(False)
+        self._last_probe_concepts_meta: Optional[Dict[str, Any]] = None
 
     def reset_bridge_state(self) -> None:
         if self._active_state is not None:
@@ -338,6 +399,286 @@ class MLXBackend(CartridgeBackend):
         if self._active_state is not None:
             return _snapshot_alidade_telemetry(self._active_state)
         return copy.deepcopy(self._last_alidade_telemetry)
+
+    def reset_gearbox_state(self) -> None:
+        self._last_probe_gearbox_meta = None
+        if self._active_state is not None:
+            self._active_state.gearbox_seen_tokens = 0
+            self._active_state.gearbox_injected = False
+            self._active_state.gearbox_decode_step = 0
+            self._active_state.gearbox_step_audit.clear()
+            self._active_state.gearbox_telemetry = default_gearbox_telemetry(
+                enabled=self._active_state.gearbox_active
+            )
+            if not self._active_state.capsule_active:
+                self._active_state.ephemeral_injected = False
+                self._active_state.ephemeral_decode_step = 0
+        else:
+            self._last_gearbox_telemetry = default_gearbox_telemetry(False)
+
+    def get_last_gearbox_telemetry(self) -> Dict[str, Any]:
+        if self._active_state is not None:
+            return _snapshot_gearbox_telemetry(self._active_state)
+        return copy.deepcopy(self._last_gearbox_telemetry)
+
+    def reset_faceted_concept_state(self) -> None:
+        self._last_probe_concepts_meta = None
+        if self._active_state is not None:
+            self._active_state.capsule_active = False
+            self._active_state.capsule_kv_start = 0
+            self._active_state.capsule_kv_end = 0
+            self._active_state.ephemeral_injected = False
+            self._active_state.ephemeral_decode_step = 0
+            self._active_state.faceted_concept_telemetry = default_faceted_concept_telemetry(
+                enabled=self._active_state.concepts_active
+            )
+        else:
+            self._last_faceted_concept_telemetry = default_faceted_concept_telemetry(False)
+
+    def get_last_faceted_concept_telemetry(self) -> Dict[str, Any]:
+        if self._active_state is not None:
+            return _snapshot_faceted_concept_telemetry(self._active_state)
+        return copy.deepcopy(self._last_faceted_concept_telemetry)
+
+    def _capture_layers_partial_pass(
+        self,
+        model: Any,
+        probe_ids: Sequence[int],
+        needed_layers: Sequence[int],
+    ) -> Dict[int, np.ndarray]:
+        import mlx.core as mx
+
+        req = sorted({int(l) for l in needed_layers})
+        if not req:
+            return {}
+        layers = get_transformer_layers(model)
+        num_layers = len(layers)
+        for l_idx in req:
+            if not (0 <= l_idx < num_layers):
+                raise ValueError(
+                    f"Probe layer={l_idx} out of bounds for model with {num_layers} layers."
+                )
+
+        max_layer = req[-1]
+        req_set = set(req)
+        inst_to_layer = {id(layers[l_idx]): l_idx for l_idx in range(max_layer + 1) if l_idx in req_set or l_idx == max_layer}
+        prev_calls: Dict[type, Any] = {}
+        orig_calls: Dict[type, Any] = {}
+        for l_idx in range(max_layer + 1):
+            cls = type(layers[l_idx])
+            if cls not in prev_calls:
+                prev_calls[cls] = cls.__call__
+                orig_calls[cls] = getattr(cls, "_original_call", prev_calls[cls])
+
+        captured: Dict[int, np.ndarray] = {}
+
+        def _make_probe_call(cls_orig: Any) -> Any:
+            def probe_call(layer_self: Any, x: Any, *args: Any, **kwargs: Any) -> Any:
+                out = cls_orig(layer_self, x, *args, **kwargs)
+                l_idx = inst_to_layer.get(id(layer_self))
+                if l_idx is not None:
+                    if l_idx in req_set:
+                        h = out[0] if isinstance(out, tuple) else out
+                        h_f32 = h.astype(mx.float32)
+                        mx.eval(h_f32)
+                        captured[l_idx] = np.array(h_f32, dtype=np.float32)
+                    if l_idx == max_layer:
+                        raise AlidadeProbeStop()
+                return out
+
+            return probe_call
+
+        input_ids = mx.array([[int(t) for t in probe_ids]], dtype=mx.int32)
+        for cls, orig_fn in orig_calls.items():
+            cls.__call__ = _make_probe_call(orig_fn)
+        try:
+            try:
+                _ = model(input_ids)
+            except AlidadeProbeStop:
+                pass
+        finally:
+            for cls, prev_fn in prev_calls.items():
+                cls.__call__ = prev_fn
+
+        missing = [l_idx for l_idx in req if l_idx not in captured]
+        if missing:
+            raise RuntimeError(f"Probe layers {missing} were not executed during partial forward pass.")
+        return captured
+
+    def _probe_turn_local_gates(
+        self,
+        model: Any,
+        tokenizer: Optional[Any],
+        token_ids: Sequence[int],
+        config: CartridgeRuntimeConfig,
+        *,
+        prompt_text: Optional[str] = None,
+        preprobed_gearbox: Optional[Dict[str, Any]] = None,
+        preprobed_concepts: Optional[Dict[str, Any]] = None,
+        probe_gearbox: bool = True,
+        probe_concepts: bool = True,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        gb_route = preprobed_gearbox
+        gb_ctx: Optional[Dict[str, Any]] = None
+        if probe_gearbox and gb_route is None and config.gearbox is not None and config.gearbox_enabled:
+            gb_ctx, gb_short = prepare_gearbox_probe_context(
+                tokenizer, token_ids, config, prompt_text=prompt_text
+            )
+            if gb_ctx is None:
+                gb_route = gb_short
+
+        fc_route = preprobed_concepts
+        fc_ctx: Optional[Dict[str, Any]] = None
+        if (
+            probe_concepts
+            and fc_route is None
+            and config.faceted_concepts is not None
+            and config.faceted_concepts_enabled
+        ):
+            fc_ctx, fc_short = prepare_faceted_concept_probe_context(
+                tokenizer, token_ids, config, prompt_text=prompt_text
+            )
+            if fc_ctx is None:
+                fc_route = fc_short
+
+        if gb_ctx is not None and fc_ctx is not None:
+            if gb_ctx["probe_ids"] == fc_ctx["probe_ids"]:
+                needed = sorted(
+                    {int(gb_ctx["track"].dial_layer)} | {int(l) for l in fc_ctx["required_layers"]}
+                )
+                hidden_map = self._capture_layers_partial_pass(model, gb_ctx["probe_ids"], needed)
+                gb_route = finalize_gearbox_probe_route(
+                    gb_ctx, hidden_map[int(gb_ctx["track"].dial_layer)], config
+                )
+                fc_route = finalize_faceted_concept_route(
+                    fc_ctx, hidden_map, config, tokenizer=tokenizer
+                )
+            else:
+                gb_hidden = self._capture_layers_partial_pass(
+                    model, gb_ctx["probe_ids"], [int(gb_ctx["track"].dial_layer)]
+                )
+                gb_route = finalize_gearbox_probe_route(
+                    gb_ctx, gb_hidden[int(gb_ctx["track"].dial_layer)], config
+                )
+                fc_hidden = self._capture_layers_partial_pass(
+                    model, fc_ctx["probe_ids"], fc_ctx["required_layers"]
+                )
+                fc_route = finalize_faceted_concept_route(
+                    fc_ctx, fc_hidden, config, tokenizer=tokenizer
+                )
+        elif gb_ctx is not None:
+            gb_hidden = self._capture_layers_partial_pass(
+                model, gb_ctx["probe_ids"], [int(gb_ctx["track"].dial_layer)]
+            )
+            gb_route = finalize_gearbox_probe_route(
+                gb_ctx, gb_hidden[int(gb_ctx["track"].dial_layer)], config
+            )
+        elif fc_ctx is not None:
+            fc_hidden = self._capture_layers_partial_pass(
+                model, fc_ctx["probe_ids"], fc_ctx["required_layers"]
+            )
+            fc_route = finalize_faceted_concept_route(
+                fc_ctx, fc_hidden, config, tokenizer=tokenizer
+            )
+
+        if probe_gearbox and gb_route is not None:
+            self._last_probe_gearbox_meta = copy.deepcopy(gb_route)
+            self._last_gearbox_telemetry = copy.deepcopy(gb_route["telemetry"])
+        if probe_concepts and fc_route is not None:
+            self._last_probe_concepts_meta = copy.deepcopy(fc_route)
+            self._last_faceted_concept_telemetry = copy.deepcopy(fc_route["telemetry"])
+        return gb_route, fc_route
+
+    def probe_faceted_concepts(
+        self,
+        model: Any,
+        tokenizer: Optional[Any],
+        token_ids: Sequence[int],
+        config: CartridgeRuntimeConfig,
+        *,
+        prompt_text: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        _, fc_route = self._probe_turn_local_gates(
+            model,
+            tokenizer,
+            token_ids,
+            config,
+            prompt_text=prompt_text,
+            probe_gearbox=False,
+            probe_concepts=True,
+        )
+        if fc_route is None:
+            fc_route = _make_faceted_concept_route_dict(
+                enabled=bool(config.faceted_concepts is not None and config.faceted_concepts_enabled),
+                short_circuited=True,
+                short_circuit_reason="concepts_disabled",
+            )
+            self._last_probe_concepts_meta = copy.deepcopy(fc_route)
+            self._last_faceted_concept_telemetry = copy.deepcopy(fc_route["telemetry"])
+        return fc_route
+
+    def probe_gearbox_gate(
+        self,
+        model: Any,
+        tokenizer: Optional[Any],
+        token_ids: Sequence[int],
+        config: CartridgeRuntimeConfig,
+        *,
+        prompt_text: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        probe_ctx, short_route = prepare_gearbox_probe_context(
+            tokenizer, token_ids, config, prompt_text=prompt_text
+        )
+        if probe_ctx is None:
+            self._last_probe_gearbox_meta = copy.deepcopy(short_route)
+            self._last_gearbox_telemetry = copy.deepcopy(short_route["telemetry"])
+            return short_route
+
+        import mlx.core as mx
+
+        track = probe_ctx["track"]
+        layers = get_transformer_layers(model)
+        num_layers = len(layers)
+        if not (0 <= track.dial_layer < num_layers):
+            raise ValueError(
+                f"Gearbox dial_layer={track.dial_layer} out of bounds for model with {num_layers} layers."
+            )
+
+        target_inst = layers[track.dial_layer]
+        LayerType = type(target_inst)
+        prev_call = LayerType.__call__
+        orig_call = getattr(LayerType, "_original_call", prev_call)
+        captured: List[np.ndarray] = []
+
+        def probe_call(layer_self: Any, x: Any, *args: Any, **kwargs: Any) -> Any:
+            out = orig_call(layer_self, x, *args, **kwargs)
+            if layer_self is target_inst:
+                h = out[0] if isinstance(out, tuple) else out
+                h_f32 = h.astype(mx.float32)
+                mx.eval(h_f32)
+                captured.append(np.array(h_f32, dtype=np.float32))
+                raise AlidadeProbeStop()
+            return out
+
+        input_ids = mx.array([probe_ctx["probe_ids"]], dtype=mx.int32)
+        LayerType.__call__ = probe_call
+        try:
+            try:
+                _ = model(input_ids)
+            except AlidadeProbeStop:
+                pass
+        finally:
+            LayerType.__call__ = prev_call
+
+        if not captured:
+            raise RuntimeError(
+                f"Gearbox dial_layer={track.dial_layer} was not executed during probe pass."
+            )
+
+        route = finalize_gearbox_probe_route(probe_ctx, captured[0], config)
+        self._last_probe_gearbox_meta = copy.deepcopy(route)
+        self._last_gearbox_telemetry = copy.deepcopy(route["telemetry"])
+        return route
 
     def probe_alidade_gate(
         self,
@@ -511,14 +852,28 @@ class MLXBackend(CartridgeBackend):
         bridge_coeff: Optional[float] = None,
         special_token_ids: Optional[Iterable[int]] = None,
         preprobed_alidade_gate: Optional[float] = None,
+        preprobed_gearbox: Optional[Dict[str, Any]] = None,
+        preprobed_concepts: Optional[Dict[str, Any]] = None,
     ) -> None:
         import mlx.core as mx
 
         probe_meta = self._last_probe_alidade_meta
         self._last_probe_alidade_meta = None
+        gb_route = (
+            preprobed_gearbox
+            if preprobed_gearbox is not None
+            else self._last_probe_gearbox_meta
+        )
+        self._last_probe_gearbox_meta = None
+        fc_route = (
+            preprobed_concepts
+            if preprobed_concepts is not None
+            else self._last_probe_concepts_meta
+        )
+        self._last_probe_concepts_meta = None
         self.remove_hooks(model)
 
-        # Validate clamp_mode, bridge state_mode, and 4-bit prohibition for v2.1/v2.2 cartridges
+        # Validate clamp_mode, bridge state_mode, and 4-bit prohibition for v2.1/v2.2/v2.3 cartridges
         validate_clamp_mode(config.clamp_mode, allow_legacy_v2_0=True)
         state_mode = str(config.bridges_state_mode or "per_turn_stateless").strip().lower()
         if state_mode not in LEGAL_BRIDGE_STATE_MODES:
@@ -527,13 +882,21 @@ class MLXBackend(CartridgeBackend):
                 f"Phase 1 strictly requires one of {LEGAL_BRIDGE_STATE_MODES}."
             )
 
+        gearbox_cfg = config.gearbox
+        gearbox_active = bool(gearbox_cfg is not None and config.gearbox_enabled)
+        concepts_cfg = config.faceted_concepts
+        concepts_active = bool(concepts_cfg is not None and config.faceted_concepts_enabled)
         alidade_cfg = config.alidade
-        alidade_active = bool(alidade_cfg is not None and config.alidade_enabled)
+        alidade_active = bool(
+            alidade_cfg is not None and config.alidade_enabled and not gearbox_active
+        )
 
         is_v2_1 = (
             bool(config.layer_slices)
             or bool(config.bridges)
             or alidade_active
+            or gearbox_active
+            or concepts_active
             or (config.clamp_mode in LEGAL_V2_1_CLAMP_MODES)
         )
         if is_v2_1:
@@ -616,9 +979,7 @@ class MLXBackend(CartridgeBackend):
 
         # Resolve active concept vector
         active_concept_mx = None
-        if config.concept_mode == "global_vector" and config.global_concept_vector is not None:
-            active_concept_mx = mx.array(config.global_concept_vector, dtype=mx.float32)
-        elif config.concept_mode == "lexical_match_only" and config.keyword_patches:
+        if config.concept_mode == "lexical_match_only" and config.keyword_patches:
             if prompt_text is not None:
                 matched_np = match_lexical_concept_vector(prompt_text, config.keyword_patches)
                 if matched_np is not None:
@@ -641,24 +1002,20 @@ class MLXBackend(CartridgeBackend):
             is_first_pass=True,
             special_ids_mx=special_ids_mx,
             bridge_skip_prefix_positions=bridge_skip_prefix,
+            bridge_marginal_max_delta_ratio=float(config.bridge_marginal_max_delta_ratio),
+            bridge_combined_max_delta_ratio=float(config.bridge_combined_max_delta_ratio),
         )
 
-        if not is_v2_1:
-            if config.style_type == "repe_vector" and config.style_vector is not None:
-                state.style_vec = mx.array(config.style_vector, dtype=mx.float32)
-            elif config.style_type == "sae_soft_clamp" and config.W_enc_slice is not None:
-                state.W_enc_slice_T = mx.array(
-                    np.ascontiguousarray(config.W_enc_slice.T), dtype=mx.float32
-                )
-                state.W_dec_slice_T = mx.array(
-                    np.ascontiguousarray(config.W_dec_slice.T), dtype=mx.float32
-                )
-                state.b_enc_slice = mx.array(config.b_enc_slice, dtype=mx.float32)
-                state.theta_slice = mx.array(config.theta_slice, dtype=mx.float32)
-                state.target_levels = mx.array(config.target_levels, dtype=mx.float32)
-        else:
-            if config.style_type == "repe_vector" and config.style_vector is not None:
-                state.style_vec = mx.array(config.style_vector, dtype=mx.float32)
+        if not is_v2_1 and config.style_type == "sae_soft_clamp" and config.W_enc_slice is not None:
+            state.W_enc_slice_T = mx.array(
+                np.ascontiguousarray(config.W_enc_slice.T), dtype=mx.float32
+            )
+            state.W_dec_slice_T = mx.array(
+                np.ascontiguousarray(config.W_dec_slice.T), dtype=mx.float32
+            )
+            state.b_enc_slice = mx.array(config.b_enc_slice, dtype=mx.float32)
+            state.theta_slice = mx.array(config.theta_slice, dtype=mx.float32)
+            state.target_levels = mx.array(config.target_levels, dtype=mx.float32)
 
         if config.logic_prompt is not None and l_coeff > 0.0:
             state.logic_prompt_scaled = (
@@ -837,6 +1194,14 @@ class MLXBackend(CartridgeBackend):
                 eff_a_pos = float(b_coeff) * float(b.alpha_pos)
                 eff_a_neg = float(b_coeff) * float(b.alpha_neg)
                 has_neg = b.num_neg > 0 and eff_a_neg > 0.0
+                m_pos = int(b.C_pos_indices.shape[0])
+                eff_anchor_k = min(int(b.direct_anchor_k), m_pos)
+                has_anchor = eff_anchor_k > 0 and float(b.direct_floor_scale) > 0.0
+                anchor_mask_mx = None
+                if has_anchor:
+                    anchor_mask_np = np.zeros((m_pos,), dtype=np.float32)
+                    anchor_mask_np[:eff_anchor_k] = 1.0
+                    anchor_mask_mx = mx.array(anchor_mask_np, dtype=mx.float32)
                 pb = _MLXPreparedBridge(
                     bridge_id=b.bridge_id,
                     src_layer=b.src_layer,
@@ -872,6 +1237,11 @@ class MLXBackend(CartridgeBackend):
                     C_band_width_pos=mx.array(b.C_band_width_pos, dtype=mx.float32),
                     C_target_levels_pos=mx.array(b.C_target_levels_pos, dtype=mx.float32),
                     has_neg=has_neg,
+                    direct_anchor_k=eff_anchor_k,
+                    has_direct_anchor=has_anchor,
+                    direct_gate_min=float(b.direct_gate_min),
+                    direct_floor_scale=float(b.direct_floor_scale),
+                    C_direct_anchor_mask=anchor_mask_mx,
                 )
                 if has_neg:
                     pb.C_W_enc_neg_T = mx.array(
@@ -979,6 +1349,132 @@ class MLXBackend(CartridgeBackend):
                     band_width_neg=mx.array(cs.band_width_neg, dtype=mx.float32) if has_neg_c else None,
                 )
 
+        # Configure Gearbox v2 + Slot 4 Faceted Concept Turn-Local Ephemeral Slot
+        num_logic = (
+            int(state.logic_prompt_scaled.shape[0])
+            if state.logic_prompt_scaled is not None
+            else 0
+        )
+        num_alidade_clutch = 0
+        if gearbox_active and gearbox_cfg is not None:
+            eff_fade = (
+                config.gearbox_fade_schedule_override
+                if config.gearbox_fade_schedule_override is not None
+                else gearbox_cfg.fade_schedule
+            )
+            state.gearbox_active = True
+            state.gearbox_fade_schedule = eff_fade
+            if isinstance(gb_route, dict) and gb_route.get("telemetry"):
+                gb_tel = copy.deepcopy(gb_route["telemetry"])
+            else:
+                gb_tel = default_gearbox_telemetry(enabled=True)
+            gb_tel["enabled"] = True
+            gb_tel["fade_start_step"] = eff_fade.fade_start_step
+
+            if (
+                isinstance(gb_route, dict)
+                and bool(gb_route.get("clutch_active"))
+                and gb_route.get("target_split_idx") is not None
+            ):
+                eff_lang = str(gb_route.get("lang", "")).strip().lower()
+                gear_entry = gearbox_cfg.resolve_gear(eff_lang)
+                kv_start = num_logic + int(gb_route["target_split_idx"])
+                kv_end = kv_start + int(gear_entry.k_soft)
+                state.gearbox_clutch_active = True
+                state.gearbox_p_soft = mx.array(gear_entry.p_soft, dtype=mx.float32)
+                state.gearbox_clutch_kv_start = kv_start
+                state.gearbox_clutch_kv_end = kv_end
+                gb_tel["clutch_active"] = True
+                gb_tel["clutch_kv_start"] = kv_start
+                gb_tel["clutch_kv_end"] = kv_end
+            else:
+                state.gearbox_clutch_active = False
+            state.gearbox_telemetry = gb_tel
+            alidade_flags = resolve_alidade_runtime_flags(
+                CartridgeRuntimeConfig(), None
+            )
+        else:
+            state.gearbox_active = False
+            state.gearbox_clutch_active = False
+            state.gearbox_telemetry = default_gearbox_telemetry(enabled=False)
+            if bool(alidade_flags["clutch_active"]) and alidade_clutch_p_soft is not None:
+                num_alidade_clutch = int(alidade_clutch_p_soft.shape[0])
+
+        num_soft_prefix = num_alidade_clutch + num_logic
+        state.concepts_active = concepts_active
+        if concepts_active and concepts_cfg is not None:
+            concept_fade = GearboxFadeSchedule(
+                fade_start_step=concepts_cfg.fade_start_step,
+                fade_biases=concepts_cfg.fade_biases,
+            )
+            if isinstance(fc_route, dict) and fc_route.get("telemetry"):
+                fc_tel = copy.deepcopy(fc_route["telemetry"])
+            else:
+                fc_tel = default_faceted_concept_telemetry(enabled=True)
+            fc_tel["enabled"] = True
+            fc_tel["fade_start_step"] = concept_fade.fade_start_step
+            k_cap = int(fc_route.get("k_cap", 0)) if isinstance(fc_route, dict) else 0
+            cap_split = (
+                fc_route.get("target_split_idx") if isinstance(fc_route, dict) else None
+            )
+            if (
+                isinstance(fc_route, dict)
+                and bool(fc_route.get("capsule_active"))
+                and cap_split is not None
+                and k_cap > 0
+            ):
+                k_gb_offset = (
+                    state.gearbox_clutch_kv_end - state.gearbox_clutch_kv_start
+                    if state.gearbox_clutch_active
+                    else 0
+                )
+                cap_kv_s = num_soft_prefix + int(cap_split) + k_gb_offset
+                cap_kv_e = cap_kv_s + k_cap
+                state.capsule_active = True
+                state.capsule_kv_start = cap_kv_s
+                state.capsule_kv_end = cap_kv_e
+                fc_tel["capsule_active"] = True
+                fc_tel["capsule_kv_start"] = cap_kv_s
+                fc_tel["capsule_kv_end"] = cap_kv_e
+            else:
+                state.capsule_active = False
+            state.faceted_concept_telemetry = fc_tel
+        else:
+            concept_fade = GearboxFadeSchedule()
+            state.capsule_active = False
+            state.faceted_concept_telemetry = default_faceted_concept_telemetry(enabled=False)
+
+        # Unify Turn-Local Ephemeral Span [Gearbox p_soft, Capsule Tokens]
+        if state.gearbox_clutch_active and state.capsule_active:
+            state.ephemeral_active = True
+            state.ephemeral_kv_start = state.gearbox_clutch_kv_start
+            state.ephemeral_kv_end = state.capsule_kv_end
+            gb_fs = state.gearbox_fade_schedule.fade_start_step
+            cp_fs = concept_fade.fade_start_step
+            if gb_fs is not None and cp_fs is not None:
+                eff_fs = min(gb_fs, cp_fs)
+            else:
+                eff_fs = gb_fs if gb_fs is not None else cp_fs
+            state.ephemeral_fade_schedule = GearboxFadeSchedule(
+                fade_start_step=eff_fs,
+                fade_biases=state.gearbox_fade_schedule.fade_biases,
+            )
+        elif state.gearbox_clutch_active:
+            state.ephemeral_active = True
+            state.ephemeral_kv_start = state.gearbox_clutch_kv_start
+            state.ephemeral_kv_end = state.gearbox_clutch_kv_end
+            state.ephemeral_fade_schedule = state.gearbox_fade_schedule
+        elif state.capsule_active:
+            state.ephemeral_active = True
+            state.ephemeral_kv_start = state.capsule_kv_start
+            state.ephemeral_kv_end = state.capsule_kv_end
+            state.ephemeral_fade_schedule = concept_fade
+        else:
+            state.ephemeral_active = False
+            state.ephemeral_kv_start = 0
+            state.ephemeral_kv_end = 0
+        state.ephemeral_track_tokens = bool(state.gearbox_active or state.ephemeral_active)
+
         state.alidade_active = alidade_active
         state.alidade_cfg = alidade_cfg
         state.alidade_require_chat_turn = bool(config.alidade_require_chat_turn)
@@ -1060,6 +1556,9 @@ class MLXBackend(CartridgeBackend):
             num_logic = int(lp.shape[0]) if lp is not None else 0
             num_total_soft = num_clutch + num_logic
 
+            chunk_start = int(st.ephemeral_seen_tokens)
+            chunk_end = chunk_start + int(seq_len)
+
             if num_total_soft > 0 and st.is_first_pass and getattr(embed_self, "_is_first_pass", True):
                 if seq_len >= num_total_soft:
                     prefix_parts: List[Any] = []
@@ -1080,6 +1579,53 @@ class MLXBackend(CartridgeBackend):
                     st.is_first_pass = False
                     embed_self._is_first_pass = False
                     num_soft_replaced = num_total_soft
+
+            # 1a. Gearbox v2 chunked-prefill safe turn-local p_soft splice (capsule tokens embed naturally)
+            if st.gearbox_clutch_active and st.gearbox_p_soft is not None and not st.gearbox_injected:
+                ov_s = max(chunk_start, st.gearbox_clutch_kv_start)
+                ov_e = min(chunk_end, st.gearbox_clutch_kv_end)
+                if ov_s < ov_e:
+                    gb_loc_s = ov_s - chunk_start
+                    gb_loc_e = ov_e - chunk_start
+                    p_s = ov_s - st.gearbox_clutch_kv_start
+                    p_e = ov_e - st.gearbox_clutch_kv_start
+                    p_slice = st.gearbox_p_soft[p_s:p_e, :].astype(emb.dtype)
+                    if is_1d:
+                        emb_parts: List[Any] = []
+                        if gb_loc_s > 0:
+                            emb_parts.append(emb[:gb_loc_s, :])
+                        emb_parts.append(p_slice)
+                        if gb_loc_e < seq_len:
+                            emb_parts.append(emb[gb_loc_e:, :])
+                        emb = mx.concatenate(emb_parts, axis=0)
+                    else:
+                        p_bcast = mx.broadcast_to(
+                            p_slice, (bsz, int(p_slice.shape[0]), int(p_slice.shape[1]))
+                        )
+                        emb_parts = []
+                        if gb_loc_s > 0:
+                            emb_parts.append(emb[:, :gb_loc_s, :])
+                        emb_parts.append(p_bcast)
+                        if gb_loc_e < seq_len:
+                            emb_parts.append(emb[:, gb_loc_e:, :])
+                        emb = mx.concatenate(emb_parts, axis=1)
+                if chunk_end >= st.gearbox_clutch_kv_end:
+                    st.gearbox_injected = True
+
+            # 1a-ii. Shared Turn-Local Ephemeral Span [Gearbox p_soft, Capsule Tokens] mask window
+            eph_loc_s = 0
+            eph_loc_e = 0
+            if st.ephemeral_active and st.ephemeral_kv_end > st.ephemeral_kv_start:
+                ov_e_s = max(chunk_start, st.ephemeral_kv_start)
+                ov_e_e = min(chunk_end, st.ephemeral_kv_end)
+                if ov_e_s < ov_e_e:
+                    eph_loc_s = ov_e_s - chunk_start
+                    eph_loc_e = ov_e_e - chunk_start
+                if chunk_end >= st.ephemeral_kv_end:
+                    st.ephemeral_injected = True
+            if st.ephemeral_track_tokens:
+                st.ephemeral_seen_tokens = chunk_end
+                st.gearbox_seen_tokens = chunk_end
 
             # 1b. Direct attach_cartridge Alidade fallback (when preprobed_alidade_gate was None)
             if st.alidade_active and not st.alidade_gate_latched and seq_len > 1:
@@ -1120,15 +1666,30 @@ class MLXBackend(CartridgeBackend):
                     pass
 
             # 3. Build special control token & prefill mode mask: shape (B, L, 1) or (L, 1)
+            def _mlx_zero_span(t_arr: Any, s_idx: int, e_idx: int) -> Any:
+                if s_idx <= 0 and e_idx >= seq_len:
+                    return mx.zeros((bsz, seq_len, 1), dtype=mx.float32)
+                parts_z: List[Any] = []
+                if s_idx > 0:
+                    parts_z.append(t_arr[:, :s_idx, :])
+                parts_z.append(mx.zeros((bsz, e_idx - s_idx, 1), dtype=mx.float32))
+                if e_idx < seq_len:
+                    parts_z.append(t_arr[:, e_idx:, :])
+                return mx.concatenate(parts_z, axis=1)
+
             if st.special_ids_mx is not None:
                 is_spec = mx.any(x_2d[..., None] == st.special_ids_mx, axis=-1)
                 base_non_spec_mask = (1.0 - is_spec.astype(mx.float32))[..., None]
             else:
                 base_non_spec_mask = mx.ones((bsz, seq_len, 1), dtype=mx.float32)
+            if eph_loc_s < eph_loc_e:
+                base_non_spec_mask = _mlx_zero_span(base_non_spec_mask, eph_loc_s, eph_loc_e)
             st.current_non_spec_mask = base_non_spec_mask[0] if is_1d else base_non_spec_mask
 
             if st.clamp_prefill_mode == "all":
                 mask = mx.ones((bsz, seq_len, 1), dtype=mx.float32)
+                if eph_loc_s < eph_loc_e:
+                    mask = _mlx_zero_span(mask, eph_loc_s, eph_loc_e)
             else:
                 mask = base_non_spec_mask
 
@@ -1143,6 +1704,7 @@ class MLXBackend(CartridgeBackend):
             if (
                 st.is_v2_1
                 and st.skip_prefix_positions > 0
+                and (not st.ephemeral_track_tokens or chunk_start == 0)
                 and seq_len > (num_soft_replaced + st.skip_prefix_positions)
             ):
                 n_skip = min(num_soft_replaced + st.skip_prefix_positions, seq_len)
@@ -1183,6 +1745,7 @@ class MLXBackend(CartridgeBackend):
             if (
                 st.bridge_skip_prefix_positions > 0
                 and seq_len > 1
+                and (not st.ephemeral_track_tokens or chunk_start == 0)
                 and seq_len > (num_soft_replaced + st.bridge_skip_prefix_positions)
             ):
                 n_skip_b = num_soft_replaced + st.bridge_skip_prefix_positions
@@ -1321,7 +1884,8 @@ class MLXBackend(CartridgeBackend):
 
                     if v21_slices or bridge_dst_items or alidade_console_run:
                         x_f32: Optional[Any] = None
-                        delta_x_raw: Optional[Any] = None
+                        delta_base_raw: Optional[Any] = None
+                        delta_bridge_raw: Optional[Any] = None
                         norm_x: Optional[Any] = None
 
                         if v21_slices:
@@ -1401,8 +1965,10 @@ class MLXBackend(CartridgeBackend):
                                             1.0,
                                         )
                                         d_slice = d_slice * s_scale
-                                    delta_x_raw = (
-                                        d_slice if delta_x_raw is None else (delta_x_raw + d_slice)
+                                    delta_base_raw = (
+                                        d_slice
+                                        if delta_base_raw is None
+                                        else (delta_base_raw + d_slice)
                                     )
 
                         if bridge_dst_items:
@@ -1495,6 +2061,16 @@ class MLXBackend(CartridgeBackend):
                                             boost,
                                             mx.where(in_band, soft_floor, 0.0),
                                         )
+                                    if pb.has_direct_anchor and pb.C_direct_anchor_mask is not None:
+                                        high_conf_gate = (s_bridge >= pb.direct_gate_min).astype(
+                                            mx.float32
+                                        )
+                                        direct_drive = (
+                                            (pb.direct_floor_scale * boost)
+                                            * pb.C_direct_anchor_mask
+                                            * high_conf_gate
+                                        )
+                                        delta_f_pos = mx.maximum(delta_f_pos, direct_drive)
                                     d_bridge = (delta_f_pos * bridge_mask_eff) @ pb.C_W_dec_pos_T
 
                                 if pb.has_neg and pb.eff_alpha_neg > 0.0:
@@ -1542,8 +2118,10 @@ class MLXBackend(CartridgeBackend):
                                     if max_r > tel["max_delta_norm_ratio"]:
                                         tel["max_delta_norm_ratio"] = max_r
 
-                                    delta_x_raw = (
-                                        d_bridge if delta_x_raw is None else (delta_x_raw + d_bridge)
+                                    delta_bridge_raw = (
+                                        d_bridge
+                                        if delta_bridge_raw is None
+                                        else (delta_bridge_raw + d_bridge)
                                     )
 
                         alidade_applied = False
@@ -1643,23 +2221,23 @@ class MLXBackend(CartridgeBackend):
                                 )
                                 d_console = d_console * c_scale
 
-                                if delta_x_raw is None:
+                                if delta_base_raw is None:
                                     if seq_len_h == 1:
-                                        delta_x_raw = d_console
+                                        delta_base_raw = d_console
                                     else:
                                         pad_zeros = mx.zeros(
                                             (*x_f32.shape[:-2], seq_len_h - 1, x_f32.shape[-1]),
                                             dtype=mx.float32,
                                         )
-                                        delta_x_raw = mx.concatenate([pad_zeros, d_console], axis=-2)
+                                        delta_base_raw = mx.concatenate([pad_zeros, d_console], axis=-2)
                                 else:
                                     if seq_len_h == 1:
-                                        delta_x_raw = delta_x_raw + d_console
+                                        delta_base_raw = delta_base_raw + d_console
                                     else:
-                                        delta_x_raw = mx.concatenate(
+                                        delta_base_raw = mx.concatenate(
                                             [
-                                                delta_x_raw[..., :-1, :],
-                                                delta_x_raw[..., -1:, :] + d_console,
+                                                delta_base_raw[..., :-1, :],
+                                                delta_base_raw[..., -1:, :] + d_console,
                                             ],
                                             axis=-2,
                                         )
@@ -1670,7 +2248,7 @@ class MLXBackend(CartridgeBackend):
                                 st.alidade_telemetry["decode_step"] = int(st.alidade_decode_step)
                                 st.alidade_telemetry["console_steps"] += 1
 
-                        if delta_x_raw is not None:
+                        if delta_base_raw is not None or delta_bridge_raw is not None:
                             layer_max_ratio = float(
                                 getattr(layer_self, "_v21_max_delta_ratio", st.max_delta_ratio)
                             )
@@ -1688,26 +2266,76 @@ class MLXBackend(CartridgeBackend):
                                     layer_max_ratio = float(st.alidade_cfg.max_delta_ratio)
                             if norm_x is None:
                                 norm_x = mx.sqrt(mx.sum(x_f32 * x_f32, axis=-1, keepdims=True))
-                            norm_dx = mx.sqrt(
-                                mx.sum(delta_x_raw * delta_x_raw, axis=-1, keepdims=True)
-                            )
-                            scale = mx.where(
-                                norm_dx > layer_max_ratio * norm_x,
-                                (layer_max_ratio * norm_x) / mx.maximum(norm_dx, 1e-12),
-                                1.0,
-                            )
-                            h = h + (delta_x_raw * scale).astype(orig_dtype)
+                            if (
+                                st.bridge_marginal_max_delta_ratio > 0.0
+                                and delta_base_raw is not None
+                                and delta_bridge_raw is not None
+                            ):
+                                norm_dbase = mx.sqrt(
+                                    mx.sum(delta_base_raw * delta_base_raw, axis=-1, keepdims=True)
+                                )
+                                base_scale = mx.where(
+                                    norm_dbase > layer_max_ratio * norm_x,
+                                    (layer_max_ratio * norm_x) / mx.maximum(norm_dbase, 1e-12),
+                                    1.0,
+                                )
+                                delta_base_capped = delta_base_raw * base_scale
+
+                                marg_cap = float(st.bridge_marginal_max_delta_ratio)
+                                norm_dbridge = mx.sqrt(
+                                    mx.sum(
+                                        delta_bridge_raw * delta_bridge_raw,
+                                        axis=-1,
+                                        keepdims=True,
+                                    )
+                                )
+                                bridge_scale = mx.where(
+                                    norm_dbridge > marg_cap * norm_x,
+                                    (marg_cap * norm_x) / mx.maximum(norm_dbridge, 1e-12),
+                                    1.0,
+                                )
+                                delta_bridge_capped = delta_bridge_raw * bridge_scale
+
+                                delta_sum = delta_base_capped + delta_bridge_capped
+                                combined_cap = max(
+                                    layer_max_ratio, float(st.bridge_combined_max_delta_ratio)
+                                )
+                                norm_sum = mx.sqrt(
+                                    mx.sum(delta_sum * delta_sum, axis=-1, keepdims=True)
+                                )
+                                comb_scale = mx.where(
+                                    norm_sum > combined_cap * norm_x,
+                                    (combined_cap * norm_x) / mx.maximum(norm_sum, 1e-12),
+                                    1.0,
+                                )
+                                h = h + (delta_sum * comb_scale).astype(orig_dtype)
+                            else:
+                                delta_x_raw = (
+                                    delta_base_raw
+                                    if delta_bridge_raw is None
+                                    else (
+                                        delta_bridge_raw
+                                        if delta_base_raw is None
+                                        else (delta_base_raw + delta_bridge_raw)
+                                    )
+                                )
+                                norm_dx = mx.sqrt(
+                                    mx.sum(delta_x_raw * delta_x_raw, axis=-1, keepdims=True)
+                                )
+                                scale = mx.where(
+                                    norm_dx > layer_max_ratio * norm_x,
+                                    (layer_max_ratio * norm_x) / mx.maximum(norm_dx, 1e-12),
+                                    1.0,
+                                )
+                                h = h + (delta_x_raw * scale).astype(orig_dtype)
                             modified = True
                     elif (
                         not st.is_v2_1
                         and getattr(layer_self, "_is_style_layer", False)
                         and st.style_coeff > 0.0
                     ):
-                        # Legacy v1 RepE or v2.0 Soft Clamping (preserved strictly for backward compatibility)
-                        if st.style_type == "repe_vector" and st.style_vec is not None:
-                            h = h + (st.style_coeff * st.style_vec).astype(orig_dtype)
-                            modified = True
-                        elif (
+                        # v2.0 Soft Clamping (preserved for v2.0 compatibility)
+                        if (
                             st.style_type == "sae_soft_clamp"
                             and st.W_enc_slice_T is not None
                             and st.W_dec_slice_T is not None
@@ -1734,17 +2362,15 @@ class MLXBackend(CartridgeBackend):
                             h = h + (delta_x * scale).astype(orig_dtype)
                             modified = True
 
-                    # Concept steering (v2 lexical_match_only or v1 global_vector)
+                    # Concept steering (v2 lexical_match_only masked injection)
                     if (
                         getattr(layer_self, "_is_concept_layer", False)
+                        and st.concept_mode == "lexical_match_only"
                         and st.concept_coeff > 0.0
                         and st.active_concept_vec is not None
                     ):
-                        if st.concept_mode == "lexical_match_only":
-                            delta_c = (st.concept_coeff * st.active_concept_vec) * mask_eff
-                            h = h + delta_c.astype(orig_dtype)
-                        else:
-                            h = h + (st.concept_coeff * st.active_concept_vec).astype(orig_dtype)
+                        delta_c = (st.concept_coeff * st.active_concept_vec) * mask_eff
+                        h = h + delta_c.astype(orig_dtype)
                         modified = True
 
                     if not modified:
@@ -1759,6 +2385,123 @@ class MLXBackend(CartridgeBackend):
             if LayerType not in self._patched_classes:
                 self._patched_classes.append(LayerType)
 
+        # Class-level monkey patching on self_attn for Gearbox v2 + Capsule additive mask fade
+        if state.ephemeral_active and state.ephemeral_kv_end > state.ephemeral_kv_start:
+            attn_modules: List[Any] = []
+            for layer in layers:
+                attn = (
+                    getattr(layer, "self_attn", None)
+                    or getattr(layer, "attn", None)
+                    or getattr(layer, "attention", None)
+                )
+                if attn is not None:
+                    attn_modules.append(attn)
+
+            if attn_modules:
+                last_attn = attn_modules[-1]
+                unique_attn_classes: List[type] = []
+                for attn in attn_modules:
+                    attn._gearbox_state = state
+                    attn._is_last_gearbox_attn = (attn is last_attn)
+                    a_cls = type(attn)
+                    if a_cls not in unique_attn_classes:
+                        unique_attn_classes.append(a_cls)
+
+                for AttnType in unique_attn_classes:
+                    if not hasattr(AttnType, "_original_call"):
+                        AttnType._original_call = AttnType.__call__
+                    orig_attn_call = AttnType._original_call
+
+                    def _make_attn_hook(orig_fn: Any) -> Any:
+                        def hooked_attn(attn_self: Any, x: Any, *args: Any, **kwargs: Any) -> Any:
+                            st: Optional[_MLXHookState] = getattr(attn_self, "_gearbox_state", None)
+                            if st is None or not st.ephemeral_active or not st.ephemeral_injected:
+                                return orig_fn(attn_self, x, *args, **kwargs)
+
+                            seq_n = int(x.shape[-2])
+                            mask_in_kw = "mask" in kwargs
+                            mask_val = kwargs.get("mask") if mask_in_kw else (args[0] if len(args) >= 1 else None)
+                            cache_val = (
+                                kwargs.get("cache")
+                                if "cache" in kwargs
+                                else (args[1] if len(args) >= 2 else None)
+                            )
+
+                            if seq_n == 1 and cache_val is not None and hasattr(cache_val, "offset"):
+                                past_len = int(cache_val.offset)
+                                kv_len = past_len + 1
+                                step_idx = int(st.ephemeral_decode_step)
+                                bias_val = float(st.ephemeral_fade_schedule.bias_for_step(step_idx))
+
+                                new_args = args
+                                new_kwargs = kwargs
+                                if bias_val < 0.0 and st.ephemeral_kv_end <= kv_len:
+                                    mask_len = kv_len
+                                    if (
+                                        mask_val is not None
+                                        and not isinstance(mask_val, str)
+                                        and hasattr(mask_val, "shape")
+                                        and len(mask_val.shape) >= 1
+                                    ):
+                                        mask_len = max(kv_len, int(mask_val.shape[-1]))
+                                    add_np = np.zeros((1, 1, 1, mask_len), dtype=np.float32)
+                                    add_np[..., st.ephemeral_kv_start : st.ephemeral_kv_end] = bias_val
+                                    add_mask = mx.array(add_np, dtype=x.dtype)
+
+                                    if mask_val is None or isinstance(mask_val, str):
+                                        merged_mask = add_mask
+                                    elif getattr(mask_val, "dtype", None) == mx.bool_:
+                                        f_mask = mx.where(
+                                            mask_val,
+                                            mx.array(0.0, dtype=x.dtype),
+                                            mx.array(-10000.0, dtype=x.dtype),
+                                        )
+                                        if f_mask.ndim == 2:
+                                            f_mask = f_mask[:, None, None, :]
+                                        elif f_mask.ndim == 3:
+                                            f_mask = f_mask[:, None, :, :]
+                                        merged_mask = f_mask + add_mask
+                                    else:
+                                        f_mask = mask_val.astype(x.dtype)
+                                        if f_mask.ndim == 2:
+                                            f_mask = f_mask[:, None, None, :]
+                                        elif f_mask.ndim == 3:
+                                            f_mask = f_mask[:, None, :, :]
+                                        merged_mask = f_mask + add_mask
+
+                                    if mask_in_kw or len(args) == 0:
+                                        new_kwargs = dict(kwargs)
+                                        new_kwargs["mask"] = merged_mask
+                                    else:
+                                        new_args = (merged_mask,) + args[1:]
+
+                                out = orig_fn(attn_self, x, *new_args, **new_kwargs)
+                                if getattr(attn_self, "_is_last_gearbox_attn", False):
+                                    st.ephemeral_decode_step = step_idx + 1
+                                    if st.gearbox_clutch_active:
+                                        st.gearbox_telemetry["last_fade_bias"] = bias_val
+                                        if bias_val < 0.0:
+                                            st.gearbox_telemetry["fade_steps_applied"] += 1
+                                        st.gearbox_step_audit.append(
+                                            {"decode_step": step_idx, "kv_len": kv_len, "bias": bias_val}
+                                        )
+                                        st.gearbox_decode_step = st.ephemeral_decode_step
+                                        st.gearbox_telemetry["decode_step"] = st.ephemeral_decode_step
+                                    if st.capsule_active:
+                                        st.faceted_concept_telemetry["last_fade_bias"] = bias_val
+                                        if bias_val < 0.0:
+                                            st.faceted_concept_telemetry["fade_steps_applied"] += 1
+                                        st.faceted_concept_telemetry["decode_step"] = st.ephemeral_decode_step
+                                return out
+
+                            return orig_fn(attn_self, x, *args, **kwargs)
+
+                        return hooked_attn
+
+                    AttnType.__call__ = _make_attn_hook(orig_attn_call)
+                    if AttnType not in self._patched_classes:
+                        self._patched_classes.append(AttnType)
+
         self._hooked_model = model
         self._active_state = state
 
@@ -1766,6 +2509,10 @@ class MLXBackend(CartridgeBackend):
         if self._active_state is not None:
             self._last_bridge_telemetry = _snapshot_bridge_telemetry(self._active_state)
             self._last_alidade_telemetry = _snapshot_alidade_telemetry(self._active_state)
+            self._last_gearbox_telemetry = _snapshot_gearbox_telemetry(self._active_state)
+            self._last_faceted_concept_telemetry = _snapshot_faceted_concept_telemetry(
+                self._active_state
+            )
             self._active_state = None
 
         target_model = model if model is not None else self._hooked_model
@@ -1800,6 +2547,18 @@ class MLXBackend(CartridgeBackend):
                     layer._alidade_dial_observer = False
                     layer._alidade_console_slice = None
                     layer._cartridge_state = None
+                    for attn_attr in ("self_attn", "attn", "attention"):
+                        attn = getattr(layer, attn_attr, None)
+                        if attn is not None:
+                            a_cls = type(attn)
+                            if hasattr(a_cls, "_original_call"):
+                                a_cls.__call__ = a_cls._original_call
+                                try:
+                                    delattr(a_cls, "_original_call")
+                                except Exception:
+                                    pass
+                            attn._gearbox_state = None
+                            attn._is_last_gearbox_attn = False
             except Exception:
                 pass
 
@@ -1902,20 +2661,46 @@ class MLXBackend(CartridgeBackend):
         logic_coeff: Optional[float] = None,
         bridge_coeff: Optional[float] = None,
         preprobed_alidade_gate: Optional[float] = None,
+        preprobed_gearbox: Optional[Dict[str, Any]] = None,
+        preprobed_concepts: Optional[Dict[str, Any]] = None,
     ) -> str:
         from mlx_lm import generate as mlx_generate
         from mlx_lm.sample_utils import make_sampler
 
         try:
             if cartridge is not None:
+                eff_gearbox_route = preprobed_gearbox
+                eff_concepts_route = preprobed_concepts
                 eff_alidade_gate = preprobed_alidade_gate
                 encoded: Optional[List[int]] = None
-                if cartridge.alidade is not None and cartridge.alidade_enabled:
+
+                need_gb = cartridge.gearbox is not None and cartridge.gearbox_enabled and eff_gearbox_route is None
+                need_fc = (
+                    cartridge.faceted_concepts is not None
+                    and cartridge.faceted_concepts_enabled
+                    and eff_concepts_route is None
+                )
+                if need_gb or need_fc:
                     encoded = list(tokenizer.encode(prompt, add_special_tokens=add_special_tokens))
-                    if eff_alidade_gate is None:
-                        eff_alidade_gate, _ = self.probe_alidade_gate(
-                            model, tokenizer, encoded, cartridge
-                        )
+                    eff_gearbox_route, eff_concepts_route = self._probe_turn_local_gates(
+                        model,
+                        tokenizer,
+                        encoded,
+                        cartridge,
+                        prompt_text=prompt,
+                        preprobed_gearbox=eff_gearbox_route,
+                        preprobed_concepts=eff_concepts_route,
+                    )
+                if not (cartridge.gearbox is not None and cartridge.gearbox_enabled):
+                    if cartridge.alidade is not None and cartridge.alidade_enabled:
+                        if encoded is None:
+                            encoded = list(
+                                tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
+                            )
+                        if eff_alidade_gate is None:
+                            eff_alidade_gate, _ = self.probe_alidade_gate(
+                                model, tokenizer, encoded, cartridge
+                            )
 
                 self.attach_cartridge(
                     model=model,
@@ -1927,11 +2712,24 @@ class MLXBackend(CartridgeBackend):
                     logic_coeff=logic_coeff,
                     bridge_coeff=bridge_coeff,
                     preprobed_alidade_gate=eff_alidade_gate,
+                    preprobed_gearbox=eff_gearbox_route,
+                    preprobed_concepts=eff_concepts_route,
+                )
+                gb_clutch = bool(
+                    eff_gearbox_route is not None and eff_gearbox_route.get("clutch_active")
+                )
+                cap_active = bool(
+                    eff_concepts_route is not None and eff_concepts_route.get("capsule_active")
                 )
                 num_clutch, num_logic = compute_alidade_prefix_layout(
                     cartridge, logic_coeff=logic_coeff, alidade_gate_g=eff_alidade_gate
                 )
-                if num_clutch + num_logic > 0:
+                eff_num_clutch = (
+                    0
+                    if (cartridge.gearbox is not None and cartridge.gearbox_enabled)
+                    else num_clutch
+                )
+                if gb_clutch or cap_active or (eff_num_clutch + num_logic) > 0:
                     if encoded is None:
                         encoded = list(tokenizer.encode(prompt, add_special_tokens=add_special_tokens))
                     prompt_input: Any = self.prepare_token_ids_with_prefixes(
@@ -1940,10 +2738,14 @@ class MLXBackend(CartridgeBackend):
                         tokenizer=tokenizer,
                         logic_coeff=logic_coeff,
                         alidade_gate_g=eff_alidade_gate,
+                        gearbox_route=eff_gearbox_route,
+                        concept_route=eff_concepts_route,
                     )
                 else:
                     prompt_input = prompt
             else:
+                self.reset_gearbox_state()
+                self.reset_faceted_concept_state()
                 self.reset_alidade_state()
                 prompt_input = prompt
 

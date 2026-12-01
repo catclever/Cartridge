@@ -3,7 +3,6 @@ Symmetric Dual-Backend Core Abstractions, Model Structural Resolvers, Plasticity
 and Universal Cartridge Loader.
 
 Supports:
-  - Cartridge v1 (`style_vector.safetensors` / `.pt`, `global_concept1_vector`, `logic_prompt`)
   - Cartridge v2.0 (`style_sae_slice.safetensors` residual-preserving Soft Clamping,
     `lexical_match_only` `keyword_patch.safetensors`, `logic_prompt.safetensors`)
   - Cartridge v2.1 (Scheme A Living Cartridge & Mother-Furnace Protocol: heterogeneous multi-layer
@@ -25,13 +24,23 @@ import re
 import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 from safetensors import safe_open
 from safetensors.numpy import load_file as load_safetensors_numpy
 from safetensors.numpy import save_file as save_safetensors_numpy
 
+from pipeline.faceted_concepts import (
+    FACETED_CONCEPTS_FORMAT_ID,
+    VALID_FACET_TYPES,
+    ConceptEntityCore,
+    ConceptFacetItem,
+    FacetedConceptConfig,
+    load_faceted_concepts_safetensors,
+    match_entity_aliases,
+    save_faceted_concepts_safetensors,
+)
 from pipeline.libs.sae_loader import load_sae_slice_safetensors, save_sae_slice_safetensors
 
 logger = logging.getLogger("cartridge.backends")
@@ -47,6 +56,11 @@ SAE_SECTION_TYPES = frozenset(
 LEGAL_BRIDGE_STATE_MODES: Tuple[str, ...] = ("per_turn_stateless",)
 LEGAL_BRIDGE_BANK_TYPES: Tuple[str, ...] = ("synaptic_bridge_bank",)
 ALIDADE_FORMAT_ID = "alidade_context_gated_register_furnace_v1"
+GEARBOX_STAGE1_FORMAT_ID = "gearbox_v2_stage1a"
+GEARBOX_CLUTCH_FORMAT_ID = "gearbox_v2_clutch"
+GEARBOX_FORMAT_IDS = frozenset({GEARBOX_CLUTCH_FORMAT_ID, GEARBOX_STAGE1_FORMAT_ID})
+SUPPORTED_GEARBOX_LANGS: Tuple[str, ...] = ("zh", "en", "ja", "fr")
+CANONICAL_GEARBOX_CLUTCH_NAME: str = "P_prose"
 FORBIDDEN_BRIDGE_MODES = frozenset(
     {
         "single_factor",
@@ -435,6 +449,9 @@ class SynapticBridgeItem:
     alpha_neg: float = 1.2
     max_delta_ratio: Optional[float] = 0.22
     skip_prefix_positions: int = 2
+    direct_anchor_k: int = 0
+    direct_gate_min: float = 0.50
+    direct_floor_scale: float = 0.75
 
     # Upstream factor A
     A_feature_indices: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.int64))
@@ -524,6 +541,24 @@ class SynapticBridgeItem:
             raise ValueError(
                 f"Bridge '{self.bridge_id}' skip_prefix_positions must be >= 0, "
                 f"got {self.skip_prefix_positions}."
+            )
+        self.direct_anchor_k = int(self.direct_anchor_k)
+        if self.direct_anchor_k < 0:
+            raise ValueError(
+                f"Bridge '{self.bridge_id}' direct_anchor_k must be >= 0, "
+                f"got {self.direct_anchor_k}."
+            )
+        self.direct_gate_min = float(self.direct_gate_min)
+        if not (0.0 <= self.direct_gate_min <= 1.0):
+            raise ValueError(
+                f"Bridge '{self.bridge_id}' direct_gate_min must be in [0.0, 1.0], "
+                f"got {self.direct_gate_min}."
+            )
+        self.direct_floor_scale = float(self.direct_floor_scale)
+        if not (0.0 <= self.direct_floor_scale <= 2.0):
+            raise ValueError(
+                f"Bridge '{self.bridge_id}' direct_floor_scale must be in [0.0, 2.0], "
+                f"got {self.direct_floor_scale}."
             )
 
         # Normalize index arrays
@@ -983,6 +1018,30 @@ def load_synaptic_bridge_safetensors(
             2,
         )
     )
+    eff_direct_anchor_k = int(
+        _pick_first_non_none(
+            ov.get("direct_anchor_k"),
+            cfg.get("direct_anchor_k"),
+            sec_def.get("direct_anchor_k"),
+            0,
+        )
+    )
+    eff_direct_gate_min = float(
+        _pick_first_non_none(
+            ov.get("direct_gate_min"),
+            cfg.get("direct_gate_min"),
+            sec_def.get("direct_gate_min"),
+            0.50,
+        )
+    )
+    eff_direct_floor_scale = float(
+        _pick_first_non_none(
+            ov.get("direct_floor_scale"),
+            cfg.get("direct_floor_scale"),
+            sec_def.get("direct_floor_scale"),
+            0.75,
+        )
+    )
     eff_enabled = bool(
         _pick_first_non_none(ov.get("enabled"), cfg.get("enabled"), sec_def.get("enabled"), True)
     )
@@ -1048,6 +1107,9 @@ def load_synaptic_bridge_safetensors(
         alpha_neg=eff_alpha_neg,
         max_delta_ratio=eff_max_delta_ratio,
         skip_prefix_positions=eff_skip_prefix,
+        direct_anchor_k=eff_direct_anchor_k,
+        direct_gate_min=eff_direct_gate_min,
+        direct_floor_scale=eff_direct_floor_scale,
         A_feature_indices=np.ascontiguousarray(tensors["A_feature_indices"], dtype=np.int64),
         A_W_enc=A_W_enc,
         A_b_enc=np.ascontiguousarray(tensors["A_b_enc"], dtype=np.float32),
@@ -1161,6 +1223,9 @@ def save_synaptic_bridge_safetensors(
         "alpha_neg": float(bridge.alpha_neg),
         "max_delta_ratio": float(bridge.max_delta_ratio) if bridge.max_delta_ratio is not None else None,
         "skip_prefix_positions": int(bridge.skip_prefix_positions),
+        "direct_anchor_k": int(bridge.direct_anchor_k),
+        "direct_gate_min": float(bridge.direct_gate_min),
+        "direct_floor_scale": float(bridge.direct_floor_scale),
         "enabled": bool(bridge.enabled),
         "slice_A": {
             "apply_b_dec_to_input": bool(bridge.apply_b_dec_to_input_A),
@@ -1470,6 +1535,262 @@ def locate_latest_user_window(
             win_e = int(nz[-1]) + 1
 
     return int(win_s), int(win_e), win_mask
+
+
+_FR_DIACRITICS = frozenset("àâäçéèêëîïôöùûüÿœæÀÂÄÇÉÈÊËÎÏÔÖÙÛÜŸŒÆ")
+_FR_ELISION_RE = re.compile(
+    r"\b(?:c'|l'|d'|qu'|j'|n'|s'il|s'est|jusqu'|lorsqu'|puisqu')",
+    re.IGNORECASE,
+)
+_LATIN_WORD_RE = re.compile(r"[a-zàâäçéèêëîïôöùûüÿœæ]+", re.IGNORECASE)
+_FR_FUNCTION_WORDS = frozenset(
+    {
+        "le", "la", "les", "des", "une", "est", "sont", "pour", "dans", "avec",
+        "nous", "vous", "qui", "que", "mais", "pourquoi", "quand", "comment",
+        "être", "avoir", "chez", "comme", "sans", "sous", "aux", "ce", "cette",
+        "ces", "son", "sa", "ses", "mon", "ma", "mes", "au", "du", "ne", "pas",
+        "très", "où", "par", "je", "tu", "il", "elle", "ils", "elles", "était",
+        "été", "faire", "fait", "aussi", "tout", "tous", "après", "avant",
+        "entre", "vers", "toujours", "jamais", "rien", "quelque", "plusieurs",
+        "dont", "lorsque", "tandis",
+    }
+)
+_EN_FUNCTION_WORDS = frozenset(
+    {
+        "the", "and", "that", "with", "for", "from", "why", "when", "what",
+        "how", "this", "you", "your", "are", "have", "into", "about", "would",
+        "could", "should", "was", "were", "been", "being", "their", "there",
+        "these", "those", "which", "who", "whom", "where", "while", "after",
+        "before", "between", "through", "during", "only", "just", "than",
+        "then", "also", "some", "such", "more", "most", "very", "here",
+        "does", "did", "can", "will",
+    }
+)
+
+
+def detect_turn_language(text: str) -> str:
+    """
+    Deterministic script + function-word language router for Gearbox v2 (`zh | en | ja | fr | unknown`).
+    """
+    s = str(text or "")
+    kana_count = 0
+    cjk_count = 0
+    latin_count = 0
+    other_script_count = 0
+
+    for ch in s:
+        cp = ord(ch)
+        if (0x3040 <= cp <= 0x309F) or (0x30A0 <= cp <= 0x30FF) or (0xFF66 <= cp <= 0xFF9F):
+            kana_count += 1
+        elif (0x4E00 <= cp <= 0x9FFF) or (0x3400 <= cp <= 0x4DBF):
+            cjk_count += 1
+        elif (
+            (0x0041 <= cp <= 0x005A)
+            or (0x0061 <= cp <= 0x007A)
+            or (0x00C0 <= cp <= 0x024F and cp not in (0x00D7, 0x00F7))
+        ):
+            latin_count += 1
+        elif (
+            (0x0400 <= cp <= 0x04FF)
+            or (0x0600 <= cp <= 0x06FF)
+            or (0xAC00 <= cp <= 0xD7AF)
+            or (0x1100 <= cp <= 0x11FF)
+            or (0x3130 <= cp <= 0x318F)
+            or (0x0900 <= cp <= 0x097F)
+            or (0x0E00 <= cp <= 0x0E7F)
+            or (0x0590 <= cp <= 0x05FF)
+            or (0x0370 <= cp <= 0x03FF)
+        ):
+            other_script_count += 1
+
+    total_alpha = kana_count + cjk_count + latin_count + other_script_count
+    if total_alpha == 0:
+        return "unknown"
+
+    if kana_count >= 1 and ((kana_count + cjk_count) / total_alpha >= 0.2 or kana_count >= 2):
+        return "ja"
+
+    if other_script_count > 0 and (
+        other_script_count >= max(latin_count, cjk_count, kana_count)
+        or other_script_count > (latin_count + cjk_count + kana_count) * 0.3
+    ):
+        return "unknown"
+
+    if kana_count == 0 and (cjk_count >= 2 or (cjk_count >= 1 and cjk_count >= latin_count * 0.25)):
+        return "zh"
+
+    if latin_count >= 3 and latin_count >= other_script_count * 2:
+        fr_diacritic_count = sum(1 for ch in s if ch in _FR_DIACRITICS)
+        fr_elision_hits = len(_FR_ELISION_RE.findall(s))
+        words = [w.lower() for w in _LATIN_WORD_RE.findall(s)]
+        fr_word_hits = sum(1 for w in words if w in _FR_FUNCTION_WORDS)
+        en_word_hits = sum(1 for w in words if w in _EN_FUNCTION_WORDS)
+        fr_score = fr_diacritic_count + 2 * fr_elision_hits + 2 * fr_word_hits
+        en_score = 2 * en_word_hits
+        return "fr" if (fr_score >= 2 and fr_score > en_score) else "en"
+
+    return "unknown"
+
+
+def extract_latest_user_text(prompt_or_messages: Union[str, Sequence[Mapping[str, str]]]) -> str:
+    """Extract the latest user message text from a messages sequence or rendered chat prompt."""
+    if not isinstance(prompt_or_messages, (str, bytes)) and isinstance(prompt_or_messages, Sequence):
+        for item in reversed(prompt_or_messages):
+            if isinstance(item, Mapping) and str(item.get("role", "")).strip().lower() == "user":
+                return str(item.get("content", "")).strip()
+        if len(prompt_or_messages) > 0 and isinstance(prompt_or_messages[-1], Mapping):
+            return str(prompt_or_messages[-1].get("content", "")).strip()
+        return ""
+
+    s = str(prompt_or_messages or "")
+    best_pos = -1
+    best_marker = ""
+    best_end = ""
+    for start_tag, end_tag in (
+        ("<|im_start|>user\n", "<|im_end|>"),
+        ("<|start_header_id|>user<|end_header_id|>", "<|eot_id|>"),
+        ("<start_of_turn>user\n", "<end_of_turn>"),
+    ):
+        idx = s.rfind(start_tag)
+        if idx > best_pos:
+            best_pos = idx
+            best_marker = start_tag
+            best_end = end_tag
+
+    if best_pos >= 0:
+        tail = s[best_pos + len(best_marker) :]
+        end_idx = tail.find(best_end)
+        if end_idx >= 0:
+            tail = tail[:end_idx]
+        return tail.strip()
+    return s.strip()
+
+
+def find_assistant_header_index(
+    token_ids: Sequence[int],
+    role_ids: Optional[Mapping[str, Any]],
+) -> Optional[int]:
+    """
+    Locate the start index of the trailing assistant turn header (`<|im_start|>assistant`,
+    `<|start_header_id|>assistant`, `<start_of_turn>model`) for turn-local pre-assistant splicing.
+    """
+    if not role_ids or not token_ids:
+        return None
+    ids = [int(t) for t in token_ids]
+    n = len(ids)
+
+    turn_start_ids: Set[int] = set(int(x) for x in (role_ids.get("turn_start_ids") or set()))
+    if not turn_start_ids and role_ids.get("im_start_id") is not None:
+        turn_start_ids.add(int(role_ids["im_start_id"]))
+    if not turn_start_ids:
+        return None
+
+    assistant_ids: Set[int] = set(int(x) for x in (role_ids.get("assistant_ids") or set()))
+    if not assistant_ids and role_ids.get("assistant_id") is not None:
+        assistant_ids.add(int(role_ids["assistant_id"]))
+
+    if assistant_ids:
+        for pos in range(n - 2, -1, -1):
+            if ids[pos] in turn_start_ids and ids[pos + 1] in assistant_ids:
+                return pos
+        return None
+
+    for pos in range(n - 1, max(2, n - 16) - 1, -1):
+        if ids[pos] in turn_start_ids:
+            return pos
+    return None
+
+
+def _compute_dial_gate_batch(
+    h_src_np: np.ndarray,
+    *,
+    expected_d_model: int,
+    slice_prose_intent: "AlidadeDialSlice",
+    slice_tech_intent: "AlidadeDialSlice",
+    w_prose: np.ndarray,
+    w_tech: np.ndarray,
+    bias: float,
+    temperature: float,
+    gate_deadzone: float,
+    latest_turn_window_tokens: int,
+    skip_prefix_positions: int,
+    owner_name: str,
+    token_ids: Optional[Any] = None,
+    role_ids: Optional[Dict[str, Any]] = None,
+    tokenizer: Optional[Any] = None,
+    special_token_ids: Optional[Set[int]] = None,
+) -> Tuple[np.ndarray, List[Dict[str, Any]]]:
+    """Shared batch register-dial gate computation for Alidade v1 and Gearbox v2."""
+    h_arr = np.asarray(h_src_np, dtype=np.float32)
+    if h_arr.ndim == 2:
+        h_batch = h_arr[None, :, :]
+    elif h_arr.ndim == 3:
+        h_batch = h_arr
+    else:
+        raise ValueError(f"h_src_np must be 2D or 3D, got shape {h_arr.shape}.")
+
+    bsz, seq_len, d_model = h_batch.shape
+    if d_model != expected_d_model:
+        raise ValueError(f"h_src_np d_model={d_model} != {owner_name} d_model={expected_d_model}.")
+
+    eff_role_ids = (
+        role_ids
+        if role_ids is not None
+        else (resolve_chat_role_token_ids(tokenizer) if tokenizer is not None else None)
+    )
+    eff_special = set(special_token_ids or set())
+    if eff_role_ids:
+        eff_special.update(eff_role_ids.get("special_ids") or set())
+
+    rows_tids: List[Optional[Sequence[int]]] = [None] * bsz
+    if token_ids is not None:
+        if isinstance(token_ids, np.ndarray):
+            if token_ids.ndim == 1:
+                rows_tids = [token_ids.tolist()] * bsz
+            elif token_ids.ndim == 2:
+                rows_tids = [token_ids[i].tolist() for i in range(min(bsz, token_ids.shape[0]))]
+        elif isinstance(token_ids, (list, tuple)):
+            if len(token_ids) > 0 and isinstance(token_ids[0], (list, tuple, np.ndarray)):
+                rows_tids = [list(token_ids[i]) if i < len(token_ids) else None for i in range(bsz)]
+            else:
+                rows_tids = [list(token_ids)] * bsz
+
+    gates = np.zeros((bsz,), dtype=np.float32)
+    details: List[Dict[str, Any]] = []
+    for b in range(bsz):
+        tids_b = rows_tids[b]
+        win_s, win_e, win_mask = locate_latest_user_window(
+            tids_b,
+            seq_len=seq_len,
+            latest_turn_window_tokens=latest_turn_window_tokens,
+            skip_prefix_positions=skip_prefix_positions,
+            role_ids=eff_role_ids,
+            special_token_ids=eff_special,
+        )
+        if not np.any(win_mask):
+            gates[b] = 0.0
+            details.append({"win_s": win_s, "win_e": win_e, "n_valid": 0, "u": 0.0, "r": 0.0, "gate": 0.0})
+            continue
+
+        h_valid = h_batch[b][win_mask]
+        f_p = np.mean(slice_prose_intent.encode_normalized(h_valid), axis=0)
+        f_t = np.mean(slice_tech_intent.encode_normalized(h_valid), axis=0)
+        u = float(f_p @ w_prose - f_t @ w_tech + bias)
+        scaled = float(np.clip(u / temperature, -40.0, 40.0))
+        r = 1.0 / (1.0 + math.exp(-scaled))
+        g = r if r > gate_deadzone else 0.0
+        gates[b] = float(g)
+        details.append(
+            {
+                "win_s": win_s,
+                "win_e": win_e,
+                "n_valid": int(np.count_nonzero(win_mask)),
+                "u": u,
+                "r": float(r),
+                "gate": float(g),
+            }
+        )
+    return gates, details
 
 
 @dataclass
@@ -1944,77 +2265,25 @@ class AlidadeRuntimeConfig:
         Compute per-row Alidade gate values `g in [0.0, 1.0]` and window metadata from raw
         `dial_layer` hidden states `h_src_np` (`[L, D]` or `[B, L, D]`).
         """
-        h_arr = np.asarray(h_src_np, dtype=np.float32)
-        if h_arr.ndim == 2:
-            h_batch = h_arr[None, :, :]
-        elif h_arr.ndim == 3:
-            h_batch = h_arr
-        else:
-            raise ValueError(f"h_src_np must be 2D or 3D, got shape {h_arr.shape}.")
-
-        bsz, seq_len, d_model = h_batch.shape
-        if d_model != self.d_model:
-            raise ValueError(f"h_src_np d_model={d_model} != Alidade d_model={self.d_model}.")
-
-        eff_role_ids = (
-            role_ids
-            if role_ids is not None
-            else (resolve_chat_role_token_ids(tokenizer) if tokenizer is not None else None)
+        assert self.slice_prose_intent is not None and self.slice_tech_intent is not None
+        return _compute_dial_gate_batch(
+            h_src_np,
+            expected_d_model=self.d_model,
+            slice_prose_intent=self.slice_prose_intent,
+            slice_tech_intent=self.slice_tech_intent,
+            w_prose=self.w_prose,
+            w_tech=self.w_tech,
+            bias=self.bias,
+            temperature=self.temperature,
+            gate_deadzone=self.gate_deadzone,
+            latest_turn_window_tokens=self.latest_turn_window_tokens,
+            skip_prefix_positions=self.skip_prefix_positions,
+            owner_name="Alidade",
+            token_ids=token_ids,
+            role_ids=role_ids,
+            tokenizer=tokenizer,
+            special_token_ids=special_token_ids,
         )
-        eff_special = set(special_token_ids or set())
-        if eff_role_ids:
-            eff_special.update(eff_role_ids.get("special_ids") or set())
-
-        # Normalize token_ids into per-row sequences
-        rows_tids: List[Optional[Sequence[int]]] = [None] * bsz
-        if token_ids is not None:
-            if isinstance(token_ids, np.ndarray):
-                if token_ids.ndim == 1:
-                    rows_tids = [token_ids.tolist()] * bsz
-                elif token_ids.ndim == 2:
-                    rows_tids = [token_ids[i].tolist() for i in range(min(bsz, token_ids.shape[0]))]
-            elif isinstance(token_ids, (list, tuple)):
-                if len(token_ids) > 0 and isinstance(token_ids[0], (list, tuple, np.ndarray)):
-                    rows_tids = [list(token_ids[i]) if i < len(token_ids) else None for i in range(bsz)]
-                else:
-                    rows_tids = [list(token_ids)] * bsz
-
-        gates = np.zeros((bsz,), dtype=np.float32)
-        details: List[Dict[str, Any]] = []
-        for b in range(bsz):
-            tids_b = rows_tids[b]
-            win_s, win_e, win_mask = locate_latest_user_window(
-                tids_b,
-                seq_len=seq_len,
-                latest_turn_window_tokens=self.latest_turn_window_tokens,
-                skip_prefix_positions=self.skip_prefix_positions,
-                role_ids=eff_role_ids,
-                special_token_ids=eff_special,
-            )
-            if not np.any(win_mask):
-                gates[b] = 0.0
-                details.append({"win_s": win_s, "win_e": win_e, "n_valid": 0, "u": 0.0, "r": 0.0, "gate": 0.0})
-                continue
-
-            h_valid = h_batch[b][win_mask]
-            f_p = np.mean(self.slice_prose_intent.encode_normalized(h_valid), axis=0)
-            f_t = np.mean(self.slice_tech_intent.encode_normalized(h_valid), axis=0)
-            u = float(f_p @ self.w_prose - f_t @ self.w_tech + self.bias)
-            scaled = float(np.clip(u / self.temperature, -40.0, 40.0))
-            r = 1.0 / (1.0 + math.exp(-scaled))
-            g = r if r > self.gate_deadzone else 0.0
-            gates[b] = float(g)
-            details.append(
-                {
-                    "win_s": win_s,
-                    "win_e": win_e,
-                    "n_valid": int(np.count_nonzero(win_mask)),
-                    "u": u,
-                    "r": float(r),
-                    "gate": float(g),
-                }
-            )
-        return gates, details
 
     def compute_gate(
         self,
@@ -2714,6 +2983,1325 @@ def save_alidade_furnace_safetensors(
     return out_st_path, cfg_path
 
 
+@dataclass
+class GearboxFadeSchedule:
+    """Decode-step additive attention-mask fade schedule for Gearbox v2 ephemeral clutch."""
+
+    fade_start_step: Optional[int] = 64
+    fade_biases: Tuple[float, ...] = (-2.0, -5.0, -10.0, -10000.0)
+
+    def __post_init__(self) -> None:
+        if self.fade_start_step is not None:
+            self.fade_start_step = int(self.fade_start_step)
+            if self.fade_start_step < 0:
+                raise ValueError(
+                    f"GearboxFadeSchedule.fade_start_step must be >= 0 or None, got {self.fade_start_step}."
+                )
+        if self.fade_biases is None:
+            self.fade_biases = (-10000.0,)
+        else:
+            biases = tuple(float(b) for b in self.fade_biases)
+            self.fade_biases = biases if len(biases) > 0 else (-10000.0,)
+        for b in self.fade_biases:
+            if not math.isfinite(b):
+                raise ValueError(
+                    f"GearboxFadeSchedule.fade_biases must contain only finite floats, got {self.fade_biases}."
+                )
+
+    def bias_for_step(self, decode_step: int) -> float:
+        if self.fade_start_step is None or int(decode_step) < self.fade_start_step:
+            return 0.0
+        offset = int(decode_step) - self.fade_start_step
+        idx = min(offset, len(self.fade_biases) - 1)
+        return float(self.fade_biases[idx])
+
+
+@dataclass
+class GearboxGearEntry:
+    """Single language-specific gear soft-prompt entry for Gearbox v2."""
+
+    gear_name: str = CANONICAL_GEARBOX_CLUTCH_NAME
+    lang: str = "zh"
+    p_soft: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
+    r0: float = 1.0
+    manifold_band_ratio: float = 0.25
+    k_soft: int = 16
+    system_prompt: str = ""
+    kl_window_tokens: int = 48
+    slot_mode: str = "turn_local_pre_assistant"
+
+    def __post_init__(self) -> None:
+        self.gear_name = str(self.gear_name or "").strip()
+        if self.gear_name != CANONICAL_GEARBOX_CLUTCH_NAME:
+            raise ValueError(
+                f"Gearbox v2 enforces a single structure-only clutch '{CANONICAL_GEARBOX_CLUTCH_NAME}', "
+                f"got '{self.gear_name}'."
+            )
+        self.lang = str(self.lang or "").strip().lower()
+        if self.lang not in SUPPORTED_GEARBOX_LANGS:
+            raise ValueError(
+                f"GearboxGearEntry.lang must be one of {SUPPORTED_GEARBOX_LANGS}, got '{self.lang}'."
+            )
+        self.p_soft = np.ascontiguousarray(self.p_soft, dtype=np.float32)
+        if self.p_soft.ndim != 2 or self.p_soft.shape[0] < 1 or self.p_soft.shape[1] <= 0:
+            raise ValueError(
+                f"GearboxGearEntry({self.lang}/{self.gear_name}).p_soft must have shape "
+                f"(K_soft >= 1, d_model > 0), got {self.p_soft.shape}."
+            )
+        _check_finite_array(
+            self.p_soft,
+            "p_soft",
+            owner=f"GearboxGearEntry({self.lang}/{self.gear_name})",
+        )
+        self.k_soft = int(self.p_soft.shape[0])
+
+        self.r0 = float(self.r0)
+        if not (math.isfinite(self.r0) and self.r0 > 0.0):
+            raise ValueError(
+                f"GearboxGearEntry({self.lang}/{self.gear_name}).r0 must be > 0 and finite, got {self.r0}."
+            )
+        self.manifold_band_ratio = float(self.manifold_band_ratio)
+        if not (math.isfinite(self.manifold_band_ratio) and 0.0 <= self.manifold_band_ratio < 1.0):
+            raise ValueError(
+                f"GearboxGearEntry({self.lang}/{self.gear_name}).manifold_band_ratio must be in [0.0, 1.0), "
+                f"got {self.manifold_band_ratio}."
+            )
+        self.system_prompt = str(self.system_prompt or "")
+        self.kl_window_tokens = int(self.kl_window_tokens)
+        if self.kl_window_tokens <= 0:
+            raise ValueError(
+                f"GearboxGearEntry({self.lang}/{self.gear_name}).kl_window_tokens must be > 0, "
+                f"got {self.kl_window_tokens}."
+            )
+        self.slot_mode = str(self.slot_mode or "").strip()
+        if self.slot_mode != "turn_local_pre_assistant":
+            raise ValueError(
+                f"GearboxGearEntry({self.lang}/{self.gear_name}).slot_mode must be "
+                f"'turn_local_pre_assistant', got '{self.slot_mode}'."
+            )
+
+    @property
+    def d_model(self) -> int:
+        return int(self.p_soft.shape[1])
+
+
+@dataclass
+class GearboxTrackConfig:
+    """Per-language Gearbox v2 register dial + multi-gear soft-prompt track."""
+
+    lang: str
+    dial_layer: int = 12
+    slice_prose_intent: Optional[AlidadeDialSlice] = None
+    slice_tech_intent: Optional[AlidadeDialSlice] = None
+    w_prose: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    w_tech: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    bias: float = -0.6493061443340549
+    temperature: float = 0.5
+    gate_deadzone: float = 0.25
+    latest_turn_window_tokens: int = 96
+    skip_prefix_positions: int = 2
+    gears: Dict[str, GearboxGearEntry] = field(default_factory=dict)
+    default_gear: str = "P_prose"
+
+    def __post_init__(self) -> None:
+        self.lang = str(self.lang or "").strip().lower()
+        if self.lang not in SUPPORTED_GEARBOX_LANGS:
+            raise ValueError(
+                f"GearboxTrackConfig.lang must be one of {SUPPORTED_GEARBOX_LANGS}, got '{self.lang}'."
+            )
+        self.dial_layer = int(self.dial_layer)
+        if self.dial_layer < 0:
+            raise ValueError(f"GearboxTrackConfig({self.lang}).dial_layer must be >= 0, got {self.dial_layer}.")
+
+        if self.slice_prose_intent is None or self.slice_tech_intent is None:
+            raise ValueError(
+                f"GearboxTrackConfig({self.lang}) requires both slice_prose_intent and slice_tech_intent."
+            )
+        if self.slice_prose_intent.layer != self.dial_layer:
+            raise ValueError(
+                f"GearboxTrackConfig({self.lang}) slice_prose_intent.layer "
+                f"({self.slice_prose_intent.layer}) != dial_layer ({self.dial_layer})."
+            )
+        if self.slice_tech_intent.layer != self.dial_layer:
+            raise ValueError(
+                f"GearboxTrackConfig({self.lang}) slice_tech_intent.layer "
+                f"({self.slice_tech_intent.layer}) != dial_layer ({self.dial_layer})."
+            )
+        if self.slice_prose_intent.d_model != self.slice_tech_intent.d_model:
+            raise ValueError(
+                f"GearboxTrackConfig({self.lang}) dial d_model mismatch: "
+                f"prose={self.slice_prose_intent.d_model}, tech={self.slice_tech_intent.d_model}."
+            )
+        overlap = set(self.slice_prose_intent.feature_indices.tolist()) & set(
+            self.slice_tech_intent.feature_indices.tolist()
+        )
+        if overlap:
+            raise ValueError(
+                f"GearboxTrackConfig({self.lang}) dial prose and tech feature_indices must be strictly "
+                f"disjoint; overlap={sorted(overlap)[:8]}"
+            )
+        d_model = self.slice_prose_intent.d_model
+
+        self.w_prose = np.ascontiguousarray(self.w_prose, dtype=np.float32).reshape(-1)
+        self.w_tech = np.ascontiguousarray(self.w_tech, dtype=np.float32).reshape(-1)
+        if self.w_prose.shape != (self.slice_prose_intent.k,):
+            raise ValueError(
+                f"GearboxTrackConfig({self.lang}) w_prose shape {self.w_prose.shape} != ({self.slice_prose_intent.k},)."
+            )
+        if self.w_tech.shape != (self.slice_tech_intent.k,):
+            raise ValueError(
+                f"GearboxTrackConfig({self.lang}) w_tech shape {self.w_tech.shape} != ({self.slice_tech_intent.k},)."
+            )
+        _check_finite_array(self.w_prose, "w_prose", owner=f"GearboxTrackConfig({self.lang})")
+        _check_finite_array(self.w_tech, "w_tech", owner=f"GearboxTrackConfig({self.lang})")
+        if np.any(self.w_prose < 0.0):
+            raise ValueError(f"GearboxTrackConfig({self.lang}) w_prose must be >= 0.0.")
+        if np.any(self.w_tech < 0.0):
+            raise ValueError(f"GearboxTrackConfig({self.lang}) w_tech must be >= 0.0.")
+
+        self.bias = float(self.bias)
+        if not math.isfinite(self.bias):
+            raise ValueError(f"GearboxTrackConfig({self.lang}).bias must be finite.")
+        self.temperature = float(self.temperature)
+        if not (math.isfinite(self.temperature) and self.temperature > 0.0):
+            raise ValueError(
+                f"GearboxTrackConfig({self.lang}).temperature must be > 0, got {self.temperature}."
+            )
+        self.gate_deadzone = float(self.gate_deadzone)
+        if not (0.0 <= self.gate_deadzone < 1.0):
+            raise ValueError(
+                f"GearboxTrackConfig({self.lang}).gate_deadzone must be in [0.0, 1.0), got {self.gate_deadzone}."
+            )
+        self.latest_turn_window_tokens = int(self.latest_turn_window_tokens)
+        if self.latest_turn_window_tokens <= 0:
+            raise ValueError(f"GearboxTrackConfig({self.lang}).latest_turn_window_tokens must be > 0.")
+        self.skip_prefix_positions = int(self.skip_prefix_positions)
+        if self.skip_prefix_positions < 0:
+            raise ValueError(f"GearboxTrackConfig({self.lang}).skip_prefix_positions must be >= 0.")
+
+        if not self.gears:
+            raise ValueError(f"GearboxTrackConfig({self.lang}).gears must be non-empty.")
+        norm_gears: Dict[str, GearboxGearEntry] = {}
+        for g_key, g_entry in self.gears.items():
+            key_str = str(g_key).strip()
+            if g_entry.gear_name != key_str:
+                raise ValueError(
+                    f"GearboxTrackConfig({self.lang}) gear key '{key_str}' mismatches "
+                    f"GearboxGearEntry.gear_name='{g_entry.gear_name}'."
+                )
+            if g_entry.lang != self.lang:
+                raise ValueError(
+                    f"GearboxTrackConfig({self.lang}) gear '{key_str}' has lang='{g_entry.lang}'."
+                )
+            if g_entry.d_model != d_model:
+                raise ValueError(
+                    f"GearboxTrackConfig({self.lang}) gear '{key_str}' d_model={g_entry.d_model} != dial d_model={d_model}."
+                )
+            norm_gears[key_str] = g_entry
+        if set(norm_gears.keys()) != {CANONICAL_GEARBOX_CLUTCH_NAME}:
+            raise ValueError(
+                f"GearboxTrackConfig({self.lang}) requires strictly single clutch "
+                f"'{CANONICAL_GEARBOX_CLUTCH_NAME}', got {sorted(norm_gears.keys())}."
+            )
+        self.gears = norm_gears
+
+        self.default_gear = str(self.default_gear or "").strip()
+        if self.default_gear != CANONICAL_GEARBOX_CLUTCH_NAME:
+            raise ValueError(
+                f"GearboxTrackConfig({self.lang}).default_gear must be '{CANONICAL_GEARBOX_CLUTCH_NAME}', "
+                f"got '{self.default_gear}'."
+            )
+
+    @property
+    def d_model(self) -> int:
+        return self.slice_prose_intent.d_model
+
+    def compute_gate_batch(
+        self,
+        h_src_np: np.ndarray,
+        token_ids: Optional[Any] = None,
+        *,
+        role_ids: Optional[Dict[str, Any]] = None,
+        tokenizer: Optional[Any] = None,
+        special_token_ids: Optional[Set[int]] = None,
+    ) -> Tuple[np.ndarray, List[Dict[str, Any]]]:
+        assert self.slice_prose_intent is not None and self.slice_tech_intent is not None
+        return _compute_dial_gate_batch(
+            h_src_np,
+            expected_d_model=self.d_model,
+            slice_prose_intent=self.slice_prose_intent,
+            slice_tech_intent=self.slice_tech_intent,
+            w_prose=self.w_prose,
+            w_tech=self.w_tech,
+            bias=self.bias,
+            temperature=self.temperature,
+            gate_deadzone=self.gate_deadzone,
+            latest_turn_window_tokens=self.latest_turn_window_tokens,
+            skip_prefix_positions=self.skip_prefix_positions,
+            owner_name=f"GearboxTrack({self.lang})",
+            token_ids=token_ids,
+            role_ids=role_ids,
+            tokenizer=tokenizer,
+            special_token_ids=special_token_ids,
+        )
+
+    def compute_gate(
+        self,
+        h_src_np: np.ndarray,
+        token_ids: Optional[Any] = None,
+        *,
+        role_ids: Optional[Dict[str, Any]] = None,
+        tokenizer: Optional[Any] = None,
+        special_token_ids: Optional[Set[int]] = None,
+    ) -> Union[float, np.ndarray]:
+        h_arr = np.asarray(h_src_np, dtype=np.float32)
+        gates, _ = self.compute_gate_batch(
+            h_arr,
+            token_ids=token_ids,
+            role_ids=role_ids,
+            tokenizer=tokenizer,
+            special_token_ids=special_token_ids,
+        )
+        if h_arr.ndim == 2 or gates.shape[0] == 1:
+            return float(gates[0])
+        return gates
+
+
+@dataclass
+class GearboxRuntimeConfig:
+    """Declarative runtime configuration for Gearbox v2 Turn-Local Ephemeral Clutch (`invoker #021`)."""
+
+    gearbox_id: str = "qwen3_8b_gearbox_v2"
+    format_id: str = GEARBOX_CLUTCH_FORMAT_ID
+    model_repo: str = "Qwen/Qwen3-8B"
+    tracks: Dict[str, GearboxTrackConfig] = field(default_factory=dict)
+    fade_schedule: GearboxFadeSchedule = field(default_factory=GearboxFadeSchedule)
+    require_chat_turn: bool = True
+
+    def __post_init__(self) -> None:
+        self.gearbox_id = str(self.gearbox_id or "").strip() or "qwen3_8b_gearbox_v2"
+        self.format_id = str(self.format_id or "").strip()
+        if self.format_id not in GEARBOX_FORMAT_IDS:
+            raise ValueError(
+                f"Unsupported Gearbox format_id '{self.format_id}'; expected one of {sorted(GEARBOX_FORMAT_IDS)}."
+            )
+        self.model_repo = str(self.model_repo or "").strip() or "Qwen/Qwen3-8B"
+        if not self.tracks:
+            raise ValueError("GearboxRuntimeConfig.tracks must be non-empty.")
+
+        norm_tracks: Dict[str, GearboxTrackConfig] = {}
+        ref_d_model: Optional[int] = None
+        for lang_key, track in self.tracks.items():
+            l_str = str(lang_key).strip().lower()
+            if l_str != track.lang:
+                raise ValueError(
+                    f"GearboxRuntimeConfig track key '{l_str}' mismatches track.lang='{track.lang}'."
+                )
+            if ref_d_model is None:
+                ref_d_model = track.d_model
+            elif track.d_model != ref_d_model:
+                raise ValueError(
+                    f"GearboxRuntimeConfig track '{l_str}' d_model={track.d_model} != {ref_d_model}."
+                )
+            norm_tracks[l_str] = track
+        self.tracks = dict(sorted(norm_tracks.items()))
+        if not isinstance(self.fade_schedule, GearboxFadeSchedule):
+            raise ValueError("GearboxRuntimeConfig.fade_schedule must be a GearboxFadeSchedule.")
+        self.require_chat_turn = bool(self.require_chat_turn)
+
+    @property
+    def langs(self) -> List[str]:
+        return sorted(self.tracks.keys())
+
+    @property
+    def d_model(self) -> int:
+        first_track = next(iter(self.tracks.values()))
+        return first_track.d_model
+
+    def available_gears(self, lang: Optional[str] = None) -> List[str]:
+        if lang is not None:
+            l_norm = str(lang).strip().lower()
+            tr = self.tracks.get(l_norm)
+            return list(tr.gears.keys()) if tr is not None else []
+        return [CANONICAL_GEARBOX_CLUTCH_NAME]
+
+    def resolve_gear(self, lang: str) -> GearboxGearEntry:
+        l_norm = str(lang or "").strip().lower()
+        if l_norm not in self.tracks:
+            raise ValueError(
+                f"Unsupported Gearbox language '{lang}'; loaded tracks={self.langs}."
+            )
+        return self.tracks[l_norm].gears[CANONICAL_GEARBOX_CLUTCH_NAME]
+
+
+def default_gearbox_telemetry(enabled: bool = False) -> Dict[str, Any]:
+    """Return canonical initial Gearbox v2 telemetry dictionary."""
+    return {
+        "enabled": bool(enabled),
+        "lang": "",
+        "gear_name": "",
+        "gate_g": 0.0,
+        "chat_turn_detected": False,
+        "clutch_active": False,
+        "clutch_kv_start": None,
+        "clutch_kv_end": None,
+        "fade_start_step": None,
+        "fade_steps_applied": 0,
+        "decode_step": 0,
+        "last_fade_bias": 0.0,
+        "short_circuited": False,
+        "short_circuit_reason": "",
+    }
+
+
+def _make_gearbox_route_dict(
+    *,
+    enabled: bool,
+    lang: str = "",
+    gear_name: str = "",
+    gate_g: float = 0.0,
+    chat_turn_detected: bool = False,
+    target_split_idx: Optional[int] = None,
+    k_soft: int = 0,
+    clutch_active: bool = False,
+    fade_schedule: Optional[GearboxFadeSchedule] = None,
+    short_circuited: bool = False,
+    short_circuit_reason: str = "",
+) -> Dict[str, Any]:
+    fs = fade_schedule if fade_schedule is not None else GearboxFadeSchedule()
+    tel = default_gearbox_telemetry(enabled=enabled)
+    tel["lang"] = lang
+    tel["gear_name"] = gear_name
+    tel["gate_g"] = float(gate_g)
+    tel["chat_turn_detected"] = bool(chat_turn_detected)
+    tel["clutch_active"] = bool(clutch_active)
+    tel["fade_start_step"] = fs.fade_start_step if enabled else None
+    tel["short_circuited"] = bool(short_circuited)
+    tel["short_circuit_reason"] = str(short_circuit_reason)
+    return {
+        "enabled": bool(enabled),
+        "lang": lang,
+        "gear_name": gear_name,
+        "gate_g": float(gate_g),
+        "chat_turn_detected": bool(chat_turn_detected),
+        "target_split_idx": target_split_idx,
+        "k_soft": int(k_soft),
+        "clutch_active": bool(clutch_active),
+        "fade_start_step": fs.fade_start_step if enabled else None,
+        "fade_biases": tuple(fs.fade_biases),
+        "short_circuited": bool(short_circuited),
+        "short_circuit_reason": str(short_circuit_reason),
+        "telemetry": tel,
+    }
+
+
+def prepare_gearbox_probe_context(
+    tokenizer: Optional[Any],
+    token_ids: Sequence[int],
+    config: "CartridgeRuntimeConfig",
+    *,
+    prompt_text: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Perform O(1) Gearbox v2 routing checks, language detection, and gear validation prior
+    to running the single `dial_layer` forward pass. Returns `(probe_ctx, route_dict)` where
+    `probe_ctx is None` indicates an O(1) short-circuit (zero forward passes required).
+    """
+    gearbox = config.gearbox
+    if gearbox is None or not config.gearbox_enabled:
+        return None, _make_gearbox_route_dict(
+            enabled=False,
+            short_circuited=True,
+            short_circuit_reason="gearbox_disabled",
+        )
+
+    fade_sched = (
+        config.gearbox_fade_schedule_override
+        if config.gearbox_fade_schedule_override is not None
+        else gearbox.fade_schedule
+    )
+    require_chat = (
+        gearbox.require_chat_turn
+        if config.gearbox_require_chat_turn is None
+        else bool(config.gearbox_require_chat_turn)
+    )
+
+    ids_list = [int(t) for t in token_ids]
+    role_ids = resolve_chat_role_token_ids(tokenizer)
+    split_idx = find_assistant_header_index(ids_list, role_ids)
+    chat_detected = (split_idx is not None) or has_chat_turn_marker(ids_list, role_ids)
+
+    if len(ids_list) <= 1:
+        return None, _make_gearbox_route_dict(
+            enabled=True,
+            chat_turn_detected=chat_detected,
+            fade_schedule=fade_sched,
+            short_circuited=True,
+            short_circuit_reason="empty_or_single_token",
+        )
+
+    if require_chat and split_idx is None:
+        return None, _make_gearbox_route_dict(
+            enabled=True,
+            chat_turn_detected=chat_detected,
+            fade_schedule=fade_sched,
+            short_circuited=True,
+            short_circuit_reason="missing_assistant_header",
+        )
+
+    if config.gearbox_lang_override is not None and str(config.gearbox_lang_override).strip():
+        eff_lang = str(config.gearbox_lang_override).strip().lower()
+    else:
+        if prompt_text is not None:
+            user_text = extract_latest_user_text(prompt_text)
+        elif tokenizer is not None and hasattr(tokenizer, "decode"):
+            bounds = _find_latest_user_turn_bounds(ids_list, role_ids)
+            if bounds is not None:
+                user_ids_slice = ids_list[bounds[1] : bounds[2]]
+            else:
+                user_ids_slice = ids_list
+            try:
+                user_text = str(tokenizer.decode(user_ids_slice, skip_special_tokens=True) or "")
+            except Exception:
+                user_text = ""
+        else:
+            user_text = ""
+        eff_lang = detect_turn_language(user_text)
+
+    if eff_lang not in gearbox.tracks:
+        return None, _make_gearbox_route_dict(
+            enabled=True,
+            lang=eff_lang,
+            chat_turn_detected=chat_detected,
+            target_split_idx=split_idx,
+            fade_schedule=fade_sched,
+            short_circuited=True,
+            short_circuit_reason=f"unsupported_lang:{eff_lang}",
+        )
+
+    track = gearbox.tracks[eff_lang]
+    gear_entry = gearbox.resolve_gear(eff_lang)
+    probe_ids = extract_latest_user_probe_ids(ids_list, role_ids) or ids_list
+    ctx: Dict[str, Any] = {
+        "lang": eff_lang,
+        "track": track,
+        "gear_entry": gear_entry,
+        "probe_ids": probe_ids,
+        "role_ids": role_ids,
+        "split_idx": split_idx,
+        "chat_detected": chat_detected,
+        "fade_schedule": fade_sched,
+    }
+    return ctx, {}
+
+
+def finalize_gearbox_probe_route(
+    probe_ctx: Dict[str, Any],
+    h_dial_np: np.ndarray,
+    config: "CartridgeRuntimeConfig",
+) -> Dict[str, Any]:
+    """Compute `gate_g` and finalize the Gearbox v2 route dictionary from `dial_layer` hidden states."""
+    track: GearboxTrackConfig = probe_ctx["track"]
+    gear_entry: GearboxGearEntry = probe_ctx["gear_entry"]
+    role_ids: Dict[str, Any] = probe_ctx["role_ids"]
+    merged_special: Set[int] = set(config.special_token_ids)
+    merged_special.update(role_ids.get("special_ids") or set())
+
+    gate_g = float(
+        track.compute_gate(
+            h_dial_np,
+            token_ids=probe_ctx["probe_ids"],
+            role_ids=role_ids,
+            special_token_ids=merged_special,
+        )
+    )
+    split_idx = probe_ctx["split_idx"]
+    clutch_active = bool(gate_g > 0.0 and split_idx is not None and gear_entry.k_soft > 0)
+    return _make_gearbox_route_dict(
+        enabled=True,
+        lang=probe_ctx["lang"],
+        gear_name=gear_entry.gear_name,
+        gate_g=gate_g,
+        chat_turn_detected=probe_ctx["chat_detected"],
+        target_split_idx=split_idx,
+        k_soft=gear_entry.k_soft,
+        clutch_active=clutch_active,
+        fade_schedule=probe_ctx["fade_schedule"],
+        short_circuited=False,
+        short_circuit_reason="",
+    )
+
+
+def default_faceted_concept_telemetry(enabled: bool = False) -> Dict[str, Any]:
+    """Return canonical initial Cartridge v2.3 Slot 4 Faceted Concept telemetry dictionary."""
+    return {
+        "enabled": bool(enabled),
+        "chat_turn_detected": False,
+        "matched_entities": [],
+        "type_ee_hits": [],
+        "type_ef_scores": {},
+        "winning_facets": [],
+        "stage": None,
+        "stage_blocked_facets": [],
+        "stage_shield_applied": False,
+        "capsule_active": False,
+        "capsule_text": "",
+        "capsule_num_tokens": 0,
+        "capsule_kv_start": None,
+        "capsule_kv_end": None,
+        "fade_start_step": None,
+        "fade_steps_applied": 0,
+        "decode_step": 0,
+        "last_fade_bias": 0.0,
+        "short_circuited": False,
+        "short_circuit_reason": "",
+        "probe_forward_layers": [],
+    }
+
+
+def _make_faceted_concept_route_dict(
+    *,
+    enabled: bool,
+    chat_turn_detected: bool = False,
+    target_split_idx: Optional[int] = None,
+    capsule_active: bool = False,
+    capsule_text: str = "",
+    capsule_token_ids: Optional[Sequence[int]] = None,
+    matched_entities: Optional[Sequence[str]] = None,
+    type_ee_hits: Optional[Sequence[str]] = None,
+    type_ef_scores: Optional[Mapping[str, float]] = None,
+    winning_facets: Optional[Sequence[str]] = None,
+    stage: Optional[int] = None,
+    stage_blocked_facets: Optional[Sequence[str]] = None,
+    stage_shield_applied: bool = False,
+    fade_start_step: Optional[int] = 64,
+    fade_biases: Sequence[float] = (-2.0, -5.0, -10.0, -10000.0),
+    short_circuited: bool = False,
+    short_circuit_reason: str = "",
+    probe_forward_layers: Optional[Sequence[int]] = None,
+) -> Dict[str, Any]:
+    cap_ids = [int(t) for t in (capsule_token_ids or ())]
+    m_ents = list(matched_entities or ())
+    ee_hits = list(type_ee_hits or ())
+    ef_scores = {str(k): float(v) for k, v in (type_ef_scores or {}).items()}
+    winners = list(winning_facets or ())
+    blocked = list(stage_blocked_facets or ())
+    p_layers = [int(l) for l in (probe_forward_layers or ())]
+    tel = default_faceted_concept_telemetry(enabled=enabled)
+    tel["chat_turn_detected"] = bool(chat_turn_detected)
+    tel["matched_entities"] = list(m_ents)
+    tel["type_ee_hits"] = list(ee_hits)
+    tel["type_ef_scores"] = dict(ef_scores)
+    tel["winning_facets"] = list(winners)
+    tel["stage"] = int(stage) if stage is not None else None
+    tel["stage_blocked_facets"] = list(blocked)
+    tel["stage_shield_applied"] = bool(stage_shield_applied)
+    tel["capsule_active"] = bool(capsule_active)
+    tel["capsule_text"] = str(capsule_text)
+    tel["capsule_num_tokens"] = len(cap_ids)
+    tel["fade_start_step"] = int(fade_start_step) if (enabled and fade_start_step is not None) else None
+    tel["short_circuited"] = bool(short_circuited)
+    tel["short_circuit_reason"] = str(short_circuit_reason)
+    tel["probe_forward_layers"] = list(p_layers)
+    return {
+        "enabled": bool(enabled),
+        "chat_turn_detected": bool(chat_turn_detected),
+        "target_split_idx": target_split_idx,
+        "capsule_active": bool(capsule_active),
+        "capsule_text": str(capsule_text),
+        "capsule_token_ids": cap_ids,
+        "k_cap": len(cap_ids),
+        "matched_entities": m_ents,
+        "type_ee_hits": ee_hits,
+        "type_ef_scores": ef_scores,
+        "winning_facets": winners,
+        "stage": int(stage) if stage is not None else None,
+        "stage_blocked_facets": blocked,
+        "stage_shield_applied": bool(stage_shield_applied),
+        "fade_start_step": int(fade_start_step) if (enabled and fade_start_step is not None) else None,
+        "fade_biases": tuple(float(b) for b in fade_biases),
+        "short_circuited": bool(short_circuited),
+        "short_circuit_reason": str(short_circuit_reason),
+        "probe_forward_layers": p_layers,
+        "telemetry": tel,
+    }
+
+
+def _decode_latest_user_text_from_ids(
+    tokenizer: Optional[Any],
+    ids_list: List[int],
+    role_ids: Optional[Dict[str, Any]],
+) -> str:
+    if tokenizer is None or not hasattr(tokenizer, "decode"):
+        return ""
+    bounds = _find_latest_user_turn_bounds(ids_list, role_ids)
+    user_ids_slice = ids_list[bounds[1] : bounds[2]] if bounds is not None else ids_list
+    try:
+        return str(tokenizer.decode(user_ids_slice, skip_special_tokens=True) or "")
+    except Exception:
+        return ""
+
+
+def prepare_faceted_concept_probe_context(
+    tokenizer: Optional[Any],
+    token_ids: Sequence[int],
+    config: "CartridgeRuntimeConfig",
+    *,
+    prompt_text: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Perform latest-turn entity lexical gating (`A == 0` -> O(1) short-circuit with 0 forward passes)
+    and zero-matrix `Type-EE` evaluation prior to any `Type-EF` hidden-state probe pass.
+    """
+    pack = config.faceted_concepts
+    if pack is None or not config.faceted_concepts_enabled:
+        return None, _make_faceted_concept_route_dict(
+            enabled=False,
+            short_circuited=True,
+            short_circuit_reason="concepts_disabled",
+        )
+
+    ids_list = [int(t) for t in token_ids]
+    role_ids = resolve_chat_role_token_ids(tokenizer)
+    split_idx = find_assistant_header_index(ids_list, role_ids)
+    chat_detected = (split_idx is not None) or has_chat_turn_marker(ids_list, role_ids)
+    eff_stage = config.concept_stage
+
+    if len(ids_list) <= 1:
+        return None, _make_faceted_concept_route_dict(
+            enabled=True,
+            chat_turn_detected=chat_detected,
+            stage=eff_stage,
+            fade_start_step=pack.fade_start_step,
+            fade_biases=pack.fade_biases,
+            short_circuited=True,
+            short_circuit_reason="empty_or_single_token",
+        )
+
+    if pack.require_chat_turn and split_idx is None:
+        return None, _make_faceted_concept_route_dict(
+            enabled=True,
+            chat_turn_detected=chat_detected,
+            stage=eff_stage,
+            fade_start_step=pack.fade_start_step,
+            fade_biases=pack.fade_biases,
+            short_circuited=True,
+            short_circuit_reason="missing_assistant_header",
+        )
+
+    if prompt_text is not None:
+        user_text = extract_latest_user_text(prompt_text)
+    else:
+        user_text = _decode_latest_user_text_from_ids(tokenizer, ids_list, role_ids)
+
+    matched_entities: List[str] = []
+    for eid, ent in pack.entities.items():
+        if match_entity_aliases(user_text, ent.anchor_aliases, ent.exclude_aliases):
+            matched_entities.append(eid)
+            continue
+        for fac in pack.facets:
+            if (
+                fac.enabled
+                and fac.entity_id == eid
+                and match_entity_aliases(user_text, fac.anchor_aliases, ent.exclude_aliases)
+            ):
+                matched_entities.append(eid)
+                break
+
+    if not matched_entities:
+        return None, _make_faceted_concept_route_dict(
+            enabled=True,
+            chat_turn_detected=chat_detected,
+            target_split_idx=split_idx,
+            stage=eff_stage,
+            fade_start_step=pack.fade_start_step,
+            fade_biases=pack.fade_biases,
+            short_circuited=True,
+            short_circuit_reason="no_entity_match",
+        )
+
+    matched_set = set(matched_entities)
+    ee_candidates: List[ConceptFacetItem] = []
+    ef_candidates: List[ConceptFacetItem] = []
+    for fac in pack.facets:
+        if not fac.enabled or fac.entity_id not in matched_set:
+            continue
+        ent = pack.entities[fac.entity_id]
+        if not match_entity_aliases(user_text, fac.anchor_aliases, ent.exclude_aliases):
+            continue
+        if fac.facet_type == "type_ee":
+            if match_entity_aliases(user_text, fac.secondary_aliases, ent.exclude_aliases):
+                ee_candidates.append(fac)
+        elif fac.facet_type == "type_ef":
+            ef_candidates.append(fac)
+
+    probe_ids = extract_latest_user_probe_ids(ids_list, role_ids) or ids_list
+    required_layers = sorted({int(f.src_layer) for f in ef_candidates})
+    ctx: Dict[str, Any] = {
+        "pack": pack,
+        "user_text": user_text,
+        "probe_ids": probe_ids,
+        "role_ids": role_ids,
+        "split_idx": split_idx,
+        "chat_detected": chat_detected,
+        "matched_entities": matched_entities,
+        "ee_candidates": ee_candidates,
+        "ef_candidates": ef_candidates,
+        "required_layers": required_layers,
+    }
+    if not ef_candidates:
+        return None, finalize_faceted_concept_route(
+            ctx, {}, config, tokenizer=tokenizer
+        )
+    return ctx, {}
+
+
+def finalize_faceted_concept_route(
+    probe_ctx: Dict[str, Any],
+    hidden_by_layer: Mapping[int, np.ndarray],
+    config: "CartridgeRuntimeConfig",
+    *,
+    tokenizer: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Score `Type-EF` facets across `hidden_by_layer`, apply `stage_range` locking + lateral
+    competition + `top_k` arbitration, and format/tokenize the ephemeral micro-capsule.
+    """
+    pack: FacetedConceptConfig = probe_ctx["pack"]
+    role_ids: Dict[str, Any] = probe_ctx["role_ids"]
+    probe_ids: List[int] = probe_ctx["probe_ids"]
+    split_idx: Optional[int] = probe_ctx["split_idx"]
+    eff_stage = config.concept_stage
+    eff_top_k = (
+        int(config.concept_top_k_override)
+        if config.concept_top_k_override is not None
+        else int(pack.top_k)
+    )
+
+    merged_special: Set[int] = set(config.special_token_ids)
+    merged_special.update(role_ids.get("special_ids") or set())
+
+    type_ef_scores: Dict[str, float] = {}
+    stage_blocked_facets: List[str] = []
+    active_ef: List[Tuple[ConceptFacetItem, float]] = []
+
+    for fac in probe_ctx["ef_candidates"]:
+        h_layer = hidden_by_layer.get(int(fac.src_layer))
+        raw_gate = 0.0
+        if h_layer is not None:
+            h_arr = np.asarray(h_layer, dtype=np.float32)
+            if h_arr.ndim == 3:
+                h_arr = h_arr[0]
+            if h_arr.ndim == 2 and h_arr.shape[0] > 0:
+                _, _, win_mask = locate_latest_user_window(
+                    probe_ids,
+                    seq_len=h_arr.shape[0],
+                    latest_turn_window_tokens=fac.latest_turn_window_tokens,
+                    skip_prefix_positions=fac.skip_prefix_positions,
+                    role_ids=role_ids,
+                    special_token_ids=merged_special,
+                )
+                if np.any(win_mask):
+                    raw_gate, _ = fac.score_hidden_window(h_arr[win_mask])
+        type_ef_scores[fac.facet_id] = float(raw_gate)
+        if raw_gate > 0.0:
+            if fac.matches_stage(eff_stage):
+                active_ef.append((fac, float(raw_gate)))
+            elif eff_stage is not None and int(eff_stage) < int(fac.stage_range[0]):
+                stage_blocked_facets.append(fac.facet_id)
+
+    type_ee_hits: List[str] = []
+    active_ee: List[ConceptFacetItem] = []
+    for fac in probe_ctx["ee_candidates"]:
+        if fac.matches_stage(eff_stage):
+            type_ee_hits.append(fac.facet_id)
+            active_ee.append(fac)
+        elif eff_stage is not None and int(eff_stage) < int(fac.stage_range[0]):
+            stage_blocked_facets.append(fac.facet_id)
+
+    comp_ef: List[Tuple[ConceptFacetItem, float]] = []
+    if active_ef:
+        max_ef = max(g for _, g in active_ef)
+        comp_ef = [
+            (f, g) for f, g in active_ef if g >= pack.sibling_competition_ratio * max_ef
+        ]
+        comp_ef.sort(key=lambda item: (item[1], item[0].priority, item[0].facet_id), reverse=True)
+
+    active_ee.sort(key=lambda f: (f.priority, f.facet_id), reverse=True)
+    ordered_candidates: List[ConceptFacetItem] = list(active_ee) + [f for f, _ in comp_ef]
+
+    def _encode_text(txt: str) -> List[int]:
+        if tokenizer is not None and hasattr(tokenizer, "encode"):
+            return [int(t) for t in tokenizer.encode(txt, add_special_tokens=False)]
+        return []
+
+    shield_needed = bool(
+        pack.stage_shield_enabled and eff_stage is not None and len(stage_blocked_facets) > 0
+    )
+    shield_str = (
+        f"当前仅至第{int(eff_stage)}阶段，后续未发生，勿剧透未来结局。" if shield_needed else ""
+    )
+
+    winners: List[ConceptFacetItem] = []
+    capsule_text = ""
+    capsule_token_ids: List[int] = []
+    stage_shield_applied = False
+
+    if ordered_candidates:
+        selected: List[ConceptFacetItem] = []
+        for cand in ordered_candidates:
+            if len(selected) >= eff_top_k:
+                break
+            trial = selected + [cand]
+            seen_ents: List[str] = []
+            for item in trial:
+                if item.entity_id not in seen_ents:
+                    seen_ents.append(item.entity_id)
+            body_parts = [pack.entities[eid].core_capsule for eid in seen_ents]
+            body_parts.extend(item.capsule_text for item in trial)
+            if shield_str:
+                body_parts.append(shield_str)
+            trial_text = pack.capsule_prefix_template.format(body=" ".join(body_parts))
+            trial_ids = _encode_text(trial_text)
+            if selected and trial_ids and len(trial_ids) > pack.max_capsule_tokens:
+                continue
+            selected = trial
+
+        winners = selected or [ordered_candidates[0]]
+        seen_ents = []
+        for item in winners:
+            if item.entity_id not in seen_ents:
+                seen_ents.append(item.entity_id)
+        body_parts = [pack.entities[eid].core_capsule for eid in seen_ents]
+        body_parts.extend(item.capsule_text for item in winners)
+        if shield_str:
+            body_parts.append(shield_str)
+            stage_shield_applied = True
+        capsule_text = pack.capsule_prefix_template.format(body=" ".join(body_parts))
+        capsule_token_ids = _encode_text(capsule_text)
+        if not capsule_token_ids:
+            # Fallback to pre-tokenized cached arrays when tokenizer is omitted in unit tests
+            fallback_ids: List[int] = []
+            for eid in seen_ents:
+                ct = pack.entities[eid].core_token_ids
+                if ct is not None:
+                    fallback_ids.extend(int(t) for t in ct.tolist())
+            for item in winners:
+                if item.capsule_token_ids is not None:
+                    fallback_ids.extend(int(t) for t in item.capsule_token_ids.tolist())
+            capsule_token_ids = fallback_ids
+        if len(capsule_token_ids) > pack.max_capsule_tokens:
+            capsule_token_ids = capsule_token_ids[: pack.max_capsule_tokens]
+    elif shield_needed:
+        ent_id = probe_ctx["matched_entities"][0]
+        body_parts = [pack.entities[ent_id].core_capsule, shield_str]
+        capsule_text = pack.capsule_prefix_template.format(body=" ".join(body_parts))
+        capsule_token_ids = _encode_text(capsule_text)
+        if not capsule_token_ids and pack.entities[ent_id].core_token_ids is not None:
+            capsule_token_ids = [int(t) for t in pack.entities[ent_id].core_token_ids.tolist()]
+        if len(capsule_token_ids) > pack.max_capsule_tokens:
+            capsule_token_ids = capsule_token_ids[: pack.max_capsule_tokens]
+        stage_shield_applied = bool(len(capsule_token_ids) > 0)
+
+    capsule_active = bool(len(capsule_token_ids) > 0 and split_idx is not None)
+    short_circuited = not capsule_active
+    short_reason = (
+        ""
+        if capsule_active
+        else ("stage_blocked_all" if stage_blocked_facets else "zero_facet_gate")
+    )
+
+    return _make_faceted_concept_route_dict(
+        enabled=True,
+        chat_turn_detected=probe_ctx["chat_detected"],
+        target_split_idx=split_idx,
+        capsule_active=capsule_active,
+        capsule_text=capsule_text if capsule_active else "",
+        capsule_token_ids=capsule_token_ids if capsule_active else (),
+        matched_entities=probe_ctx["matched_entities"],
+        type_ee_hits=type_ee_hits,
+        type_ef_scores=type_ef_scores,
+        winning_facets=[f.facet_id for f in winners],
+        stage=eff_stage,
+        stage_blocked_facets=stage_blocked_facets,
+        stage_shield_applied=stage_shield_applied if capsule_active else False,
+        fade_start_step=pack.fade_start_step,
+        fade_biases=pack.fade_biases,
+        short_circuited=short_circuited,
+        short_circuit_reason=short_reason,
+        probe_forward_layers=probe_ctx.get("required_layers") or (),
+    )
+
+
+def _resolve_gearbox_safetensors_path(path: str, prefix: str = "qwen3_8b_gearbox_v2") -> str:
+    if os.path.isfile(path):
+        return path
+    if os.path.isdir(path):
+        for cand_name in (
+            f"{prefix}.safetensors",
+            "qwen3_8b_gearbox_v2.safetensors",
+            "qwen3_8b_gearbox_v2_stage1b.safetensors",
+        ):
+            preferred = os.path.join(path, cand_name)
+            if os.path.isfile(preferred):
+                return preferred
+        cands = sorted(
+            os.path.join(path, fname)
+            for fname in os.listdir(path)
+            if fname.endswith(".safetensors") and "gearbox" in fname.lower()
+        )
+        if len(cands) == 1:
+            return cands[0]
+        all_st = sorted(
+            os.path.join(path, fname)
+            for fname in os.listdir(path)
+            if fname.endswith(".safetensors")
+        )
+        if len(all_st) == 1:
+            return all_st[0]
+        if len(cands) > 1:
+            raise ValueError(f"Ambiguous Gearbox v2 .safetensors files in '{path}': {cands}")
+        raise FileNotFoundError(f"No Gearbox v2 .safetensors asset found in directory '{path}'.")
+    raise FileNotFoundError(f"Gearbox v2 asset path not found: {path}")
+
+
+def _read_gearbox_config_metadata(path: str) -> Dict[str, Any]:
+    stem, _ = os.path.splitext(path)
+    cfg_path = f"{stem}_config.json"
+    if os.path.isfile(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError(f"Gearbox config '{cfg_path}' must be a JSON object.")
+        return data
+    try:
+        with safe_open(path, framework="numpy") as f:
+            meta = f.metadata()
+        if isinstance(meta, dict):
+            if meta.get("gearbox_config"):
+                raw = meta["gearbox_config"]
+                parsed = json.loads(raw) if isinstance(raw, str) else raw
+                if isinstance(parsed, dict):
+                    if "format" not in parsed and meta.get("format"):
+                        parsed["format"] = meta["format"]
+                    return parsed
+            if meta.get("format"):
+                return {"format": meta["format"]}
+    except Exception:
+        pass
+    return {}
+
+
+def load_gearbox_v2_safetensors(
+    path: str,
+    prefix: str = "qwen3_8b_gearbox_v2",
+) -> GearboxRuntimeConfig:
+    """
+    Load an upstream `invoker #021` Gearbox v2 single-clutch artifact (`.safetensors` + `_config.json` or
+    embedded `gearbox_config` metadata), accepting `gearbox_v2_clutch` and single-clutch `gearbox_v2_stage1a`.
+    """
+    st_path = _resolve_gearbox_safetensors_path(path, prefix=prefix)
+    tensors = _load_bridge_raw_tensors(st_path)
+    cfg = _read_gearbox_config_metadata(st_path)
+
+    raw_fmt = cfg.get("format")
+    fmt = str(raw_fmt).strip() if raw_fmt is not None else GEARBOX_CLUTCH_FORMAT_ID
+    if fmt == "gearbox_v2_multigear" or fmt not in GEARBOX_FORMAT_IDS:
+        raise ValueError(
+            f"Unsupported or retired multi-gear Gearbox format '{fmt}' in '{st_path}'; "
+            f"expected one of {sorted(GEARBOX_FORMAT_IDS)}."
+        )
+
+    fade_sec = cfg.get("fade_schedule") if isinstance(cfg.get("fade_schedule"), dict) else {}
+    raw_fade_start = _pick_first_non_none(
+        fade_sec.get("fade_start_step"),
+        cfg.get("fade_start_step"),
+        64,
+    )
+    raw_fade_biases = _pick_first_non_none(
+        fade_sec.get("fade_biases"),
+        cfg.get("fade_biases"),
+        (-2.0, -5.0, -10.0, -10000.0),
+    )
+    fade_schedule = GearboxFadeSchedule(
+        fade_start_step=int(raw_fade_start) if raw_fade_start is not None else None,
+        fade_biases=tuple(float(x) for x in raw_fade_biases),
+    )
+
+    tracks_cfg = cfg.get("tracks") if isinstance(cfg.get("tracks"), dict) else {}
+    top_dial_sec = cfg.get("dial") if isinstance(cfg.get("dial"), dict) else {}
+    top_gears_sec = cfg.get("gears") if isinstance(cfg.get("gears"), dict) else {}
+
+    discovered_langs: List[str] = []
+    if isinstance(cfg.get("langs"), (list, tuple)) and cfg["langs"]:
+        discovered_langs = [str(l).strip().lower() for l in cfg["langs"]]
+    elif tracks_cfg:
+        discovered_langs = sorted(str(l).strip().lower() for l in tracks_cfg.keys())
+    else:
+        lang_set: Set[str] = set()
+        for k in tensors.keys():
+            m = re.match(r"^([a-z]{2})__dial_prose_W_enc$", k)
+            if m:
+                lang_set.add(m.group(1))
+        discovered_langs = sorted(lang_set)
+
+    if not discovered_langs:
+        raise ValueError(f"Could not discover any language tracks in Gearbox v2 asset '{st_path}'.")
+
+    tracks: Dict[str, GearboxTrackConfig] = {}
+    for lang in discovered_langs:
+        t_sec = tracks_cfg.get(lang) if isinstance(tracks_cfg.get(lang), dict) else {}
+        d_sec = t_sec.get("dial") if isinstance(t_sec.get("dial"), dict) else top_dial_sec
+        dial_layer = int(
+            _pick_first_non_none(
+                t_sec.get("dial_layer"),
+                d_sec.get("layer"),
+                cfg.get("dial_layer"),
+                12,
+            )
+        )
+        prose_sec = d_sec.get("prose") if isinstance(d_sec.get("prose"), dict) else {}
+        tech_sec = d_sec.get("tech") if isinstance(d_sec.get("tech"), dict) else {}
+        prose_apply_b_dec = bool(
+            _pick_first_non_none(
+                prose_sec.get("apply_b_dec_to_input"),
+                d_sec.get("prose_apply_b_dec_to_input"),
+                d_sec.get("apply_b_dec_to_input"),
+                cfg.get("apply_b_dec_to_input"),
+                False,
+            )
+        )
+        tech_apply_b_dec = bool(
+            _pick_first_non_none(
+                tech_sec.get("apply_b_dec_to_input"),
+                d_sec.get("tech_apply_b_dec_to_input"),
+                d_sec.get("apply_b_dec_to_input"),
+                cfg.get("apply_b_dec_to_input"),
+                False,
+            )
+        )
+
+        p_prefix = f"{lang}__dial_prose"
+        t_prefix = f"{lang}__dial_tech"
+        slice_prose = AlidadeDialSlice(
+            layer=dial_layer,
+            factor_name="A",
+            feature_indices=np.ascontiguousarray(tensors[f"{p_prefix}_feature_indices"], dtype=np.int64),
+            W_enc=np.ascontiguousarray(tensors[f"{p_prefix}_W_enc"], dtype=np.float32),
+            b_enc=np.ascontiguousarray(tensors[f"{p_prefix}_b_enc"], dtype=np.float32),
+            theta=np.ascontiguousarray(tensors[f"{p_prefix}_theta"], dtype=np.float32),
+            ref_levels_p75=np.ascontiguousarray(tensors[f"{p_prefix}_ref_levels_p75"], dtype=np.float32),
+            apply_b_dec_to_input=prose_apply_b_dec,
+            b_dec=(
+                np.ascontiguousarray(tensors[f"{p_prefix}_b_dec"], dtype=np.float32)
+                if f"{p_prefix}_b_dec" in tensors
+                else None
+            ),
+        )
+        slice_tech = AlidadeDialSlice(
+            layer=dial_layer,
+            factor_name="B",
+            feature_indices=np.ascontiguousarray(tensors[f"{t_prefix}_feature_indices"], dtype=np.int64),
+            W_enc=np.ascontiguousarray(tensors[f"{t_prefix}_W_enc"], dtype=np.float32),
+            b_enc=np.ascontiguousarray(tensors[f"{t_prefix}_b_enc"], dtype=np.float32),
+            theta=np.ascontiguousarray(tensors[f"{t_prefix}_theta"], dtype=np.float32),
+            ref_levels_p75=np.ascontiguousarray(tensors[f"{t_prefix}_ref_levels_p75"], dtype=np.float32),
+            apply_b_dec_to_input=tech_apply_b_dec,
+            b_dec=(
+                np.ascontiguousarray(tensors[f"{t_prefix}_b_dec"], dtype=np.float32)
+                if f"{t_prefix}_b_dec" in tensors
+                else None
+            ),
+        )
+
+        track_gears_meta = t_sec.get("gears") if isinstance(t_sec.get("gears"), dict) else top_gears_sec
+        gear_prefix_re = re.compile(rf"^{re.escape(lang)}__gear_(.+)__p_soft$")
+        tensor_gear_names = sorted(
+            m.group(1)
+            for k in tensors.keys()
+            for m in [gear_prefix_re.match(k)]
+            if m is not None
+        )
+        cand_gear_names: List[str] = list(tensor_gear_names)
+        if isinstance(track_gears_meta, dict):
+            for g_name in track_gears_meta.keys():
+                if g_name not in cand_gear_names and f"{lang}__gear_{g_name}__p_soft" in tensors:
+                    cand_gear_names.append(g_name)
+
+        if not cand_gear_names:
+            raise ValueError(f"No gear p_soft tensors found for lang='{lang}' in '{st_path}'.")
+        if cand_gear_names != [CANONICAL_GEARBOX_CLUTCH_NAME]:
+            raise ValueError(
+                f"Gearbox track '{lang}' in '{st_path}' must contain strictly single clutch "
+                f"'{CANONICAL_GEARBOX_CLUTCH_NAME}', got {cand_gear_names}."
+            )
+
+        gears_dict: Dict[str, GearboxGearEntry] = {}
+        for g_name in cand_gear_names:
+            p_soft_arr = np.ascontiguousarray(tensors[f"{lang}__gear_{g_name}__p_soft"], dtype=np.float32)
+            g_meta = (
+                track_gears_meta.get(g_name)
+                if isinstance(track_gears_meta, dict) and isinstance(track_gears_meta.get(g_name), dict)
+                else {}
+            )
+            gears_dict[g_name] = GearboxGearEntry(
+                gear_name=g_name,
+                lang=lang,
+                p_soft=p_soft_arr,
+                r0=float(_pick_first_non_none(g_meta.get("r0"), 1.0)),
+                manifold_band_ratio=float(_pick_first_non_none(g_meta.get("manifold_band_ratio"), 0.25)),
+                k_soft=int(_pick_first_non_none(g_meta.get("k_soft"), p_soft_arr.shape[0])),
+                system_prompt=str(_pick_first_non_none(g_meta.get("system_prompt"), "")),
+                kl_window_tokens=int(_pick_first_non_none(g_meta.get("kl_window_tokens"), 48)),
+                slot_mode=str(_pick_first_non_none(g_meta.get("slot_mode"), "turn_local_pre_assistant")),
+            )
+
+        default_gear = str(
+            _pick_first_non_none(
+                t_sec.get("default_gear"),
+                cfg.get("default_gear"),
+                "P_prose" if "P_prose" in gears_dict else cand_gear_names[0],
+            )
+        )
+        tracks[lang] = GearboxTrackConfig(
+            lang=lang,
+            dial_layer=dial_layer,
+            slice_prose_intent=slice_prose,
+            slice_tech_intent=slice_tech,
+            w_prose=np.ascontiguousarray(tensors[f"{lang}__dial_w_prose"], dtype=np.float32),
+            w_tech=np.ascontiguousarray(tensors[f"{lang}__dial_w_tech"], dtype=np.float32),
+            bias=float(_pick_first_non_none(d_sec.get("bias"), cfg.get("bias"), -0.6493061443340549)),
+            temperature=float(_pick_first_non_none(d_sec.get("temperature"), cfg.get("temperature"), 0.5)),
+            gate_deadzone=float(_pick_first_non_none(d_sec.get("gate_deadzone"), cfg.get("gate_deadzone"), 0.25)),
+            latest_turn_window_tokens=int(
+                _pick_first_non_none(
+                    d_sec.get("latest_turn_window_tokens"), cfg.get("latest_turn_window_tokens"), 96
+                )
+            ),
+            skip_prefix_positions=int(
+                _pick_first_non_none(
+                    d_sec.get("skip_prefix_positions"), cfg.get("skip_prefix_positions"), 2
+                )
+            ),
+            gears=gears_dict,
+            default_gear=default_gear,
+        )
+
+    stem_name = os.path.splitext(os.path.basename(st_path))[0]
+    return GearboxRuntimeConfig(
+        gearbox_id=str(_pick_first_non_none(cfg.get("gearbox_id"), stem_name)),
+        format_id=fmt,
+        model_repo=str(_pick_first_non_none(cfg.get("model_repo"), cfg.get("base_model"), "Qwen/Qwen3-8B")),
+        tracks=tracks,
+        fade_schedule=fade_schedule,
+        require_chat_turn=bool(_pick_first_non_none(cfg.get("require_chat_turn"), True)),
+    )
+
+
+def save_gearbox_v2_safetensors(
+    path: str,
+    config: GearboxRuntimeConfig,
+) -> Tuple[str, str]:
+    """Serialize a single-clutch `GearboxRuntimeConfig` (`gearbox_v2_clutch`) into `.safetensors` + `_config.json`."""
+    if os.path.isdir(path) or not path.endswith(".safetensors"):
+        os.makedirs(path, exist_ok=True)
+        out_st_path = os.path.join(path, f"{config.gearbox_id}.safetensors")
+    else:
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        out_st_path = path
+
+    fmt = GEARBOX_CLUTCH_FORMAT_ID
+
+    tensors: Dict[str, np.ndarray] = {}
+    tracks_cfg: Dict[str, Any] = {}
+    for lang, tr in sorted(config.tracks.items()):
+        sp = tr.slice_prose_intent
+        st = tr.slice_tech_intent
+        assert sp is not None and st is not None
+        tensors[f"{lang}__dial_prose_feature_indices"] = np.ascontiguousarray(sp.feature_indices, dtype=np.int64)
+        tensors[f"{lang}__dial_prose_W_enc"] = np.ascontiguousarray(sp.W_enc, dtype=np.float32)
+        tensors[f"{lang}__dial_prose_b_enc"] = np.ascontiguousarray(sp.b_enc, dtype=np.float32)
+        tensors[f"{lang}__dial_prose_theta"] = np.ascontiguousarray(sp.theta, dtype=np.float32)
+        tensors[f"{lang}__dial_prose_ref_levels_p75"] = np.ascontiguousarray(sp.ref_levels_p75, dtype=np.float32)
+        if sp.b_dec is not None:
+            tensors[f"{lang}__dial_prose_b_dec"] = np.ascontiguousarray(sp.b_dec, dtype=np.float32)
+
+        tensors[f"{lang}__dial_tech_feature_indices"] = np.ascontiguousarray(st.feature_indices, dtype=np.int64)
+        tensors[f"{lang}__dial_tech_W_enc"] = np.ascontiguousarray(st.W_enc, dtype=np.float32)
+        tensors[f"{lang}__dial_tech_b_enc"] = np.ascontiguousarray(st.b_enc, dtype=np.float32)
+        tensors[f"{lang}__dial_tech_theta"] = np.ascontiguousarray(st.theta, dtype=np.float32)
+        tensors[f"{lang}__dial_tech_ref_levels_p75"] = np.ascontiguousarray(st.ref_levels_p75, dtype=np.float32)
+        if st.b_dec is not None:
+            tensors[f"{lang}__dial_tech_b_dec"] = np.ascontiguousarray(st.b_dec, dtype=np.float32)
+
+        tensors[f"{lang}__dial_w_prose"] = np.ascontiguousarray(tr.w_prose, dtype=np.float32)
+        tensors[f"{lang}__dial_w_tech"] = np.ascontiguousarray(tr.w_tech, dtype=np.float32)
+
+        gears_cfg: Dict[str, Any] = {}
+        for g_name, g_entry in tr.gears.items():
+            tensors[f"{lang}__gear_{g_name}__p_soft"] = np.ascontiguousarray(g_entry.p_soft, dtype=np.float32)
+            gears_cfg[g_name] = {
+                "r0": float(g_entry.r0),
+                "manifold_band_ratio": float(g_entry.manifold_band_ratio),
+                "k_soft": int(g_entry.k_soft),
+                "system_prompt": g_entry.system_prompt,
+                "kl_window_tokens": int(g_entry.kl_window_tokens),
+                "slot_mode": g_entry.slot_mode,
+            }
+
+        tracks_cfg[lang] = {
+            "dial_layer": int(tr.dial_layer),
+            "default_gear": tr.default_gear,
+            "dial": {
+                "layer": int(tr.dial_layer),
+                "bias": float(tr.bias),
+                "temperature": float(tr.temperature),
+                "gate_deadzone": float(tr.gate_deadzone),
+                "latest_turn_window_tokens": int(tr.latest_turn_window_tokens),
+                "skip_prefix_positions": int(tr.skip_prefix_positions),
+                "prose_apply_b_dec_to_input": bool(sp.apply_b_dec_to_input),
+                "tech_apply_b_dec_to_input": bool(st.apply_b_dec_to_input),
+            },
+            "gears": gears_cfg,
+        }
+
+    first_lang = sorted(config.tracks.keys())[0]
+    gearbox_cfg: Dict[str, Any] = {
+        "format": fmt,
+        "gearbox_id": config.gearbox_id,
+        "model_repo": config.model_repo,
+        "langs": sorted(config.tracks.keys()),
+        "require_chat_turn": bool(config.require_chat_turn),
+        "fade_schedule": {
+            "fade_start_step": (
+                int(config.fade_schedule.fade_start_step)
+                if config.fade_schedule.fade_start_step is not None
+                else None
+            ),
+            "fade_biases": [float(b) for b in config.fade_schedule.fade_biases],
+        },
+        "dial": tracks_cfg[first_lang]["dial"],
+        "gears": tracks_cfg[first_lang]["gears"],
+        "default_gear": tracks_cfg[first_lang]["default_gear"],
+        "tracks": tracks_cfg,
+    }
+
+    metadata = {
+        "format": fmt,
+        "gearbox_config": json.dumps(gearbox_cfg, ensure_ascii=False),
+    }
+    save_safetensors_numpy(tensors, out_st_path, metadata=metadata)
+
+    stem, _ = os.path.splitext(out_st_path)
+    cfg_path = f"{stem}_config.json"
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        json.dump(gearbox_cfg, f, ensure_ascii=False, indent=2)
+
+    return out_st_path, cfg_path
+
+
 class DynamicThresholdPlasticityController:
     """
     False Free Will v2 Cross-Turn Dynamic Threshold Sensitization Controller (`theta_t`).
@@ -2905,7 +4493,7 @@ class LegacyWaterLevelController:
 
 @dataclass
 class CartridgeRuntimeConfig:
-    """Framework-agnostic runtime representation of a v1, v2.0, v2.1, or v2.2 Cartridge bundle."""
+    """Framework-agnostic runtime representation of a v2.0, v2.1, or v2.2 Cartridge bundle."""
 
     name: str = "Unnamed"
     version: str = "2.0"
@@ -2914,12 +4502,11 @@ class CartridgeRuntimeConfig:
     manifest: Dict[str, Any] = field(default_factory=dict)
 
     # Style steering configuration
-    style_type: str = "none"  # "none" | "repe_vector" | "sae_soft_clamp"
+    style_type: str = "none"  # "sae_soft_clamp" | "none"
     style_layers: List[int] = field(default_factory=list)
-    style_coeff: float = 1.0  # alpha for v2 sae_soft_clamp (default 1.0); s_coeff for v1 repe_vector (default 0.5)
-    style_vector: Optional[np.ndarray] = None  # [d_model] float32 (v1 RepE)
+    style_coeff: float = 1.0  # alpha for v2 sae_soft_clamp (default 1.0)
 
-    # v2 SAE Soft Clamping sub-dictionary arrays (single-slice / legacy compatibility)
+    # v2 SAE Soft Clamping sub-dictionary arrays (single-slice / v2.0 compatibility)
     W_enc_slice: Optional[np.ndarray] = None      # [M, d_model] float32
     W_dec_slice: Optional[np.ndarray] = None      # [d_model, M] float32 (unit L2 columns)
     b_enc_slice: Optional[np.ndarray] = None      # [M] float32
@@ -2931,10 +4518,9 @@ class CartridgeRuntimeConfig:
     clamp_prefill_mode: str = "non_special"       # "non_special" | "decode_or_last" | "all"
 
     # Concept steering configuration
-    concept_mode: str = "lexical_match_only"      # "none" | "global_vector" | "lexical_match_only" | "sae_slice" | "sae_sensitized"
+    concept_mode: str = "lexical_match_only"      # "lexical_match_only" | "sae_slice" | "sae_sensitized" | "none"
     concept_layers: List[int] = field(default_factory=list)
     concept_coeff: float = 0.5
-    global_concept_vector: Optional[np.ndarray] = None  # [d_model] float32
     keyword_patches: Dict[str, np.ndarray] = field(default_factory=dict)  # {term: [d_model]}
 
     # Logic soft prompt configuration (Prefix-Tuning)
@@ -2965,6 +4551,8 @@ class CartridgeRuntimeConfig:
     bridges_state_mode: str = "per_turn_stateless"
     bridges_enabled: bool = True
     bridge_coeff: float = 1.0
+    bridge_marginal_max_delta_ratio: float = 0.0
+    bridge_combined_max_delta_ratio: float = 0.38
 
     # Alidade Console BIOS Prose Clutch (Declarative Upstream invoker #018)
     alidade: Optional[AlidadeRuntimeConfig] = None
@@ -2972,6 +4560,44 @@ class CartridgeRuntimeConfig:
     alidade_enable_clutch: bool = True
     alidade_clutch_console_scale: float = 0.0
     alidade_require_chat_turn: bool = True
+
+    # Gearbox v2 Turn-Local Ephemeral Clutch (Declarative Upstream invoker #021)
+    gearbox: Optional[GearboxRuntimeConfig] = None
+    gearbox_enabled: bool = True
+    gearbox_lang_override: Optional[str] = None
+    gearbox_fade_schedule_override: Optional[GearboxFadeSchedule] = None
+    gearbox_require_chat_turn: Optional[bool] = None
+
+    # Cartridge v2.3 Slot 4: Compound Concept Prism Facets & Turn-Local Ephemeral Micro-Capsules
+    faceted_concepts: Optional[FacetedConceptConfig] = None
+    faceted_concepts_enabled: bool = True
+    concept_stage: Optional[int] = None
+    concept_top_k_override: Optional[int] = None
+
+    # Cartridge v2.3 Slot 3: Attitude Metadata Stub (plugin seam for invoker #025)
+    attitude_meta: Optional[Dict[str, Any]] = None
+
+    def __post_init__(self) -> None:
+        self.bridge_marginal_max_delta_ratio = float(self.bridge_marginal_max_delta_ratio)
+        if self.bridge_marginal_max_delta_ratio < 0.0:
+            raise ValueError(
+                f"bridge_marginal_max_delta_ratio must be >= 0.0, got {self.bridge_marginal_max_delta_ratio}."
+            )
+        self.bridge_combined_max_delta_ratio = float(self.bridge_combined_max_delta_ratio)
+        if not (0.0 < self.bridge_combined_max_delta_ratio <= 1.0):
+            raise ValueError(
+                f"bridge_combined_max_delta_ratio must be in (0.0, 1.0], got {self.bridge_combined_max_delta_ratio}."
+            )
+        if self.concept_stage is not None:
+            self.concept_stage = int(self.concept_stage)
+            if self.concept_stage < 1:
+                raise ValueError(f"concept_stage must be >= 1, got {self.concept_stage}.")
+        if self.concept_top_k_override is not None:
+            self.concept_top_k_override = int(self.concept_top_k_override)
+            if self.concept_top_k_override < 1:
+                raise ValueError(
+                    f"concept_top_k_override must be >= 1, got {self.concept_top_k_override}."
+                )
 
 
 def resolve_backend_name(backend: str = "auto") -> str:
@@ -3285,52 +4911,37 @@ def match_lexical_concept_vector(
     return np.mean(np.stack(matched, axis=0), axis=0).astype(np.float32)
 
 
-def _load_tensor_dict_flexible(path: str) -> Dict[str, np.ndarray]:
-    """Load `.safetensors` or legacy `.pt` tensor dictionary into float32 numpy arrays."""
+def _load_safetensors_dict(path: str) -> Dict[str, np.ndarray]:
+    """Load a `.safetensors` tensor dictionary into float32 numpy arrays."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext != ".safetensors":
+        raise ValueError(
+            f"Unsupported Cartridge weight format '{ext or '<none>'}' at '{path}'. "
+            "Cartridge v2.x strictly requires '.safetensors' files."
+        )
     if not os.path.isfile(path):
         return {}
-    ext = os.path.splitext(path)[1].lower()
-    if ext == ".safetensors":
-        try:
-            raw = load_safetensors_numpy(path)
-            return {k: np.ascontiguousarray(v, dtype=np.float32) for k, v in raw.items()}
-        except Exception:
-            pass
-        try:
-            from safetensors.torch import load_file as load_st_torch
+    try:
+        raw = load_safetensors_numpy(path)
+        return {k: np.ascontiguousarray(v, dtype=np.float32) for k, v in raw.items()}
+    except Exception:
+        pass
+    try:
+        from safetensors.torch import load_file as load_st_torch
 
-            raw_pt = load_st_torch(path, device="cpu")
-            return {
-                k: np.ascontiguousarray(v.detach().cpu().float().numpy(), dtype=np.float32)
-                for k, v in raw_pt.items()
-            }
-        except Exception:
-            import mlx.core as mx
+        raw_pt = load_st_torch(path, device="cpu")
+        return {
+            k: np.ascontiguousarray(v.detach().cpu().float().numpy(), dtype=np.float32)
+            for k, v in raw_pt.items()
+        }
+    except Exception:
+        import mlx.core as mx
 
-            raw_mx = mx.load(path)
-            return {
-                k: np.ascontiguousarray(np.array(v.astype(mx.float32)), dtype=np.float32)
-                for k, v in raw_mx.items()
-            }
-    elif ext in (".pt", ".pth", ".bin"):
-        import torch
-
-        try:
-            obj = torch.load(path, map_location="cpu", weights_only=True)
-        except Exception:
-            obj = torch.load(path, map_location="cpu", weights_only=False)
-        if isinstance(obj, dict):
-            return {
-                str(k): np.ascontiguousarray(
-                    v.detach().cpu().float().numpy() if hasattr(v, "detach") else np.asarray(v),
-                    dtype=np.float32,
-                )
-                for k, v in obj.items()
-            }
-        arr = obj.detach().cpu().float().numpy() if hasattr(obj, "detach") else np.asarray(obj)
-        stem = os.path.splitext(os.path.basename(path))[0]
-        return {stem: np.ascontiguousarray(arr, dtype=np.float32)}
-    return {}
+        raw_mx = mx.load(path)
+        return {
+            k: np.ascontiguousarray(np.array(v.astype(mx.float32)), dtype=np.float32)
+            for k, v in raw_mx.items()
+        }
 
 
 def _normalize_layer_list(val: Any) -> List[int]:
@@ -3483,16 +5094,14 @@ def _load_sae_slice_section(
 
 def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
     """
-    Universal Cartridge loader supporting:
-      - **v1** cartridges (`manifest.json` without `version`, `style_vector.safetensors`/`.pt`,
-        `global_concept1_vector.safetensors`/`.pt`, `keyword_patch`, `logic_prompt`)
+    Universal Cartridge v2.x loader supporting:
       - **v2.0** cartridges (`version: "2.0"`, `style.type == "sae_soft_clamp"`,
         `style_sae_slice.safetensors`, `concept.mode == "lexical_match_only"`, `logic_prompt.safetensors`)
       - **v2.1** multi-layer Invoker/Mother-Furnace & False Free Will v2 cartridges
         (`style`/`cognition`/`concept`/`logic` SAE slices, per-layer gain & norm-cap envelopes,
         and `"plasticity"` threshold sensitization parameters)
       - **v2.2** Slot 5 `"bridges"` (`synaptic_bridge_bank`, `per_turn_stateless`, pure conjunctive
-        dual-factor `A ⊗ B -> C` conditional dormant bridges).
+        dual-factor `A ⊗ B -> C` conditional dormant bridges) & Alidade BIOS Prose Clutch (`"2.2"`).
     """
     if not os.path.isdir(cartridge_dir):
         raise FileNotFoundError(f"Cartridge directory not found: {cartridge_dir}")
@@ -3504,10 +5113,15 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
     with open(manifest_path, "r", encoding="utf-8") as f:
         manifest: Dict[str, Any] = json.load(f)
 
-    version = str(manifest.get("version", "1.0")).strip()
+    raw_version = manifest.get("version")
+    if not isinstance(raw_version, str) or not raw_version.strip().startswith("2"):
+        raise ValueError(
+            f"Unsupported or missing Cartridge manifest version '{raw_version}' in '{manifest_path}'. "
+            "Cartridge v1 is retired; manifest.json must explicitly specify version '2.x'."
+        )
+    version = raw_version.strip()
     name = str(manifest.get("name", os.path.basename(cartridge_dir)))
     base_model = str(manifest.get("base_model", ""))
-    legacy_layers = manifest.get("layers") or {}
 
     cfg = CartridgeRuntimeConfig(
         name=name,
@@ -3551,12 +5165,10 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
     style_meta = manifest.get("style") if isinstance(manifest.get("style"), dict) else {}
     if style_meta:
         s_layers = _normalize_layer_list(
-            style_meta.get("layers")
-            if "layers" in style_meta
-            else style_meta.get("layer", legacy_layers.get("style"))
+            style_meta.get("layers") if "layers" in style_meta else style_meta.get("layer")
         )
     else:
-        s_layers = _normalize_layer_list(legacy_layers.get("style"))
+        s_layers = []
     cfg.style_layers = s_layers
 
     cfg.skip_prefix_positions = int(
@@ -3564,6 +5176,15 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
     )
 
     style_type_raw = str(style_meta.get("type", "")).strip().lower()
+    if style_type_raw == "repe_vector":
+        raise ValueError(
+            "Cartridge v1 'repe_vector' style steering is no longer supported; use 'sae_soft_clamp'."
+        )
+    if "file" in style_meta and style_meta.get("file") is not None:
+        if not str(style_meta["file"]).strip().lower().endswith(".safetensors"):
+            raise ValueError(
+                f"Unsupported style weight file '{style_meta['file']}': Cartridge v2.x strictly requires '.safetensors'."
+            )
     has_style_files = isinstance(style_meta.get("files"), dict) and len(style_meta["files"]) > 0
     has_style_clamp_mode = "clamp_mode" in style_meta and style_meta.get("clamp_mode") is not None
     raw_style_clamp_mode = (
@@ -3620,7 +5241,7 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
             cfg.target_levels = first_slice["target_levels"]
             cfg.feature_indices = first_slice["feature_indices"]
     elif style_type_raw == "sae_soft_clamp" or (
-        not style_type_raw and version.startswith("2") and os.path.isfile(sae_slice_path)
+        not style_type_raw and os.path.isfile(sae_slice_path)
     ):
         # Legacy v2.0 single-slice path (preserves legacy_v2_0_softplus compatibility)
         slice_dict = load_sae_slice_safetensors(sae_slice_path)
@@ -3638,24 +5259,10 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
         cfg.beta = float(style_meta.get("beta", 4.0))
         cfg.max_delta_ratio = float(style_meta.get("max_delta_ratio", 0.25))
         cfg.clamp_prefill_mode = str(style_meta.get("clamp_prefill_mode", "non_special"))
-    else:
-        # Check v1 / RepE style vector (.safetensors or .pt)
-        rep_file = style_meta.get("file")
-        rep_candidates = (
-            [rep_file] if rep_file else ["style_vector.safetensors", "style_vector.pt"]
+    elif style_type_raw not in ("", "none"):
+        raise ValueError(
+            f"Unsupported style.type='{style_type_raw}' in manifest.json. Expected 'sae_soft_clamp' or 'none'."
         )
-        for cand in rep_candidates:
-            cand_path = os.path.join(cartridge_dir, cand)
-            if os.path.isfile(cand_path):
-                td = _load_tensor_dict_flexible(cand_path)
-                vec = td.get("style_vector")
-                if vec is None and td:
-                    vec = next(iter(td.values()))
-                if vec is not None:
-                    cfg.style_type = "repe_vector"
-                    cfg.style_vector = vec.reshape(-1)
-                    cfg.style_coeff = float(style_meta.get("default_coeff", 0.5))
-                    break
 
     # --- 2. Optional Cognition SAE Slice Section (softplus strictly forbidden) ---
     cognition_meta = manifest.get("cognition")
@@ -3668,20 +5275,27 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
             require_explicit_sae=False,
         )
 
-    # --- 3. Concept Resolution (SAE Sensitized/Slice OR Lexical Patch / Global Vector) ---
+    # --- 3. Concept Resolution (SAE Sensitized/Slice OR Lexical Match Only) ---
     concept_meta = manifest.get("concept") if isinstance(manifest.get("concept"), dict) else {}
     if concept_meta:
         c_layers = _normalize_layer_list(
-            concept_meta.get("layers")
-            if "layers" in concept_meta
-            else concept_meta.get("layer", legacy_layers.get("concept"))
+            concept_meta.get("layers") if "layers" in concept_meta else concept_meta.get("layer")
         )
     else:
-        c_layers = _normalize_layer_list(legacy_layers.get("concept"))
+        c_layers = []
     cfg.concept_layers = c_layers
 
     concept_type_str = str(concept_meta.get("type", "")).strip().lower()
     concept_mode_str = str(concept_meta.get("mode", "")).strip().lower()
+    if concept_mode_str == "global_vector" or concept_type_str == "global_vector":
+        raise ValueError(
+            "Cartridge v1 'global_vector' concept steering is no longer supported; use 'lexical_match_only' or SAE slices."
+        )
+    if "file" in concept_meta and concept_meta.get("file") is not None:
+        if not str(concept_meta["file"]).strip().lower().endswith(".safetensors"):
+            raise ValueError(
+                f"Unsupported concept weight file '{concept_meta['file']}': Cartridge v2.x strictly requires '.safetensors'."
+            )
     has_concept_files = (
         isinstance(concept_meta.get("files"), dict) and len(concept_meta["files"]) > 0
     )
@@ -3720,39 +5334,24 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
     else:
         cfg.concept_coeff = float(concept_meta.get("default_coeff", concept_meta.get("coeff", 0.5)))
 
-        kp_rel = concept_meta.get("file", "keyword_patch.safetensors")
-        for kp_cand in (
-            [kp_rel] if "file" in concept_meta else ["keyword_patch.safetensors", "keyword_patch.pt"]
+        kp_rel = str(concept_meta.get("file", "keyword_patch.safetensors"))
+        kp_path = os.path.join(cartridge_dir, kp_rel)
+        if os.path.isfile(kp_path):
+            cfg.keyword_patches = {
+                k: v.reshape(-1) for k, v in _load_safetensors_dict(kp_path).items()
+            }
+        elif "file" not in concept_meta and os.path.isfile(
+            os.path.join(cartridge_dir, "keyword_patch.pt")
         ):
-            kp_path = os.path.join(cartridge_dir, kp_cand)
-            if os.path.isfile(kp_path):
-                cfg.keyword_patches = {
-                    k: v.reshape(-1) for k, v in _load_tensor_dict_flexible(kp_path).items()
-                }
-                break
-
-        for gc_cand in ("global_concept1_vector.safetensors", "global_concept1_vector.pt"):
-            gc_path = os.path.join(cartridge_dir, gc_cand)
-            if os.path.isfile(gc_path):
-                td = _load_tensor_dict_flexible(gc_path)
-                gvec = td.get("global_concept1_vector")
-                if gvec is None and td:
-                    gvec = next(iter(td.values()))
-                if gvec is not None:
-                    cfg.global_concept_vector = gvec.reshape(-1)
-                    break
+            raise ValueError(
+                "Legacy '.pt' concept weight 'keyword_patch.pt' is not supported; Cartridge v2.x strictly requires '.safetensors'."
+            )
 
         if "mode" in concept_meta:
             raw_c_mode = str(concept_meta["mode"]).strip().lower()
             cfg.concept_mode = "none" if raw_c_mode == "disabled" else raw_c_mode
-        elif version.startswith("2"):
-            cfg.concept_mode = "lexical_match_only"
-        elif cfg.global_concept_vector is not None:
-            cfg.concept_mode = "global_vector"
-        elif cfg.keyword_patches:
-            cfg.concept_mode = "lexical_match_only"
         else:
-            cfg.concept_mode = "none"
+            cfg.concept_mode = "lexical_match_only"
 
     # --- 4. Logic Resolution (Soft Prompt Prefix AND/OR SAE Logic Slices) ---
     logic_meta = manifest.get("logic") if isinstance(manifest.get("logic"), dict) else {}
@@ -3769,24 +5368,32 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
         )
 
     logic_type_str = str(logic_meta.get("type", "")).strip().lower()
-    lp_rel = logic_meta.get("prompt_file", logic_meta.get("file", "logic_prompt.safetensors"))
+    lp_rel = str(logic_meta.get("prompt_file", logic_meta.get("file", "logic_prompt.safetensors")))
     if logic_type_str not in SAE_SECTION_TYPES:
-        for lp_cand in (
-            [lp_rel]
-            if ("file" in logic_meta or "prompt_file" in logic_meta)
-            else ["logic_prompt.safetensors", "logic_prompt.pt"]
+        if ("file" in logic_meta or "prompt_file" in logic_meta) and not lp_rel.strip().lower().endswith(
+            ".safetensors"
         ):
-            lp_path = os.path.join(cartridge_dir, str(lp_cand))
-            if os.path.isfile(lp_path):
-                td = _load_tensor_dict_flexible(lp_path)
-                lvec = td.get("logic_prompt")
-                if lvec is None and td and all(
-                    k not in td for k in ("W_enc_slice", "W_enc_pos", "W_enc_neg")
-                ):
-                    lvec = next(iter(td.values()))
-                if lvec is not None:
-                    cfg.logic_prompt = lvec
-                    break
+            raise ValueError(
+                f"Unsupported logic weight file '{lp_rel}': Cartridge v2.x strictly requires '.safetensors'."
+            )
+        lp_path = os.path.join(cartridge_dir, lp_rel)
+        if os.path.isfile(lp_path):
+            td = _load_safetensors_dict(lp_path)
+            lvec = td.get("logic_prompt")
+            if lvec is None and td and all(
+                k not in td for k in ("W_enc_slice", "W_enc_pos", "W_enc_neg")
+            ):
+                lvec = next(iter(td.values()))
+            if lvec is not None:
+                cfg.logic_prompt = lvec
+        elif (
+            "file" not in logic_meta
+            and "prompt_file" not in logic_meta
+            and os.path.isfile(os.path.join(cartridge_dir, "logic_prompt.pt"))
+        ):
+            raise ValueError(
+                "Legacy '.pt' logic weight 'logic_prompt.pt' is not supported; Cartridge v2.x strictly requires '.safetensors'."
+            )
 
     # --- 5. Optional Slot 5: Conditional Dormant Synaptic Bridges (v2.2, Phase 1 stateless) ---
     bridges_meta = manifest.get("bridges")
@@ -3809,6 +5416,11 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
             cfg.bridge_coeff = float(
                 _pick_first_non_none(bridges_meta.get("default_coeff"), bridges_meta.get("coeff"))
             )
+        if bridges_meta.get("marginal_max_delta_ratio") is not None:
+            cfg.bridge_marginal_max_delta_ratio = float(bridges_meta["marginal_max_delta_ratio"])
+        if bridges_meta.get("combined_max_delta_ratio") is not None:
+            cfg.bridge_combined_max_delta_ratio = float(bridges_meta["combined_max_delta_ratio"])
+        cfg.__post_init__()
 
         if bridges_meta.get("default_clamp_mode") is not None:
             validate_clamp_mode(str(bridges_meta["default_clamp_mode"]), allow_legacy_v2_0=False)
@@ -3835,6 +5447,9 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
             "skip_prefix_positions": bridges_meta.get(
                 "skip_prefix_positions", cfg.skip_prefix_positions
             ),
+            "direct_anchor_k": bridges_meta.get("default_direct_anchor_k"),
+            "direct_gate_min": bridges_meta.get("default_direct_gate_min"),
+            "direct_floor_scale": bridges_meta.get("default_direct_floor_scale"),
             "d_content_guard": bridges_meta.get("d_content_guard"),
             "apply_b_dec_to_input": bridges_meta.get("apply_b_dec_to_input"),
         }
@@ -3889,6 +5504,66 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
             cfg.alidade_clutch_console_scale = float(alidade_meta["clutch_console_scale"])
         if alidade_meta.get("require_chat_turn") is not None:
             cfg.alidade_require_chat_turn = bool(alidade_meta["require_chat_turn"])
+
+    # --- 7. Optional Gearbox v2 Turn-Local Ephemeral Clutch ---
+    gearbox_meta = manifest.get("gearbox")
+    if isinstance(gearbox_meta, dict) and gearbox_meta:
+        gearbox_ref = _pick_first_non_none(
+            gearbox_meta.get("file"), gearbox_meta.get("dir"), gearbox_meta.get("path")
+        )
+        if gearbox_ref:
+            gearbox_path = (
+                str(gearbox_ref)
+                if os.path.isabs(str(gearbox_ref))
+                else os.path.join(cartridge_dir, str(gearbox_ref))
+            )
+            cfg.gearbox = load_gearbox_v2_safetensors(gearbox_path)
+        if gearbox_meta.get("enabled") is not None:
+            cfg.gearbox_enabled = bool(gearbox_meta["enabled"])
+        if gearbox_meta.get("lang_override") is not None:
+            cfg.gearbox_lang_override = str(gearbox_meta["lang_override"]).strip().lower() or None
+        if gearbox_meta.get("require_chat_turn") is not None:
+            cfg.gearbox_require_chat_turn = bool(gearbox_meta["require_chat_turn"])
+        fade_ov = gearbox_meta.get("fade_schedule")
+        if isinstance(fade_ov, dict) and fade_ov:
+            raw_fs = fade_ov.get("fade_start_step")
+            raw_fb = fade_ov.get("fade_biases", (-2.0, -5.0, -10.0, -10000.0))
+            cfg.gearbox_fade_schedule_override = GearboxFadeSchedule(
+                fade_start_step=int(raw_fs) if raw_fs is not None else None,
+                fade_biases=tuple(float(b) for b in raw_fb),
+            )
+
+    # --- 8. Optional Slot 4: Compound Concept Prism Facets (v2.3) ---
+    concepts_meta = manifest.get("concepts")
+    if isinstance(concepts_meta, dict) and concepts_meta:
+        c_type = str(concepts_meta.get("type", "faceted_concept_pack")).strip().lower()
+        if c_type != "faceted_concept_pack":
+            raise ValueError(
+                f"Unsupported manifest['concepts']['type']='{c_type}'. "
+                "Expected 'faceted_concept_pack'."
+            )
+        c_ref = _pick_first_non_none(
+            concepts_meta.get("file"), concepts_meta.get("dir"), concepts_meta.get("path")
+        )
+        if c_ref:
+            c_path = (
+                str(c_ref)
+                if os.path.isabs(str(c_ref))
+                else os.path.join(cartridge_dir, str(c_ref))
+            )
+            cfg.faceted_concepts = load_faceted_concepts_safetensors(c_path)
+        if concepts_meta.get("enabled") is not None:
+            cfg.faceted_concepts_enabled = bool(concepts_meta["enabled"])
+        if concepts_meta.get("stage") is not None:
+            cfg.concept_stage = int(concepts_meta["stage"])
+        if concepts_meta.get("top_k") is not None:
+            cfg.concept_top_k_override = int(concepts_meta["top_k"])
+        cfg.__post_init__()
+
+    # --- 9. Optional Slot 3: Attitude Metadata Stub (v2.3, plugin seam for invoker #025) ---
+    attitude_meta = manifest.get("attitude")
+    if isinstance(attitude_meta, dict):
+        cfg.attitude_meta = dict(attitude_meta)
 
     return cfg
 
@@ -4010,11 +5685,13 @@ def _build_manifest_dict(
     *,
     bridge_files: Optional[Dict[str, str]] = None,
     alidade_file: Optional[str] = None,
+    gearbox_file: Optional[str] = None,
+    concepts_file: Optional[str] = None,
     force_static_plasticity: bool = False,
 ) -> Dict[str, Any]:
     files_map = section_files or {}
     manifest: Dict[str, Any] = {
-        "version": "2.0",
+        "version": str(composed.version or "2.0"),
         "name": composed.name,
         "base_model": composed.base_model,
         "skip_prefix_positions": int(composed.skip_prefix_positions),
@@ -4084,13 +5761,6 @@ def _build_manifest_dict(
         style_meta["clamp_prefill_mode"] = composed.clamp_prefill_mode
         style_meta["skip_prefix_positions"] = int(composed.skip_prefix_positions)
         manifest["style"] = style_meta
-    elif composed.style_type == "repe_vector" and composed.style_vector is not None:
-        manifest["style"] = {
-            "type": "repe_vector",
-            "file": "style_vector.safetensors",
-            "layers": list(composed.style_layers),
-            "default_coeff": float(composed.style_coeff),
-        }
     elif composed.style_type == "sae_soft_clamp" and composed.W_enc_slice is not None:
         manifest["style"] = {
             "type": "sae_soft_clamp",
@@ -4129,13 +5799,6 @@ def _build_manifest_dict(
             "layers": list(composed.concept_layers),
             "default_coeff": float(composed.concept_coeff),
         }
-    elif composed.concept_mode == "global_vector" and composed.global_concept_vector is not None:
-        manifest["concept"] = {
-            "mode": "global_vector",
-            "file": "global_concept1_vector.safetensors",
-            "layers": list(composed.concept_layers),
-            "default_coeff": float(composed.concept_coeff),
-        }
     else:
         manifest["concept"] = {"mode": "disabled"}
 
@@ -4171,17 +5834,26 @@ def _build_manifest_dict(
                 "alpha_neg": float(b.alpha_neg),
                 "max_delta_ratio": float(b.max_delta_ratio) if b.max_delta_ratio is not None else None,
                 "skip_prefix_positions": int(b.skip_prefix_positions),
+                "direct_anchor_k": int(b.direct_anchor_k),
+                "direct_gate_min": float(b.direct_gate_min),
+                "direct_floor_scale": float(b.direct_floor_scale),
             }
             if b.d_content_guard is not None:
                 entry["d_content_guard"] = int(b.d_content_guard)
             items_list.append(entry)
-        manifest["bridges"] = {
+        bridges_section: Dict[str, Any] = {
             "type": "synaptic_bridge_bank",
             "state_mode": composed.bridges_state_mode,
             "enabled": bool(composed.bridges_enabled),
             "default_coeff": float(composed.bridge_coeff),
+            "combined_max_delta_ratio": float(composed.bridge_combined_max_delta_ratio),
             "items": items_list,
         }
+        if float(composed.bridge_marginal_max_delta_ratio) > 0.0:
+            bridges_section["marginal_max_delta_ratio"] = float(
+                composed.bridge_marginal_max_delta_ratio
+            )
+        manifest["bridges"] = bridges_section
 
     # 6. Optional Alidade BIOS section (omitted when alidade is None for 100% backward compatibility)
     if composed.alidade is not None:
@@ -4195,6 +5867,49 @@ def _build_manifest_dict(
             "require_chat_turn": bool(composed.alidade_require_chat_turn),
         }
 
+    # 7. Optional Gearbox v2 section (omitted when gearbox is None for 100% backward compatibility)
+    if composed.gearbox is not None:
+        gb_sec: Dict[str, Any] = {
+            "format": GEARBOX_CLUTCH_FORMAT_ID,
+            "gearbox_id": composed.gearbox.gearbox_id,
+            "file": gearbox_file or f"gearbox/{composed.gearbox.gearbox_id}.safetensors",
+            "enabled": bool(composed.gearbox_enabled),
+            "langs": composed.gearbox.langs,
+        }
+        if composed.gearbox_lang_override is not None:
+            gb_sec["lang_override"] = composed.gearbox_lang_override
+        if composed.gearbox_require_chat_turn is not None:
+            gb_sec["require_chat_turn"] = bool(composed.gearbox_require_chat_turn)
+        if composed.gearbox_fade_schedule_override is not None:
+            gb_sec["fade_schedule"] = {
+                "fade_start_step": (
+                    int(composed.gearbox_fade_schedule_override.fade_start_step)
+                    if composed.gearbox_fade_schedule_override.fade_start_step is not None
+                    else None
+                ),
+                "fade_biases": [float(b) for b in composed.gearbox_fade_schedule_override.fade_biases],
+            }
+        manifest["gearbox"] = gb_sec
+
+    # 8. Optional Slot 4 Compound Concept Prism Pack (omitted when faceted_concepts is None)
+    if composed.faceted_concepts is not None:
+        fc_sec: Dict[str, Any] = {
+            "type": "faceted_concept_pack",
+            "format": FACETED_CONCEPTS_FORMAT_ID,
+            "pack_id": composed.faceted_concepts.pack_id,
+            "file": concepts_file or f"concepts/{composed.faceted_concepts.pack_id}.safetensors",
+            "enabled": bool(composed.faceted_concepts_enabled),
+        }
+        if composed.concept_stage is not None:
+            fc_sec["stage"] = int(composed.concept_stage)
+        if composed.concept_top_k_override is not None:
+            fc_sec["top_k"] = int(composed.concept_top_k_override)
+        manifest["concepts"] = fc_sec
+
+    # 9. Optional Slot 3 Attitude Metadata Stub (v2.3)
+    if composed.attitude_meta is not None:
+        manifest["attitude"] = dict(composed.attitude_meta)
+
     return manifest
 
 
@@ -4206,6 +5921,7 @@ def compose_cartridges(
     concept_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
     logic_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
     bridges_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+    faceted_concepts_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
     extra_bridges: Optional[Sequence[Union[str, SynapticBridgeItem]]] = None,
     name: Optional[str] = None,
     max_delta_ratio_by_layer: Optional[Dict[int, float]] = None,
@@ -4267,14 +5983,13 @@ def compose_cartridges(
                 first_l = min(copied_layers)
                 composed.clamp_mode = composed.layer_slices[first_l][0].clamp_mode
 
-        # Copy slot-specific scalar & legacy payload fields
+        # Copy slot-specific scalar & v2.0 payload fields
         if slot_name == "style":
             composed.style_type = donor.style_type
             composed.style_layers = (
                 list(donor.style_layers) if donor.style_layers else sorted(copied_layers)
             )
             composed.style_coeff = float(donor.style_coeff)
-            composed.style_vector = copy.deepcopy(donor.style_vector)
             composed.W_enc_slice = copy.deepcopy(donor.W_enc_slice)
             composed.W_dec_slice = copy.deepcopy(donor.W_dec_slice)
             composed.b_enc_slice = copy.deepcopy(donor.b_enc_slice)
@@ -4289,7 +6004,11 @@ def compose_cartridges(
             )
             composed.concept_coeff = float(donor.concept_coeff)
             composed.keyword_patches = copy.deepcopy(donor.keyword_patches)
-            composed.global_concept_vector = copy.deepcopy(donor.global_concept_vector)
+            if faceted_concepts_from is None and donor.faceted_concepts is not None:
+                composed.faceted_concepts = copy.deepcopy(donor.faceted_concepts)
+                composed.faceted_concepts_enabled = bool(donor.faceted_concepts_enabled)
+                composed.concept_stage = donor.concept_stage
+                composed.concept_top_k_override = donor.concept_top_k_override
         elif slot_name == "logic":
             composed.logic_prompt = copy.deepcopy(donor.logic_prompt)
             composed.logic_coeff = float(donor.logic_coeff)
@@ -4303,6 +6022,18 @@ def compose_cartridges(
         composed.bridges_state_mode = donor_b.bridges_state_mode
         composed.bridges_enabled = bool(donor_b.bridges_enabled)
         composed.bridge_coeff = float(donor_b.bridge_coeff)
+        composed.bridge_marginal_max_delta_ratio = float(donor_b.bridge_marginal_max_delta_ratio)
+        composed.bridge_combined_max_delta_ratio = float(donor_b.bridge_combined_max_delta_ratio)
+
+    if faceted_concepts_from is not None:
+        donor_fc = _resolve_cartridge_cfg(faceted_concepts_from)
+        _validate_donor_base_model(composed.base_model, donor_fc.base_model, "concepts")
+        if not composed.base_model and donor_fc.base_model:
+            composed.base_model = donor_fc.base_model
+        composed.faceted_concepts = copy.deepcopy(donor_fc.faceted_concepts)
+        composed.faceted_concepts_enabled = bool(donor_fc.faceted_concepts_enabled)
+        composed.concept_stage = donor_fc.concept_stage
+        composed.concept_top_k_override = donor_fc.concept_top_k_override
 
     if extra_bridges is not None:
         existing_ids = {b.bridge_id for b in composed.bridges}
@@ -4346,12 +6077,13 @@ def export_composed_cartridge(
     concept_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
     logic_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
     bridges_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+    faceted_concepts_from: Optional[Union[str, CartridgeRuntimeConfig]] = None,
     extra_bridges: Optional[Sequence[Union[str, SynapticBridgeItem]]] = None,
     name: Optional[str] = None,
     max_delta_ratio_by_layer: Optional[Dict[int, float]] = None,
 ) -> str:
     """
-    Compose and serialize a self-contained v2.1/v2.2 Cartridge bundle to `output_dir`,
+    Compose and serialize a self-contained v2.1/v2.2/v2.3 Cartridge bundle to `output_dir`,
     verifying round-trip reloadability via `load_cartridge_bundle(output_dir)`.
     """
     composed = compose_cartridges(
@@ -4361,6 +6093,7 @@ def export_composed_cartridge(
         concept_from=concept_from,
         logic_from=logic_from,
         bridges_from=bridges_from,
+        faceted_concepts_from=faceted_concepts_from,
         extra_bridges=extra_bridges,
         name=name,
         max_delta_ratio_by_layer=max_delta_ratio_by_layer,
@@ -4397,13 +6130,8 @@ def export_composed_cartridge(
             )
             section_files[sec_name][l_idx] = cand_name
 
-    # Save optional scalar / legacy tensors if present
-    if composed.style_type == "repe_vector" and composed.style_vector is not None:
-        save_safetensors_numpy(
-            {"style_vector": np.ascontiguousarray(composed.style_vector, dtype=np.float32)},
-            os.path.join(output_dir, "style_vector.safetensors"),
-        )
-    elif (
+    # Save optional scalar / v2.0 tensors if present
+    if (
         composed.style_type == "sae_soft_clamp"
         and not section_files["style"]
         and composed.W_enc_slice is not None
@@ -4429,15 +6157,6 @@ def export_composed_cartridge(
             for k, v in composed.keyword_patches.items()
         }
         save_safetensors_numpy(kp_tensors, os.path.join(output_dir, "keyword_patch.safetensors"))
-    elif composed.concept_mode == "global_vector" and composed.global_concept_vector is not None:
-        save_safetensors_numpy(
-            {
-                "global_concept1_vector": np.ascontiguousarray(
-                    composed.global_concept_vector, dtype=np.float32
-                )
-            },
-            os.path.join(output_dir, "global_concept1_vector.safetensors"),
-        )
 
     if composed.logic_prompt is not None:
         save_safetensors_numpy(
@@ -4463,11 +6182,31 @@ def export_composed_cartridge(
         alidade_file_rel = f"alidade/{composed.alidade.alidade_id}.safetensors"
         save_alidade_furnace_safetensors(os.path.join(output_dir, alidade_file_rel), composed.alidade)
 
+    # Save optional Gearbox v2 asset
+    gearbox_file_rel: Optional[str] = None
+    if composed.gearbox is not None:
+        gearbox_dir = os.path.join(output_dir, "gearbox")
+        os.makedirs(gearbox_dir, exist_ok=True)
+        gearbox_file_rel = f"gearbox/{composed.gearbox.gearbox_id}.safetensors"
+        save_gearbox_v2_safetensors(os.path.join(output_dir, gearbox_file_rel), composed.gearbox)
+
+    # Save optional Slot 4 Faceted Concept Pack asset
+    concepts_file_rel: Optional[str] = None
+    if composed.faceted_concepts is not None:
+        concepts_dir = os.path.join(output_dir, "concepts")
+        os.makedirs(concepts_dir, exist_ok=True)
+        concepts_file_rel = f"concepts/{composed.faceted_concepts.pack_id}.safetensors"
+        save_faceted_concepts_safetensors(
+            os.path.join(output_dir, concepts_file_rel), composed.faceted_concepts
+        )
+
     manifest = _build_manifest_dict(
         composed,
         section_files=section_files,
         bridge_files=bridge_files,
         alidade_file=alidade_file_rel,
+        gearbox_file=gearbox_file_rel,
+        concepts_file=concepts_file_rel,
         force_static_plasticity=True,
     )
     with open(os.path.join(output_dir, "manifest.json"), "w", encoding="utf-8") as f:
@@ -4509,8 +6248,10 @@ class CartridgeBackend(ABC):
         bridge_coeff: Optional[float] = None,
         special_token_ids: Optional[Iterable[int]] = None,
         preprobed_alidade_gate: Optional[float] = None,
+        preprobed_gearbox: Optional[Dict[str, Any]] = None,
+        preprobed_concepts: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Attach Style, Concept, Cognition, Logic, Bridges, and Alidade BIOS hooks to `model`."""
+        """Attach Style, Concept, Cognition, Logic, Bridges, Alidade BIOS, Gearbox v2, and Faceted Concept hooks to `model`."""
 
     @abstractmethod
     def remove_hooks(self, model: Optional[Any] = None) -> None:
@@ -4544,6 +6285,63 @@ class CartridgeBackend(ABC):
         """Return a deep copy of Alidade BIOS telemetry from the most recent or active session."""
         return default_alidade_telemetry(enabled=False)
 
+    def probe_gearbox_gate(
+        self,
+        model: Any,
+        tokenizer: Optional[Any],
+        token_ids: Sequence[int],
+        config: CartridgeRuntimeConfig,
+        *,
+        prompt_text: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Run pre-generation read-only Gearbox v2 language + register-dial probe."""
+        enabled = bool(config.gearbox is not None and config.gearbox_enabled)
+        tel = default_gearbox_telemetry(enabled=enabled)
+        return {
+            "enabled": enabled,
+            "lang": "",
+            "gear_name": "",
+            "gate_g": 0.0,
+            "chat_turn_detected": False,
+            "target_split_idx": None,
+            "k_soft": 0,
+            "clutch_active": False,
+            "fade_start_step": None,
+            "fade_biases": (-10000.0,),
+            "short_circuited": False,
+            "short_circuit_reason": "",
+            "telemetry": tel,
+        }
+
+    def reset_gearbox_state(self) -> None:
+        """Reset transient Gearbox v2 turn-local clutch state and telemetry counters."""
+        return None
+
+    def get_last_gearbox_telemetry(self) -> Dict[str, Any]:
+        """Return a deep copy of Gearbox v2 telemetry from the most recent or active session."""
+        return default_gearbox_telemetry(enabled=False)
+
+    def probe_faceted_concepts(
+        self,
+        model: Any,
+        tokenizer: Optional[Any],
+        token_ids: Sequence[int],
+        config: CartridgeRuntimeConfig,
+        *,
+        prompt_text: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Run pre-generation read-only Slot 4 Compound Concept Prism probe."""
+        enabled = bool(config.faceted_concepts is not None and config.faceted_concepts_enabled)
+        return _make_faceted_concept_route_dict(enabled=enabled)
+
+    def reset_faceted_concept_state(self) -> None:
+        """Reset transient Slot 4 faceted concept capsule state and telemetry counters."""
+        return None
+
+    def get_last_faceted_concept_telemetry(self) -> Dict[str, Any]:
+        """Return a deep copy of Slot 4 faceted concept telemetry from the most recent or active session."""
+        return default_faceted_concept_telemetry(enabled=False)
+
     @abstractmethod
     def extract_layer_activations(
         self,
@@ -4576,6 +6374,8 @@ class CartridgeBackend(ABC):
         logic_coeff: Optional[float] = None,
         bridge_coeff: Optional[float] = None,
         preprobed_alidade_gate: Optional[float] = None,
+        preprobed_gearbox: Optional[Dict[str, Any]] = None,
+        preprobed_concepts: Optional[Dict[str, Any]] = None,
     ) -> str:
         """Generate text with optional `cartridge` attached and guaranteed cleanup in `finally`."""
 
@@ -4586,20 +6386,62 @@ class CartridgeBackend(ABC):
         tokenizer: Optional[Any] = None,
         logic_coeff: Optional[float] = None,
         alidade_gate_g: Optional[float] = None,
+        gearbox_route: Optional[Dict[str, Any]] = None,
+        concept_route: Optional[Dict[str, Any]] = None,
     ) -> List[int]:
-        """Prepend `num_clutch` + `num_logic` dummy `pad_id` tokens before real `token_ids`."""
-        num_clutch, num_logic = compute_alidade_prefix_layout(
-            config, logic_coeff=logic_coeff, alidade_gate_g=alidade_gate_g
-        )
-        total_soft = num_clutch + num_logic
-        if total_soft <= 0:
+        """
+        Prepend `num_clutch` + `num_logic` dummy `pad_id` tokens before real `token_ids`,
+        and/or splice Gearbox v2 `p_soft` + Faceted Concept `capsule_token_ids` directly before
+        the assistant header (`[Gearbox p_soft (k_gb), Capsule Tokens (k_cap)]`).
+        """
+        if config is None:
             return list(token_ids)
+
         pad_id = 0
         if tokenizer is not None:
             cand = getattr(tokenizer, "pad_token_id", None)
             if isinstance(cand, int) and cand >= 0:
                 pad_id = cand
-        return [pad_id] * total_soft + list(token_ids)
+
+        gb_active = bool(gearbox_route is not None and gearbox_route.get("clutch_active"))
+        k_gb = int(gearbox_route.get("k_soft", 0)) if gb_active else 0
+        cap_active = bool(concept_route is not None and concept_route.get("capsule_active"))
+        cap_ids = (
+            [int(t) for t in (concept_route.get("capsule_token_ids") or ())]
+            if cap_active
+            else []
+        )
+
+        # Compute leading soft-prefix counts (Alidade L0 clutch is suppressed when Gearbox is active)
+        if config.gearbox is not None and config.gearbox_enabled:
+            l_coeff = config.logic_coeff if logic_coeff is None else float(logic_coeff)
+            num_clutch = 0
+            num_logic = (
+                int(config.logic_prompt.shape[0])
+                if (config.logic_prompt is not None and l_coeff > 0.0)
+                else 0
+            )
+        else:
+            num_clutch, num_logic = compute_alidade_prefix_layout(
+                config, logic_coeff=logic_coeff, alidade_gate_g=alidade_gate_g
+            )
+
+        out_ids = list(token_ids)
+        if k_gb > 0 or len(cap_ids) > 0:
+            split_idx = (
+                gearbox_route.get("target_split_idx")
+                if k_gb > 0 and gearbox_route is not None
+                else (concept_route.get("target_split_idx") if concept_route is not None else None)
+            )
+            if split_idx is not None:
+                s_idx = max(0, min(int(split_idx), len(out_ids)))
+                ephemeral = ([pad_id] * k_gb) + cap_ids
+                out_ids = out_ids[:s_idx] + ephemeral + out_ids[s_idx:]
+
+        total_soft = num_clutch + num_logic
+        if total_soft <= 0:
+            return out_ids
+        return ([pad_id] * total_soft) + out_ids
 
     def prepare_token_ids_with_logic(
         self,
