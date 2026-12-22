@@ -34,6 +34,7 @@ import tempfile
 import types
 import unittest
 from contextlib import redirect_stdout
+from typing import Dict, List, Tuple
 from unittest.mock import patch
 
 import numpy as np
@@ -43,70 +44,15 @@ _REPO_ROOT = os.path.dirname(_TESTS_DIR)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-
-def _install_draft_module_aliases() -> None:
-    """
-    When running pre-merge in the workspace sandbox, bind any existing `*_task_018.py` drafts
-    into canonical `sys.modules` slots so all intra-repo canonical imports test the draft code.
-    After merge (when `*_task_018.py` files no longer exist), this is a clean no-op.
-    """
-    fc_draft = os.path.join(_REPO_ROOT, "pipeline", "faceted_concepts_task_018.py")
-    base_draft = os.path.join(_REPO_ROOT, "pipeline", "backends", "base_task_018.py")
-    mlx_draft = os.path.join(_REPO_ROOT, "pipeline", "backends", "mlx_backend_task_018.py")
-    torch_draft = os.path.join(_REPO_ROOT, "pipeline", "backends", "torch_backend_task_018.py")
-    init_draft = os.path.join(_REPO_ROOT, "pipeline", "backends", "__init___task_018.py")
-    play_draft = os.path.join(_REPO_ROOT, "play_task_018.py")
-
-    if not any(
-        os.path.isfile(p)
-        for p in (fc_draft, base_draft, mlx_draft, torch_draft, init_draft, play_draft)
-    ):
-        return
-
-    def _load_as(mod_name: str, file_path: str, is_pkg: bool = False) -> types.ModuleType:
-        locs = [os.path.dirname(file_path)] if is_pkg else None
-        spec = importlib.util.spec_from_file_location(
-            mod_name, file_path, submodule_search_locations=locs
-        )
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[mod_name] = mod
-        spec.loader.exec_module(mod)
-        return mod
-
-    if os.path.isfile(fc_draft):
-        _load_as("pipeline.faceted_concepts", fc_draft)
-    if os.path.isfile(base_draft):
-        _load_as("pipeline.backends.base", base_draft)
-    if os.path.isfile(mlx_draft):
-        _load_as("pipeline.backends.mlx_backend", mlx_draft)
-    elif os.path.isfile(base_draft):
-        sys.modules.pop("pipeline.backends.mlx_backend", None)
-    if os.path.isfile(torch_draft):
-        _load_as("pipeline.backends.torch_backend", torch_draft)
-    elif os.path.isfile(base_draft):
-        sys.modules.pop("pipeline.backends.torch_backend", None)
-    if os.path.isfile(init_draft):
-        _load_as("pipeline.backends", init_draft, is_pkg=True)
-    elif os.path.isfile(base_draft):
-        sys.modules.pop("pipeline.backends", None)
-        importlib.import_module("pipeline.backends")
-    if os.path.isfile(play_draft):
-        _load_as("play", play_draft)
-    elif os.path.isfile(base_draft):
-        sys.modules.pop("play", None)
-
-
-_install_draft_module_aliases()
-
+import pipeline.faceted_concepts as faceted_concepts_mod  # noqa: E402
 from pipeline.backends import (  # noqa: E402
     FACETED_CONCEPTS_FORMAT_ID,
     GEARBOX_CLUTCH_FORMAT_ID,
-    AlidadeDialSlice,
     CartridgeRuntimeConfig,
     ConceptEntityCore,
     ConceptFacetItem,
     FacetedConceptConfig,
+    GearboxDialSlice,
     GearboxFadeSchedule,
     GearboxGearEntry,
     GearboxRuntimeConfig,
@@ -123,14 +69,225 @@ from pipeline.backends import (  # noqa: E402
     save_faceted_concepts_safetensors,
 )
 from pipeline.faceted_concepts import (  # noqa: E402
-    GEORGE_WEASLEY_400_CHAR_LOREBOOK,
     FacetProbeRecipe,
-    build_george_weasley_poc_spec,
     compile_faceted_concept_pack,
     fit_projected_ista_nonneg,
 )
 from pipeline.libs.sae_loader import PretrainedSAE  # noqa: E402
 from play import CartridgePlayer, build_arg_parser  # noqa: E402
+
+
+GEORGE_WEASLEY_400_CHAR_LOREBOOK = (
+    "乔治·韦斯莱生于魔法界纯血韦斯莱家族，与双胞胎兄弟弗雷德红发雀斑、默契十足、性格顽皮。"
+    "两人在霍格沃茨格兰芬多担任魁地奇击球手，早年盗走活点地图并在三年级时大方赠予哈利·波特。"
+    "五年级时他们发明肉色细线状伸缩耳偷听凤凰社密谈，又研制逃课糖果与各色恶作剧道具，"
+    "在乌姆里奇高压统治下骑扫帚冲出城堡礼堂，于对角巷93号创立生意红火的“韦斯莱魔法把戏坊”。"
+    "在“七个波特”空中护送战中，斯内普原想击退食死徒追兵却在混乱高空误伤乔治，"
+    "西弗勒斯的黑魔法神锋无影（Sectumsempra）削去他的左耳，清醒后乔治仍豁达打趣自己“圣徒般漏风”。"
+    "霍格沃茨大战中弗雷德不幸阵亡，痛失双生半身的乔治此后余生再也无法召唤出守护神，"
+    "每一面镜子在他眼中都像映出亡弟的厄里斯魔镜。即便如此，他仍独自守着对角巷笑料店继续营业，"
+    "将双胞胎昔日的欢笑、勇气与恶作剧火种延续下去，成为魔法世界里令人动容的传奇店主。"
+)
+
+
+def build_george_weasley_poc_spec() -> Tuple[Dict[str, ConceptEntityCore], List[FacetProbeRecipe]]:
+    """
+    Build the `George Weasley` Compound Concept Prism PoC entity core and 5 facet recipes:
+      - 3 L15 Type-EF siblings (`george_joke_shop`, `george_war_grief`, `george_hogwarts_quidditch`)
+      - 1 Type-EE dual-entity relation (`george_x_snape_ear`)
+      - 1 L12 Type-EF facet (`george_extendable_ears`)
+    """
+    george_aliases = ["乔治·韦斯莱", "乔治", "George Weasley", "George"]
+    entities = {
+        "george_weasley": ConceptEntityCore(
+            entity_id="george_weasley",
+            anchor_aliases=george_aliases,
+            core_capsule="乔治·韦斯莱，红发巫师双生子。",
+            exclude_aliases=[
+                "乔治·华盛顿",
+                "George Washington",
+                "乔治·奥威尔",
+                "George Orwell",
+                "King George",
+                "乔治王",
+            ],
+        )
+    }
+
+    secular_10 = [
+        "乔治·华盛顿在独立战争后主持制定了宪法框架。",
+        "会计部门的新同事乔治正在核对第三季度的报销发票。",
+        "乔治叔叔周末在自家后院修剪玫瑰花枝与草坪。",
+        "Georgia's humid summer weather often brings afternoon thunderstorms.",
+        "Georgetown University hosts an international policy symposium every autumn.",
+        "Our neighbor George fixed the leaky kitchen faucet before dinner.",
+        "King George signed the royal charter in the eighteenth century.",
+        "乔治亚州亚特兰大的航班因为暴雨延误了两个小时。",
+    ]
+
+    neutral_00 = [
+        "请用 Python asyncio 编写一个带超时的并发网页抓取器。",
+        "今天北京晴转多云，午后微风，适合去公园散步。",
+        "Explain the difference between TCP and UDP congestion control.",
+        "番茄炒蛋需要先将鸡蛋滑炒盛出，再下番茄翻炒出汁。",
+        "线性代数中正定矩阵的特征值全部严格大于零。",
+        "请总结一下面向对象编程中组合优于继承的原因。",
+    ]
+
+    recipes = [
+        FacetProbeRecipe(
+            facet_id="george_joke_shop",
+            entity_id="george_weasley",
+            facet_type="type_ef",
+            src_layer=15,
+            anchor_aliases=george_aliases,
+            stage_range=(5, 7),
+            capsule_text="与弗雷德在对角巷开魔法把戏坊，专研速效逃课糖与搞笑整蛊道具。",
+            priority=1.0,
+            train_11=[
+                "乔治在店里摆满会爆炸的玩具和糖果，准备开张做生意。",
+                "乔治和弗雷德打算在对角巷租一间铺面，专门售卖恶作剧发明。",
+                "乔治忙着给新研发的逃课糖果和烟花定价装盒。",
+                "George spent all afternoon testing exploding candies for his new shop.",
+                "乔治向顾客推销能够制造白日梦的魔药和搞笑玩意儿。",
+                "George designed prank fireworks and trick wands for the busy storefront.",
+                "乔治躲在柜台后面，笑着往糖果盒里塞会变色的金丝雀饼干。",
+                "George joked with young customers while demonstrating nosebleed sweets and decoy gadgets.",
+                "乔治把招牌挂上商业街九十三号门楣，准备迎接满屋子前来买笑料的学生。",
+            ],
+            train_01=[
+                "街角那家整蛊玩具店里摆满了发条青蛙、假胡子和烟花礼盒。",
+                "两个年轻人筹集创业资金，准备在商业街开一家创意礼品店。",
+                "The novelty joke shop on the corner sells trick cushions and magic candy.",
+                "店老板热情吆喝着各种会发出怪响的恶作剧糖果与整人礼盒。",
+                "Customers crowded into the lively prank store to buy fireworks and trick sweets.",
+            ],
+            secular_10=secular_10,
+            neutral_00=neutral_00,
+            heldout_11=[
+                "如果去参观乔治开的店铺，柜台上最抢手的商品会是什么？",
+                "乔治为什么决定自己创业卖那些稀奇古怪的糖果和道具？",
+            ],
+        ),
+        FacetProbeRecipe(
+            facet_id="george_war_grief",
+            entity_id="george_weasley",
+            facet_type="type_ef",
+            src_layer=15,
+            anchor_aliases=george_aliases,
+            stage_range=(7, 7),
+            capsule_text="七波特战失左耳；弗雷德阵亡后快乐记忆皆系亡弟，余生无法召守护神。",
+            priority=1.0,
+            train_11=[
+                "大战结束失去双胞胎兄弟后，乔治照镜子时总感到无比空虚。",
+                "乔治在战后陷入沉重的丧亲悲痛，再也无法施展明亮的守护神咒。",
+                "自那场惨烈战役失去至亲之后，乔治再也找不回往日的欢笑。",
+                "After losing his twin brother in the battle, George could never cast a Patronus again.",
+                "战后乔治独自守着冷清的屋子，哪怕面对镜子也只觉得缺了一半灵魂。",
+                "George grieved quietly after the war, haunted by the empty silence of his twin's absence.",
+                "每当试图回忆最幸福的时光，乔治脑海里浮现的却全是已故手足的影子，魔杖再难亮起银光。",
+                "Because every joyful memory belonged to his late twin, George lost the power to summon a Patronus.",
+                "战争夺走双生兄弟的另一半后，乔治陷入长久的创伤与沉默哀悼。",
+                "夜深人静时乔治举起魔杖想念呼神护卫，却因失去手足而召不出银色守护神。",
+                "谈及日后巫师大战降临时两兄弟的命运，乔治经历了断耳重伤与痛失手足的惨剧。",
+                "战火平息多年后的夜晚，乔治独自拿起魔杖尝试施展守护神魔咒。",
+                "倘若问起乔治和弗雷德日后在残酷战争中的命运遭遇，双胞胎终将面临断耳重创与生死永别。",
+            ],
+            train_01=[
+                "战争夺走了无数亲友的生命，幸存者在废墟前久久无法释怀。",
+                "痛失挚友的战士夜深人静时望着遗物默默流泪。",
+                "The survivor stared into the mirror in deep mourning after the war.",
+                "因为最珍贵的快乐回忆都已随亡故的亲人逝去，幸存者再难唤出守护神。",
+                "Bereavement hollowed out every happy memory, leaving the mourning wizard unable to conjure light.",
+            ],
+            secular_10=secular_10,
+            neutral_00=neutral_00,
+            heldout_11=[
+                "大战结束后，乔治面对人生最大的伤口和思念是如何度过的？",
+                "经历战火与失去亲人之后，乔治的魔法能力留下了什么永久遗憾？",
+            ],
+        ),
+        FacetProbeRecipe(
+            facet_id="george_hogwarts_quidditch",
+            entity_id="george_weasley",
+            facet_type="type_ef",
+            src_layer=15,
+            anchor_aliases=george_aliases,
+            stage_range=(1, 5),
+            capsule_text="霍格沃茨格兰芬多魁地奇击球手，曾将活点地图赠予哈利·波特。",
+            priority=0.95,
+            train_11=[
+                "乔治骑着扫帚挥舞球棒，在球场上拦截飞来的游走球。",
+                "乔治偷偷拿出一张能显示城堡所有人行踪的旧羊皮纸地图交给哈利。",
+                "在校队训练时，乔治负责挥棒击飞袭向找球手的重球。",
+                "George swung his beater bat on the Quidditch pitch to guard the chasers.",
+                "乔治在校队比赛前叮嘱队友注意高空风向和对方的犯规战术。",
+                "George handed the secret castle parchment map to Harry before the holiday.",
+                "红发少年扛着木质球棒飞上学院看台，准备在空中迎击失控的铁球。",
+                "乔治在城堡秘道门口小声示范怎么念口令激活那张羊皮纸。",
+                "George flew loops above the stadium hoops to protect the team captain from bludgers.",
+                "在学院球场上，乔治和弗雷德同为击球手骑着扫帚默契配合拦截游走球。",
+            ],
+            train_01=[
+                "校队比赛哨声响起，击球手骑着飞天扫帚在看台上方高速盘旋。",
+                "这张泛黄的羊皮纸地图能实时标出整座城堡走廊里的脚步位置。",
+                "The beater swung the wooden bat to deflect a fast iron ball during the match.",
+                "骑着扫帚的学院球员在看台高空默契配合，挥棒击开飞袭的游走球。",
+                "An enchanted parchment map revealed every secret passageway inside the ancient school.",
+            ],
+            secular_10=secular_10,
+            neutral_00=neutral_00,
+            heldout_11=[
+                "在学校参加扫帚球赛时，乔治在球队里承担什么职责？",
+                "乔治在三年级圣诞节前把哪件秘密探路宝贝送给了哈利？",
+            ],
+        ),
+        FacetProbeRecipe(
+            facet_id="george_x_snape_ear",
+            entity_id="george_weasley",
+            facet_type="type_ee",
+            src_layer=15,
+            anchor_aliases=george_aliases,
+            secondary_aliases=["斯内普", "西弗勒斯", "Snape", "Severus"],
+            stage_range=(7, 7),
+            capsule_text="七波特战斯内普击偏食死徒时误用神锋无影削掉乔治左耳，醒后自嘲圣洁。",
+            priority=1.2,
+        ),
+        FacetProbeRecipe(
+            facet_id="george_extendable_ears",
+            entity_id="george_weasley",
+            facet_type="type_ef",
+            src_layer=12,
+            anchor_aliases=george_aliases,
+            stage_range=(5, 7),
+            capsule_text="发明肉色细线状伸缩耳，可将远端塞入门缝偷听凤凰社密谈。",
+            priority=0.9,
+            train_11=[
+                "乔治把一根长长的肉色细线从门缝塞进去，想偷听楼下大人们的谈话。",
+                "乔治用自己发明的窃听细绳沿着楼梯垂下去收集情报。",
+                "乔治拿着一卷连接着耳朵形状软管的细线，在门口屏息监听声音。",
+                "George dangled the flesh-colored listening cord down the stairwell to eavesdrop.",
+                "George slipped the long rubber ear wire under the locked door to hear the secret meeting.",
+                "乔治躲在走廊拐角，靠着塞进门底下的那根神奇细线偷听会议内容。",
+                "乔治小心卷起那条长长的软管，一端贴着自己耳廓，另一端顺着台阶悄悄垂向厨房门缝。",
+                "乔治用门缝里的肉色细绳偷听屋内成员讨论机密消息，还要提防被猫抓走。",
+                "George pressed the skin-toned listening string against his ear while lowering the far end past the banister.",
+            ],
+            train_01=[
+                "把一根柔软的细线顺着门缝塞进客厅，就能清晰听到远处的密谈声。",
+                "他们趴在楼梯口，将窃听细绳慢慢放进一楼的会议室。",
+                "A long flesh-colored eavesdropping string was lowered down the stairs to listen.",
+                "只要把肉色软线悄悄塞进锁着的门底缝隙，远处的低语就能传到耳边。",
+                "Sneaking a long flexible listening cord past the doorway let the teenagers overhear private adults.",
+            ],
+            secular_10=secular_10,
+            neutral_00=neutral_00,
+            heldout_11=[
+                "乔治为了偷听楼下秘密会议，发明并使用了什么门缝窃听器？",
+            ],
+        ),
+    ]
+    return entities, recipes
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
 
@@ -726,7 +883,7 @@ def _make_synthetic_gearbox(
         w_enc_tech = np.zeros((2, d_model), dtype=np.float32)
         w_enc_tech[0, 6] = 1.0
         w_enc_tech[1, 7] = 1.0
-        sp = AlidadeDialSlice(
+        sp = GearboxDialSlice(
             layer=dial_layer,
             factor_name="A",
             feature_indices=np.array([10 + l_idx * 10, 11 + l_idx * 10], dtype=np.int64),
@@ -736,7 +893,7 @@ def _make_synthetic_gearbox(
             ref_levels_p75=np.array([1.0, 1.0], dtype=np.float32),
             apply_b_dec_to_input=False,
         )
-        st = AlidadeDialSlice(
+        st = GearboxDialSlice(
             layer=dial_layer,
             factor_name="B",
             feature_indices=np.array([100 + l_idx * 10, 101 + l_idx * 10], dtype=np.int64),
@@ -979,6 +1136,8 @@ class TestFacetedConceptsLexicalAndSensorLogic(unittest.TestCase):
         self.assertFalse(match_entity_aliases("George Washington signed the charter.", aliases, excludes))
 
         ents, recs = build_george_weasley_poc_spec()
+        self.assertFalse(hasattr(faceted_concepts_mod, "GEORGE_WEASLEY_400_CHAR_LOREBOOK"))
+        self.assertFalse(hasattr(faceted_concepts_mod, "build_george_weasley_poc_spec"))
         self.assertGreaterEqual(len(GEORGE_WEASLEY_400_CHAR_LOREBOOK), 370)
         self.assertLessEqual(len(GEORGE_WEASLEY_400_CHAR_LOREBOOK), 430)
         self.assertEqual(len(ents["george_weasley"].core_capsule), 15)

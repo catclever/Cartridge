@@ -33,7 +33,8 @@ __pycache__/
 
 # datas
 cartridges/
+chassis/
 pipeline/input/*
 !pipeline/input/*.txt
 pipeline/output/*
-pipeline/output/.cache/
+!pipeline/output/.gitkeep

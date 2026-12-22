@@ -1,7 +1,11 @@
+import asyncio
+import concurrent.futures
+import inspect
 import json
 import logging
 import os
-from typing import Any, Dict, List, Optional
+import re
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 import httpx
 
@@ -19,6 +23,125 @@ except ImportError:
     )
 
 logger = logging.getLogger("llm_client")
+
+_QUERY_SECRET_RE = re.compile(r"([?&](?:key|api_key)=)[^&\s'\"]+", re.IGNORECASE)
+_URL_QUERY_RE = re.compile(r"(https?://[^\s?'\"#]+)\?[^\s'\"#]+", re.IGNORECASE)
+_UNSET = object()
+
+
+def _format_safe_error(exc: Exception, api_key: str = "") -> str:
+    """Format HTTP/client exceptions without leaking URL query strings or API keys."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTPStatusError(status_code={exc.response.status_code})"
+    msg = str(exc)
+    msg = _QUERY_SECRET_RE.sub(r"\1***", msg)
+    msg = _URL_QUERY_RE.sub(r"\1?***", msg)
+    if api_key:
+        msg = msg.replace(api_key, "***")
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
+def strip_json_fences(raw: str) -> str:
+    """Strip surrounding Markdown code fences (e.g. ```json ... ```) from raw LLM output."""
+    cleaned = str(raw or "").strip()
+    if cleaned.startswith("```"):
+        nl = cleaned.find("\n")
+        if nl != -1:
+            cleaned = cleaned[nl + 1 :]
+        if cleaned.endswith("```"):
+            cleaned = cleaned[:-3]
+        cleaned = cleaned.strip()
+    return cleaned
+
+
+def parse_llm_json_dict(
+    raw: str,
+    *,
+    default: Any = _UNSET,
+    wrap_list_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Resiliently parse a JSON dictionary from raw LLM text:
+      1. Strips Markdown ```json fences via `strip_json_fences`.
+      2. Attempts `json.loads` on the stripped payload, then falls back to the outer `{...}` span.
+      3. Optionally wraps top-level JSON lists under `{wrap_list_key: obj}` when `wrap_list_key` is set.
+      4. Returns `{}` on failure unless an explicit `default` (e.g. `default=None`) is supplied.
+    """
+    fallback = {} if default is _UNSET else default
+    cleaned = strip_json_fences(raw)
+    if not cleaned:
+        return fallback
+
+    candidates = [cleaned]
+    b_start, b_end = cleaned.find("{"), cleaned.rfind("}")
+    if b_start != -1 and b_end > b_start:
+        brace_span = cleaned[b_start : b_end + 1]
+        if brace_span != cleaned:
+            candidates.append(brace_span)
+
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+        if wrap_list_key and isinstance(obj, list):
+            return {wrap_list_key: obj}
+    return fallback
+
+
+def run_coro_sync(coro: Any) -> Any:
+    """
+    Execute an awaitable coroutine synchronously, safely bridging into a dedicated worker thread
+    when an `asyncio` event loop is already running in the current thread, or returning
+    non-awaitable values directly.
+    """
+    if not inspect.isawaitable(coro):
+        return coro
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+async def call_chat_maybe_async(
+    llm_client: Any,
+    system_prompt: Union[str, Sequence[Mapping[str, str]]] = "",
+    user_prompt: Optional[str] = None,
+    *,
+    messages: Optional[Sequence[Mapping[str, str]]] = None,
+    temperature: float = 0.2,
+    json_mode: bool = True,
+    **kwargs: Any,
+) -> str:
+    """
+    Invoke `llm_client.chat(...)` uniformly across async `LLMClient` instances and synchronous
+    duck-typed test doubles. Accepts either `(llm_client, system_prompt, user_prompt, ...)` or
+    `(llm_client, messages_list, ...)` / `messages=...`.
+    """
+    if messages is not None:
+        resolved_messages: List[Dict[str, str]] = [dict(m) for m in messages]
+    elif isinstance(system_prompt, (list, tuple)):
+        resolved_messages = [dict(m) for m in system_prompt]
+    else:
+        resolved_messages = []
+        sys_str = str(system_prompt or "")
+        if sys_str:
+            resolved_messages.append({"role": "system", "content": sys_str})
+        resolved_messages.append({"role": "user", "content": str(user_prompt or "")})
+
+    maybe_coro = llm_client.chat(
+        messages=resolved_messages,
+        temperature=temperature,
+        json_mode=json_mode,
+        **kwargs,
+    )
+    if inspect.isawaitable(maybe_coro):
+        return str(await maybe_coro or "")
+    return str(maybe_coro or "")
 
 
 class BaseClient:
@@ -55,16 +178,19 @@ class LLMClient(BaseClient):
         if not resolved_key:
             resolved_key = os.environ.get("CARTRIDGE_LLM_API_KEY", "")
 
+        timeout = 180.0 if config.get("timeout") is None else float(config["timeout"])
         super().__init__(
             api_key=resolved_key,
             base_url=config.get("base_url", ""),
-            timeout=float(config.get("timeout", 60.0)),
+            timeout=timeout,
         )
         self.format = config.get("format", "openai").lower()
         self.endpoint_suffix = config.get("endpoint_suffix", None)
         self.default_model = config.get("model", "gpt-4")
         self.default_temp = config.get("temperature", 0.7)
         self.default_max_tokens = config.get("max_tokens", 2000)
+        self.max_retries = max(1, int(config.get("max_retries", 3)))
+        self.retry_backoff = float(config.get("retry_backoff", 1.5))
 
         # Set default base URLs if not provided
         if not self.base_url:
@@ -121,19 +247,12 @@ class LLMClient(BaseClient):
                     content = self._clean_json(content)
                 return content
             except Exception as e:
-                logger.error(f"OpenAI Request Failed: {e}")
+                logger.error(f"OpenAI Request Failed: {_format_safe_error(e, self.api_key)}")
                 return ""
 
     def _clean_json(self, content: str) -> str:
         """Strip markdown code blocks from JSON content."""
-        content = content.strip()
-        if content.startswith("```"):
-            first_newline = content.find("\n")
-            if first_newline != -1:
-                content = content[first_newline + 1 :]
-            if content.endswith("```"):
-                content = content[:-3]
-        return content.strip()
+        return strip_json_fences(content)
 
     async def _chat_anthropic(self, messages, model, temperature, json_mode):
         suffix = self.endpoint_suffix if self.endpoint_suffix is not None else "/v1/messages"
@@ -178,12 +297,15 @@ class LLMClient(BaseClient):
 
                 return content
             except Exception as e:
-                logger.error(f"Anthropic Request Failed: {e}")
+                logger.error(f"Anthropic Request Failed: {_format_safe_error(e, self.api_key)}")
                 return ""
 
     async def _chat_gemini(self, messages, model, temperature, json_mode):
-        url = f"{self.base_url}/models/{model}:generateContent?key={self.api_key}"
-        headers = {"Content-Type": "application/json"}
+        url = f"{self.base_url}/models/{model}:generateContent"
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self.api_key,
+        }
 
         contents = []
         system_instruction = None
@@ -208,13 +330,50 @@ class LLMClient(BaseClient):
             payload["generationConfig"]["responseMimeType"] = "application/json"
 
         async with self._get_client(headers) as client:
-            try:
-                resp = await client.post(url, json=payload)
-                resp.raise_for_status()
-                return resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-            except Exception as e:
-                logger.error(f"Gemini Request Failed: {e}")
-                return ""
+            for attempt in range(1, self.max_retries + 1):
+                try:
+                    resp = await client.post(url, json=payload)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    candidates = data.get("candidates") or []
+                    if not candidates:
+                        raise ValueError("Gemini response returned no candidates")
+                    content_obj = candidates[0].get("content") or {}
+                    parts = content_obj.get("parts") or []
+                    non_thought = [
+                        p["text"]
+                        for p in parts
+                        if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                    ]
+                    if non_thought:
+                        return "".join(non_thought)
+                    fallback_parts = [
+                        p["text"] for p in parts if isinstance(p, dict) and p.get("text")
+                    ]
+                    if fallback_parts:
+                        return "".join(fallback_parts)
+                    finish_reason = candidates[0].get("finishReason", "UNKNOWN")
+                    raise ValueError(f"Gemini response has empty parts (finishReason={finish_reason})")
+                except Exception as e:
+                    status = (
+                        e.response.status_code
+                        if isinstance(e, httpx.HTTPStatusError) and e.response is not None
+                        else None
+                    )
+                    retryable = status in (429, 500, 502, 503, 504) or isinstance(
+                        e, (httpx.TimeoutException, httpx.TransportError)
+                    )
+                    if retryable and attempt < self.max_retries:
+                        delay = self.retry_backoff * (2 ** (attempt - 1))
+                        logger.warning(
+                            f"Gemini Request transient failure (attempt {attempt}/{self.max_retries}, "
+                            f"retrying in {delay:.1f}s): {_format_safe_error(e, self.api_key)}"
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    logger.error(f"Gemini Request Failed: {_format_safe_error(e, self.api_key)}")
+                    return ""
+            return ""
 
 
 class EmbeddingClient(BaseClient):
@@ -231,10 +390,11 @@ class EmbeddingClient(BaseClient):
         if not resolved_key:
             resolved_key = os.environ.get("CARTRIDGE_EMBEDDING_API_KEY", "")
 
+        timeout = 60.0 if config.get("timeout") is None else float(config["timeout"])
         super().__init__(
             api_key=resolved_key,
             base_url=config.get("base_url", ""),
-            timeout=float(config.get("timeout", 60.0)),
+            timeout=timeout,
         )
         self.format = config.get("format", "openai").lower()
         self.default_model = config.get("model", "text-embedding-3-small")
@@ -271,12 +431,15 @@ class EmbeddingClient(BaseClient):
                 data = resp.json()
                 return data["data"][0]["embedding"]
             except Exception as e:
-                logger.error(f"Embedding Request Failed: {e}")
+                logger.error(f"Embedding Request Failed: {_format_safe_error(e, self.api_key)}")
                 return []
 
     async def _get_gemini_embedding(self, text: str, model: str) -> List[float]:
-        url = f"{self.base_url}/models/{model}:embedContent?key={self.api_key}"
-        headers = {"Content-Type": "application/json"}
+        url = f"{self.base_url}/models/{model}:embedContent"
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self.api_key,
+        }
 
         payload = {"content": {"parts": [{"text": text}]}}
 
@@ -287,5 +450,16 @@ class EmbeddingClient(BaseClient):
                 data = resp.json()
                 return data["embedding"]["values"]
             except Exception as e:
-                logger.error(f"Gemini Embedding Request Failed: {e}")
+                logger.error(f"Gemini Embedding Request Failed: {_format_safe_error(e, self.api_key)}")
                 return []
+
+
+__all__ = [
+    "BaseClient",
+    "EmbeddingClient",
+    "LLMClient",
+    "call_chat_maybe_async",
+    "parse_llm_json_dict",
+    "run_coro_sync",
+    "strip_json_fences",
+]

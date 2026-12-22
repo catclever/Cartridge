@@ -1,7 +1,7 @@
 """
-PyTorch / CUDA / MPS / CPU Backend for LSA-Cartridge v2, v2.1 & v2.2 (`pipeline/backends/torch_backend.py`).
+PyTorch / CUDA / MPS / CPU Backend for LSA-Cartridge v2.0–v2.6 (`pipeline/backends/torch_backend.py`).
 
-[BUG FIX & PARITY NOTE - Layer Output Hooking, Multimodal Qwen3.5, v2.1 Sensitized Threshold-Band & v2.2 Synaptic Bridges]
+[BUG FIX & PARITY NOTE - Layer Output Hooking, Multimodal Qwen3.5, v2.1–v2.6 Multi-Slot & Decoupled Cohabitation]
 1. Problem fixed: Indexing HuggingFace `outputs.hidden_states[layer_idx]` is off-by-one relative to
    `layers[layer_idx]` because `hidden_states[0]` is the input token embedding, and naive
    PyTorch wrappers lacked Logic Soft Prompt prefix injection and multimodal `Qwen3.5` backbone resolution.
@@ -9,11 +9,11 @@ PyTorch / CUDA / MPS / CPU Backend for LSA-Cartridge v2, v2.1 & v2.2 (`pipeline/
    for both activation extraction and runtime steering (achieving < 1e-5 numerical parity with
    `MLXBackend`), hooks `embed_tokens` symmetrically for first-pass Logic Soft Prompt injection and
    special-token / attention-sink mask construction, supports adaptive precision (`auto|bf16|fp16|8bit|4bit`) +
-   `gradient_checkpointing`, enforces the v2.1/v2.2 4-bit prohibition, executes v2.1 zero-softplus
-   bidirectional multi-layer threshold-band clamping with False Free Will v2 negative-`q85_neutral`
-   dynamic threshold sensitization (`theta_t`), and executes v2.2 Slot 5 pure conjunctive dual-factor
-   dormant synaptic bridges (`A ⊗ B -> C`, `per_turn_stateless`) with single-GEMM same-source batching
-   and O(1) dormant short-circuiting.
+   `gradient_checkpointing`, enforces the v2.1–v2.6 4-bit prohibition (including Slot 2 multi-topic
+   cognition and Slot 3 ValueForest), executes fixed per-layer hook order `("slot2", "style", "slot3")`
+   (`style_before_attitude`) with shared-layer per-position joint L2 norm ceiling (`0.18` steady /
+   `0.28` Token-0 & lead window), and resolves independent `TurnProbeIsolationSpec` both with Gearbox
+   and with `--no_gearbox`.
 3. Caveats: Always invoke `remove_hooks()` in `finally` blocks so forward hook handles never leak.
 """
 
@@ -23,45 +23,61 @@ import json
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
-from pipeline.backends.base import (
-    LEGAL_BRIDGE_STATE_MODES,
-    LEGAL_V2_1_CLAMP_MODES,
-    AlidadeConsoleSlice,
-    AlidadeProbeStop,
-    AlidadeRuntimeConfig,
+from pipeline.libs.hf_resolver import resolve_model_path, validate_v2_1_precision
+from pipeline.runtime.backend_abc import (
     CartridgeBackend,
+    get_embed_tokens,
+    get_transformer_layers,
+)
+from pipeline.runtime.bundle_io import (
     CartridgeRuntimeConfig,
+    match_lexical_concept_vector,
+)
+from pipeline.runtime.chat_window import get_special_token_ids, resolve_chat_role_token_ids
+from pipeline.runtime.cohab_decoupling import (
+    _compute_per_position_cap_np,
+    scale_value_tree_bank_doses,
+    summarize_joint_delta_audit,
+)
+from pipeline.runtime.concept_atlas_v2 import (
+    CONCEPT_ATLAS_V2_FORMAT_ID,
+    ConceptAtlasV2Config,
+    ConceptAtlasV2Router,
+    _make_concept_atlas_short_route,
+    default_concept_atlas_telemetry,
+    finalize_concept_atlas_route,
+    prepare_concept_atlas_probe_context,
+)
+from pipeline.runtime.faceted_probe import (
+    _make_faceted_concept_route_dict,
+    default_faceted_concept_telemetry,
+    finalize_faceted_concept_route,
+    prepare_faceted_concept_probe_context,
+)
+from pipeline.runtime.gearbox import (
     GearboxFadeSchedule,
     GearboxRuntimeConfig,
+    ProbeEarlyStop,
+    TurnProbeIsolationSpec,
+    build_turn_probe_isolation_for_routes,
+    default_gearbox_telemetry,
+    finalize_gearbox_probe_route,
+    prepare_gearbox_probe_context,
+)
+from pipeline.runtime.slices import (
+    LEGAL_BRIDGE_STATE_MODES,
+    LEGAL_V2_1_CLAMP_MODES,
     LayerActivationItem,
     LayerSaeSlice,
     SynapticBridgeItem,
-    _make_faceted_concept_route_dict,
-    compute_alidade_opening_weight,
-    compute_alidade_prefix_layout,
-    default_alidade_telemetry,
-    default_faceted_concept_telemetry,
-    default_gearbox_telemetry,
-    extract_latest_user_probe_ids,
-    finalize_faceted_concept_route,
-    finalize_gearbox_probe_route,
-    get_embed_tokens,
-    get_special_token_ids,
-    get_transformer_layers,
-    has_chat_turn_marker,
-    match_lexical_concept_vector,
-    prepare_faceted_concept_probe_context,
-    prepare_gearbox_probe_context,
-    resolve_alidade_runtime_flags,
-    resolve_chat_role_token_ids,
-    resolve_model_path,
     validate_clamp_mode,
-    validate_v2_1_precision,
 )
+from pipeline.runtime.slot2_cognition import Slot2CognitionHook
+from pipeline.runtime.slot3_attitude import ValueForestHook
 
 logger = logging.getLogger("cartridge.backends.torch")
 
@@ -137,31 +153,6 @@ class _TorchBridgeSpec:
 
 
 @dataclass
-class _TorchAlidadeConsoleSpec:
-    layer: int
-    clamp_mode: str
-    num_pos: int
-    num_neg: int
-    apply_b_dec_to_input: bool
-    b_dec_np: Optional[np.ndarray]
-    opening_anti_shell_dir_np: np.ndarray
-    opening_dir_scale: float
-    has_opening_dir: bool
-    W_enc_pos_np: Optional[np.ndarray] = None
-    b_enc_pos_np: Optional[np.ndarray] = None
-    W_dec_pos_T_np: Optional[np.ndarray] = None
-    theta_pos_np: Optional[np.ndarray] = None
-    band_width_pos_np: Optional[np.ndarray] = None
-    target_levels_pos_np: Optional[np.ndarray] = None
-    sensitivity_G_pos_np: Optional[np.ndarray] = None
-    W_enc_neg_np: Optional[np.ndarray] = None
-    b_enc_neg_np: Optional[np.ndarray] = None
-    W_dec_neg_T_np: Optional[np.ndarray] = None
-    theta_neg_np: Optional[np.ndarray] = None
-    band_width_neg_np: Optional[np.ndarray] = None
-
-
-@dataclass
 class _TorchHookState:
     style_type: str
     style_coeff: float
@@ -214,28 +205,6 @@ class _TorchHookState:
     bridge_src_batch_shape: Dict[int, Tuple[int, ...]] = field(default_factory=dict)
     bridge_telemetry: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
-    # Alidade Console BIOS Prose Clutch
-    alidade_active: bool = False
-    alidade_cfg: Optional[AlidadeRuntimeConfig] = None
-    alidade_require_chat_turn: bool = True
-    alidade_role_ids: Optional[Dict[str, Any]] = None
-    alidade_special_ids: Set[int] = field(default_factory=set)
-    alidade_gate_latched: bool = True
-    alidade_gate_g: float = 0.0
-    alidade_clutch_active: bool = False
-    alidade_clutch_p_soft_np: Optional[np.ndarray] = None
-    alidade_console_active: bool = False
-    alidade_console_scale: float = 0.0
-    alidade_eff_g: float = 0.0
-    alidade_decode_step: int = 0
-    alidade_max_console_layer: int = -1
-    alidade_last_token_ids: Optional[List[int]] = None
-    alidade_long_prefill_decode_only: bool = False
-    explicit_max_delta_ratio_layers: Set[int] = field(default_factory=set)
-    alidade_console_specs: Dict[int, _TorchAlidadeConsoleSpec] = field(default_factory=dict)
-    alidade_console_device_cache: Dict[Tuple[int, str], Dict[str, Any]] = field(default_factory=dict)
-    alidade_telemetry: Dict[str, Any] = field(default_factory=lambda: default_alidade_telemetry(False))
-
     # Gearbox v2 Turn-Local Ephemeral Clutch
     gearbox_active: bool = False
     gearbox_clutch_active: bool = False
@@ -267,6 +236,22 @@ class _TorchHookState:
     faceted_concept_telemetry: Dict[str, Any] = field(
         default_factory=lambda: default_faceted_concept_telemetry(False)
     )
+    concept_atlas_telemetry: Dict[str, Any] = field(
+        default_factory=lambda: default_concept_atlas_telemetry(False)
+    )
+
+    # Cartridge v2.6 Slot 2 Multi-Topic Cognition + Slot 3 ValueForest + Cohabitation (#043/#044/#046/#049/#050 v2)
+    slot2_hook: Optional[Slot2CognitionHook] = None
+    slot3_hook: Optional[ValueForestHook] = None
+    cohab_shared_layers: Set[int] = field(default_factory=set)
+    cohab_joint_max_delta_ratio: Optional[float] = None
+    cohab_early_joint_max_delta_ratio: Optional[float] = None
+    cohab_early_window_steps: int = 16
+    cohab_early_decay_steps: int = 8
+    cohab_parallel_clean_readout: bool = False
+    cohab_joint_audit_by_layer: Dict[int, Dict[str, Any]] = field(default_factory=dict)
+    turn_probe_isolation: Optional[TurnProbeIsolationSpec] = None
+    current_chunk_token_ids: Optional[List[int]] = None
 
 
 def _snapshot_faceted_concept_telemetry(state: Optional[_TorchHookState]) -> Dict[str, Any]:
@@ -275,16 +260,16 @@ def _snapshot_faceted_concept_telemetry(state: Optional[_TorchHookState]) -> Dic
     return copy.deepcopy(state.faceted_concept_telemetry)
 
 
+def _snapshot_concept_atlas_telemetry(state: Optional[_TorchHookState]) -> Dict[str, Any]:
+    if state is None:
+        return default_concept_atlas_telemetry(False)
+    return copy.deepcopy(state.concept_atlas_telemetry)
+
+
 def _snapshot_gearbox_telemetry(state: Optional[_TorchHookState]) -> Dict[str, Any]:
     if state is None:
         return default_gearbox_telemetry(False)
     return copy.deepcopy(state.gearbox_telemetry)
-
-
-def _snapshot_alidade_telemetry(state: Optional[_TorchHookState]) -> Dict[str, Any]:
-    if state is None:
-        return default_alidade_telemetry(False)
-    return copy.deepcopy(state.alidade_telemetry)
 
 
 def _snapshot_bridge_telemetry(state: Optional[_TorchHookState]) -> Dict[str, Dict[str, Any]]:
@@ -294,6 +279,142 @@ def _snapshot_bridge_telemetry(state: Optional[_TorchHookState]) -> Dict[str, Di
     for bid, entry in state.bridge_telemetry.items():
         snap[bid] = {k: copy.deepcopy(v) for k, v in entry.items() if not k.startswith("_")}
     return snap
+
+
+def _snapshot_slot2_telemetry(state: Optional[_TorchHookState]) -> Dict[str, Any]:
+    if state is None or state.slot2_hook is None:
+        return {"enabled": False}
+    out = state.slot2_hook.summarize_turn_audit()
+    out["enabled"] = True
+    return copy.deepcopy(out)
+
+
+def _snapshot_slot3_telemetry(state: Optional[_TorchHookState]) -> Dict[str, Any]:
+    if state is None or state.slot3_hook is None:
+        return {"enabled": False}
+    out = state.slot3_hook.summarize_turn_audit()
+    out["enabled"] = True
+    out["lead_anti_telemetry"] = state.slot3_hook.lead_anti_telemetry()
+    return copy.deepcopy(out)
+
+
+def _snapshot_cohab_telemetry(state: Optional[_TorchHookState]) -> Dict[str, Any]:
+    if state is None:
+        return {
+            "enabled": False,
+            "shared_layers": [],
+            "slot2": {"enabled": False},
+            "slot3": {"enabled": False},
+            "joint_delta": summarize_joint_delta_audit({}),
+        }
+    return {
+        "enabled": bool(state.slot2_hook is not None or state.slot3_hook is not None),
+        "shared_layers": sorted(state.cohab_shared_layers),
+        "joint_max_delta_ratio": state.cohab_joint_max_delta_ratio,
+        "early_joint_max_delta_ratio": state.cohab_early_joint_max_delta_ratio,
+        "turn_probe_isolation": (
+            state.turn_probe_isolation.to_dict()
+            if isinstance(state.turn_probe_isolation, TurnProbeIsolationSpec)
+            else (dict(state.turn_probe_isolation) if isinstance(state.turn_probe_isolation, Mapping) else None)
+        ),
+        "slot2": _snapshot_slot2_telemetry(state),
+        "slot3": _snapshot_slot3_telemetry(state),
+        "joint_delta": summarize_joint_delta_audit(state.cohab_joint_audit_by_layer),
+    }
+
+
+def _resolve_joint_cap_for_tensor(
+    state: _TorchHookState,
+    layer_idx: int,
+    h_in: Any,
+) -> Any:
+    """Resolve per-position float32 joint norm ceiling tensor matching `h_in`'s device and rank."""
+    import torch
+
+    seq_len_h = int(h_in.shape[-2])
+    caps_np = _compute_per_position_cap_np(
+        seq_len_h,
+        layer=layer_idx,
+        base_cap=float(state.cohab_joint_max_delta_ratio),
+        early_cap=state.cohab_early_joint_max_delta_ratio,
+        early_window_steps=state.cohab_early_window_steps,
+        early_decay_steps=state.cohab_early_decay_steps,
+        step_provider=(
+            (lambda: state.slot3_hook.current_decode_step)
+            if state.slot3_hook is not None
+            else None
+        ),
+        early_token_mask_provider=(
+            state.slot3_hook.prefill_lead_token_mask
+            if state.slot3_hook is not None
+            else None
+        ),
+    )
+    caps_t = torch.from_numpy(caps_np).to(device=h_in.device, dtype=torch.float32)
+    if h_in.ndim == 2:
+        return caps_t[:, None]
+    view_shape = (1,) * (h_in.ndim - 2) + (seq_len_h, 1)
+    return caps_t.view(view_shape)
+
+
+def _apply_joint_ceiling_and_audit(
+    state: _TorchHookState,
+    layer_idx: int,
+    h_in: Any,
+    h_out: Any,
+    slots_applied: Sequence[str],
+) -> Any:
+    """
+    Apply shared-layer per-position joint L2 norm ceiling (`0.18` non-Token-0, `0.28` Token-0/lead
+    window) in float32 while preserving `h_in`'s device/dtype and exact zero on untouched tokens.
+    """
+    import torch
+
+    orig_dtype = h_in.dtype
+    h0_f32 = h_in.to(dtype=torch.float32)
+    delta_total = h_out.to(dtype=torch.float32) - h0_f32
+
+    h_norm = (
+        torch.sqrt(torch.clamp(torch.sum(h0_f32 * h0_f32, dim=-1, keepdim=True), min=0.0)) + 1e-6
+    )
+    d_norm = torch.sqrt(
+        torch.clamp(torch.sum(delta_total * delta_total, dim=-1, keepdim=True), min=0.0)
+    )
+    raw_ratio = float((d_norm / h_norm).max().item()) if d_norm.numel() > 0 else 0.0
+
+    caps_t = _resolve_joint_cap_for_tensor(state, layer_idx, h_in)
+    max_d = caps_t * h_norm
+    safe_dn = torch.clamp(d_norm, min=1e-12)
+    scale = torch.where(
+        d_norm > 0.0,
+        torch.clamp(max_d / safe_dn, max=1.0),
+        torch.ones_like(d_norm),
+    )
+    capped_any = bool((scale < 0.999999).any().item()) if scale.numel() > 0 else False
+    delta_total = delta_total * scale
+
+    final_dn = torch.sqrt(
+        torch.clamp(torch.sum(delta_total * delta_total, dim=-1, keepdim=True), min=0.0)
+    )
+    eff_ratio = float((final_dn / h_norm).max().item()) if final_dn.numel() > 0 else 0.0
+    h_final = (h0_f32 + delta_total).to(dtype=orig_dtype)
+
+    rec = state.cohab_joint_audit_by_layer.setdefault(
+        layer_idx,
+        {
+            "calls": 0,
+            "cap_hits": 0,
+            "max_raw_ratio": 0.0,
+            "max_effective_ratio": 0.0,
+            "slots": list(slots_applied),
+        },
+    )
+    rec["calls"] += 1
+    if capped_any:
+        rec["cap_hits"] += 1
+    rec["max_raw_ratio"] = max(float(rec["max_raw_ratio"]), raw_ratio)
+    rec["max_effective_ratio"] = max(float(rec["max_effective_ratio"]), eff_ratio)
+    return h_final
 
 
 def _inspect_torch_model_4bit(model: Any) -> Optional[str]:
@@ -334,7 +455,7 @@ def _inspect_torch_model_4bit(model: Any) -> Optional[str]:
 
 
 class TorchBackend(CartridgeBackend):
-    """PyTorch / CUDA runtime backend implementing v2.0 Soft Clamping, v2.1 Sensitized Threshold-Band Clamping, and v2.2 Synaptic Bridges."""
+    """PyTorch / CUDA / MPS / CPU runtime backend implementing v2.0–v2.6 Cartridge engines & decoupled cohabitation."""
 
     name: str = "torch"
 
@@ -346,12 +467,66 @@ class TorchBackend(CartridgeBackend):
         self._loaded_model_path: str = ""
         self._active_state: Optional[_TorchHookState] = None
         self._last_bridge_telemetry: Dict[str, Dict[str, Any]] = {}
-        self._last_alidade_telemetry: Dict[str, Any] = default_alidade_telemetry(False)
-        self._last_probe_alidade_meta: Optional[Dict[str, Any]] = None
         self._last_gearbox_telemetry: Dict[str, Any] = default_gearbox_telemetry(False)
         self._last_probe_gearbox_meta: Optional[Dict[str, Any]] = None
         self._last_faceted_concept_telemetry: Dict[str, Any] = default_faceted_concept_telemetry(False)
+        self._last_concept_atlas_telemetry: Dict[str, Any] = default_concept_atlas_telemetry(False)
         self._last_probe_concepts_meta: Optional[Dict[str, Any]] = None
+        self._concept_atlas_routers: Dict[int, ConceptAtlasV2Router] = {}
+        self._last_slot2_telemetry: Dict[str, Any] = {"enabled": False}
+        self._last_slot3_telemetry: Dict[str, Any] = {"enabled": False}
+        self._last_cohab_telemetry: Dict[str, Any] = _snapshot_cohab_telemetry(None)
+
+    def reset_turn(
+        self,
+        *,
+        isolation: Optional[Union[TurnProbeIsolationSpec, Mapping[str, Any]]] = None,
+        token_ids: Optional[Sequence[int]] = None,
+    ) -> None:
+        """Synchronously reset per-turn Slot 2, Slot 3, cohabitation norm-cap, and bridge state before prefill."""
+        st = self._active_state
+        if st is None:
+            return
+        iso_obj = (
+            TurnProbeIsolationSpec.from_dict(isolation)
+            if isinstance(isolation, Mapping)
+            else isolation
+        )
+        st.turn_probe_isolation = iso_obj
+        st.current_chunk_token_ids = None
+        st.cohab_joint_audit_by_layer.clear()
+        st.ephemeral_seen_tokens = 0
+        st.gearbox_seen_tokens = 0
+        st.gearbox_injected = False
+        st.ephemeral_injected = False
+        st.gearbox_decode_step = 0
+        st.ephemeral_decode_step = 0
+        st._pending_gearbox_step = None
+        st._pending_ephemeral_step = None
+        st.is_first_pass = True
+        self.reset_bridge_state()
+        if st.slot2_hook is not None:
+            st.slot2_hook.reset_turn(isolation=iso_obj, token_ids=token_ids)
+        if st.slot3_hook is not None:
+            st.slot3_hook.reset_context()
+            st.slot3_hook.set_turn_probe_isolation(
+                iso_obj, steer_prefill_mask_mode="exclude_spliced"
+            )
+
+    def get_last_slot2_telemetry(self) -> Dict[str, Any]:
+        if self._active_state is not None:
+            return _snapshot_slot2_telemetry(self._active_state)
+        return copy.deepcopy(self._last_slot2_telemetry)
+
+    def get_last_slot3_telemetry(self) -> Dict[str, Any]:
+        if self._active_state is not None:
+            return _snapshot_slot3_telemetry(self._active_state)
+        return copy.deepcopy(self._last_slot3_telemetry)
+
+    def get_last_cohab_telemetry(self) -> Dict[str, Any]:
+        if self._active_state is not None:
+            return _snapshot_cohab_telemetry(self._active_state)
+        return copy.deepcopy(self._last_cohab_telemetry)
 
     def reset_bridge_state(self) -> None:
         if self._active_state is not None:
@@ -374,25 +549,6 @@ class TorchBackend(CartridgeBackend):
         if self._active_state is not None:
             return _snapshot_bridge_telemetry(self._active_state)
         return copy.deepcopy(self._last_bridge_telemetry)
-
-    def reset_alidade_state(self) -> None:
-        self._last_probe_alidade_meta = None
-        if self._active_state is not None:
-            self._active_state.alidade_gate_g = 0.0
-            self._active_state.alidade_eff_g = 0.0
-            self._active_state.alidade_decode_step = 0
-            self._active_state.alidade_last_token_ids = None
-            self._active_state.alidade_gate_latched = not self._active_state.alidade_active
-            self._active_state.alidade_telemetry = default_alidade_telemetry(
-                enabled=self._active_state.alidade_active
-            )
-        else:
-            self._last_alidade_telemetry = default_alidade_telemetry(False)
-
-    def get_last_alidade_telemetry(self) -> Dict[str, Any]:
-        if self._active_state is not None:
-            return _snapshot_alidade_telemetry(self._active_state)
-        return copy.deepcopy(self._last_alidade_telemetry)
 
     def reset_gearbox_state(self) -> None:
         self._last_probe_gearbox_meta = None
@@ -417,8 +573,20 @@ class TorchBackend(CartridgeBackend):
             return _snapshot_gearbox_telemetry(self._active_state)
         return copy.deepcopy(self._last_gearbox_telemetry)
 
+    def _get_or_create_concept_atlas_router(
+        self, atlas: ConceptAtlasV2Config
+    ) -> ConceptAtlasV2Router:
+        key = id(atlas)
+        router = self._concept_atlas_routers.get(key)
+        if router is None or router.config is not atlas:
+            router = ConceptAtlasV2Router(atlas)
+            self._concept_atlas_routers[key] = router
+        return router
+
     def reset_faceted_concept_state(self) -> None:
         self._last_probe_concepts_meta = None
+        for router in self._concept_atlas_routers.values():
+            router.reset()
         if self._active_state is not None:
             self._active_state.capsule_active = False
             self._active_state.capsule_kv_start = 0
@@ -429,13 +597,25 @@ class TorchBackend(CartridgeBackend):
             self._active_state.faceted_concept_telemetry = default_faceted_concept_telemetry(
                 enabled=self._active_state.concepts_active
             )
+            self._active_state.concept_atlas_telemetry = default_concept_atlas_telemetry(
+                enabled=self._active_state.concepts_active
+            )
         else:
             self._last_faceted_concept_telemetry = default_faceted_concept_telemetry(False)
+            self._last_concept_atlas_telemetry = default_concept_atlas_telemetry(False)
+
+    def reset_concept_atlas_state(self) -> None:
+        self.reset_faceted_concept_state()
 
     def get_last_faceted_concept_telemetry(self) -> Dict[str, Any]:
         if self._active_state is not None:
             return _snapshot_faceted_concept_telemetry(self._active_state)
         return copy.deepcopy(self._last_faceted_concept_telemetry)
+
+    def get_last_concept_atlas_telemetry(self) -> Dict[str, Any]:
+        if self._active_state is not None:
+            return _snapshot_concept_atlas_telemetry(self._active_state)
+        return copy.deepcopy(self._last_concept_atlas_telemetry)
 
     def _capture_layers_partial_pass(
         self,
@@ -469,7 +649,7 @@ class TorchBackend(CartridgeBackend):
                     h = output[0] if isinstance(output, tuple) else output
                     captured[target_l] = h.detach().to(device="cpu", dtype=torch.float32).numpy()
                     if stop_after:
-                        raise AlidadeProbeStop()
+                        raise ProbeEarlyStop()
 
                 return probe_hook
 
@@ -480,7 +660,7 @@ class TorchBackend(CartridgeBackend):
                 input_ids = torch.tensor([[int(t) for t in probe_ids]], dtype=torch.long, device=dev)
                 try:
                     _ = model(input_ids)
-                except AlidadeProbeStop:
+                except ProbeEarlyStop:
                     pass
         finally:
             for hdl in handles:
@@ -518,29 +698,40 @@ class TorchBackend(CartridgeBackend):
 
         fc_route = preprobed_concepts
         fc_ctx: Optional[Dict[str, Any]] = None
-        if (
-            probe_concepts
-            and fc_route is None
-            and config.faceted_concepts is not None
-            and config.faceted_concepts_enabled
-        ):
-            fc_ctx, fc_short = prepare_faceted_concept_probe_context(
-                tokenizer, token_ids, config, prompt_text=prompt_text
-            )
-            if fc_ctx is None:
-                fc_route = fc_short
+        ca_ctx: Optional[Dict[str, Any]] = None
+        atlas_cfg = getattr(config, "concept_atlas", None)
+        atlas_enabled = bool(atlas_cfg is not None and getattr(config, "concept_atlas_enabled", True))
+        if probe_concepts and fc_route is None:
+            if atlas_enabled and atlas_cfg is not None:
+                router = self._get_or_create_concept_atlas_router(atlas_cfg)
+                ca_ctx, ca_short = prepare_concept_atlas_probe_context(
+                    tokenizer, token_ids, config, router, prompt_text=prompt_text
+                )
+                if ca_ctx is None:
+                    fc_route = ca_short
+            elif config.faceted_concepts is not None and config.faceted_concepts_enabled:
+                fc_ctx, fc_short = prepare_faceted_concept_probe_context(
+                    tokenizer, token_ids, config, prompt_text=prompt_text
+                )
+                if fc_ctx is None:
+                    fc_route = fc_short
 
-        if gb_ctx is not None and fc_ctx is not None:
-            if gb_ctx["probe_ids"] == fc_ctx["probe_ids"]:
+        concept_ctx = ca_ctx if ca_ctx is not None else fc_ctx
+        finalize_concept_fn = (
+            finalize_concept_atlas_route if ca_ctx is not None else finalize_faceted_concept_route
+        )
+
+        if gb_ctx is not None and concept_ctx is not None:
+            if gb_ctx["probe_ids"] == concept_ctx["probe_ids"]:
                 needed = sorted(
-                    {int(gb_ctx["track"].dial_layer)} | {int(l) for l in fc_ctx["required_layers"]}
+                    {int(gb_ctx["track"].dial_layer)} | {int(l) for l in concept_ctx["required_layers"]}
                 )
                 hidden_map = self._capture_layers_partial_pass(model, gb_ctx["probe_ids"], needed)
                 gb_route = finalize_gearbox_probe_route(
                     gb_ctx, hidden_map[int(gb_ctx["track"].dial_layer)], config
                 )
-                fc_route = finalize_faceted_concept_route(
-                    fc_ctx, hidden_map, config, tokenizer=tokenizer
+                fc_route = finalize_concept_fn(
+                    concept_ctx, hidden_map, config, tokenizer=tokenizer
                 )
             else:
                 gb_hidden = self._capture_layers_partial_pass(
@@ -549,11 +740,11 @@ class TorchBackend(CartridgeBackend):
                 gb_route = finalize_gearbox_probe_route(
                     gb_ctx, gb_hidden[int(gb_ctx["track"].dial_layer)], config
                 )
-                fc_hidden = self._capture_layers_partial_pass(
-                    model, fc_ctx["probe_ids"], fc_ctx["required_layers"]
+                c_hidden = self._capture_layers_partial_pass(
+                    model, concept_ctx["probe_ids"], concept_ctx["required_layers"]
                 )
-                fc_route = finalize_faceted_concept_route(
-                    fc_ctx, fc_hidden, config, tokenizer=tokenizer
+                fc_route = finalize_concept_fn(
+                    concept_ctx, c_hidden, config, tokenizer=tokenizer
                 )
         elif gb_ctx is not None:
             gb_hidden = self._capture_layers_partial_pass(
@@ -562,20 +753,42 @@ class TorchBackend(CartridgeBackend):
             gb_route = finalize_gearbox_probe_route(
                 gb_ctx, gb_hidden[int(gb_ctx["track"].dial_layer)], config
             )
-        elif fc_ctx is not None:
-            fc_hidden = self._capture_layers_partial_pass(
-                model, fc_ctx["probe_ids"], fc_ctx["required_layers"]
+        elif concept_ctx is not None:
+            c_hidden = self._capture_layers_partial_pass(
+                model, concept_ctx["probe_ids"], concept_ctx["required_layers"]
             )
-            fc_route = finalize_faceted_concept_route(
-                fc_ctx, fc_hidden, config, tokenizer=tokenizer
+            fc_route = finalize_concept_fn(
+                concept_ctx, c_hidden, config, tokenizer=tokenizer
             )
 
         if probe_gearbox and gb_route is not None:
+            role_ids = (
+                gb_ctx["role_ids"]
+                if gb_ctx is not None and "role_ids" in gb_ctx
+                else resolve_chat_role_token_ids(tokenizer)
+            )
+            isolation = build_turn_probe_isolation_for_routes(
+                token_ids,
+                role_ids,
+                gearbox_route=gb_route,
+                concept_route=fc_route,
+                num_pre_user_soft_tokens=0,
+                skip_prefix_positions=int(config.skip_prefix_positions),
+                forbid_pre_user_soft_tokens=bool(config.forbid_pre_user_soft_tokens),
+            )
+            iso_dict = isolation.to_dict()
+            if gb_route is preprobed_gearbox:
+                gb_route = copy.deepcopy(gb_route)
+            gb_route["turn_probe_isolation"] = iso_dict
+            if isinstance(gb_route.get("telemetry"), dict):
+                gb_route["telemetry"]["turn_probe_isolation"] = copy.deepcopy(iso_dict)
             self._last_probe_gearbox_meta = copy.deepcopy(gb_route)
             self._last_gearbox_telemetry = copy.deepcopy(gb_route["telemetry"])
         if probe_concepts and fc_route is not None:
             self._last_probe_concepts_meta = copy.deepcopy(fc_route)
             self._last_faceted_concept_telemetry = copy.deepcopy(fc_route["telemetry"])
+            if fc_route.get("engine") == CONCEPT_ATLAS_V2_FORMAT_ID:
+                self._last_concept_atlas_telemetry = copy.deepcopy(fc_route["telemetry"])
         return gb_route, fc_route
 
     def probe_faceted_concepts(
@@ -597,14 +810,34 @@ class TorchBackend(CartridgeBackend):
             probe_concepts=True,
         )
         if fc_route is None:
-            fc_route = _make_faceted_concept_route_dict(
-                enabled=bool(config.faceted_concepts is not None and config.faceted_concepts_enabled),
-                short_circuited=True,
-                short_circuit_reason="concepts_disabled",
-            )
+            if getattr(config, "concept_atlas", None) is not None:
+                fc_route = _make_concept_atlas_short_route(
+                    enabled=bool(getattr(config, "concept_atlas_enabled", True)),
+                    short_circuit_reason="concept_atlas_disabled",
+                )
+                self._last_concept_atlas_telemetry = copy.deepcopy(fc_route["telemetry"])
+            else:
+                fc_route = _make_faceted_concept_route_dict(
+                    enabled=bool(config.faceted_concepts is not None and config.faceted_concepts_enabled),
+                    short_circuited=True,
+                    short_circuit_reason="concepts_disabled",
+                )
             self._last_probe_concepts_meta = copy.deepcopy(fc_route)
             self._last_faceted_concept_telemetry = copy.deepcopy(fc_route["telemetry"])
         return fc_route
+
+    def probe_concept_atlas(
+        self,
+        model: Any,
+        tokenizer: Optional[Any],
+        token_ids: Sequence[int],
+        config: CartridgeRuntimeConfig,
+        *,
+        prompt_text: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return self.probe_faceted_concepts(
+            model, tokenizer, token_ids, config, prompt_text=prompt_text
+        )
 
     def probe_gearbox_gate(
         self,
@@ -619,6 +852,20 @@ class TorchBackend(CartridgeBackend):
             tokenizer, token_ids, config, prompt_text=prompt_text
         )
         if probe_ctx is None:
+            role_ids = resolve_chat_role_token_ids(tokenizer)
+            isolation = build_turn_probe_isolation_for_routes(
+                token_ids,
+                role_ids,
+                gearbox_route=short_route,
+                concept_route=None,
+                num_pre_user_soft_tokens=0,
+                skip_prefix_positions=int(config.skip_prefix_positions),
+                forbid_pre_user_soft_tokens=bool(config.forbid_pre_user_soft_tokens),
+            )
+            iso_dict = isolation.to_dict()
+            short_route["turn_probe_isolation"] = iso_dict
+            if isinstance(short_route.get("telemetry"), dict):
+                short_route["telemetry"]["turn_probe_isolation"] = copy.deepcopy(iso_dict)
             self._last_probe_gearbox_meta = copy.deepcopy(short_route)
             self._last_gearbox_telemetry = copy.deepcopy(short_route["telemetry"])
             return short_route
@@ -639,7 +886,7 @@ class TorchBackend(CartridgeBackend):
         def probe_hook(module: Any, args: Tuple[Any, ...], output: Any) -> None:
             h = output[0] if isinstance(output, tuple) else output
             captured.append(h.detach().to(device="cpu", dtype=torch.float32).numpy())
-            raise AlidadeProbeStop()
+            raise ProbeEarlyStop()
 
         handle = layers[track.dial_layer].register_forward_hook(probe_hook)
         try:
@@ -647,7 +894,7 @@ class TorchBackend(CartridgeBackend):
                 input_ids = torch.tensor([probe_ctx["probe_ids"]], dtype=torch.long, device=dev)
                 try:
                     _ = model(input_ids)
-                except AlidadeProbeStop:
+                except ProbeEarlyStop:
                     pass
         finally:
             handle.remove()
@@ -658,92 +905,22 @@ class TorchBackend(CartridgeBackend):
             )
 
         route = finalize_gearbox_probe_route(probe_ctx, captured[0], config)
+        isolation = build_turn_probe_isolation_for_routes(
+            token_ids,
+            probe_ctx["role_ids"],
+            gearbox_route=route,
+            concept_route=None,
+            num_pre_user_soft_tokens=0,
+            skip_prefix_positions=int(config.skip_prefix_positions),
+            forbid_pre_user_soft_tokens=bool(config.forbid_pre_user_soft_tokens),
+        )
+        iso_dict = isolation.to_dict()
+        route["turn_probe_isolation"] = iso_dict
+        if isinstance(route.get("telemetry"), dict):
+            route["telemetry"]["turn_probe_isolation"] = copy.deepcopy(iso_dict)
         self._last_probe_gearbox_meta = copy.deepcopy(route)
         self._last_gearbox_telemetry = copy.deepcopy(route["telemetry"])
         return route
-
-    def probe_alidade_gate(
-        self,
-        model: Any,
-        tokenizer: Optional[Any],
-        token_ids: Sequence[int],
-        config: CartridgeRuntimeConfig,
-    ) -> Tuple[float, Dict[str, Any]]:
-        alidade = config.alidade
-        if alidade is None or not config.alidade_enabled:
-            tel = default_alidade_telemetry(enabled=False)
-            self._last_probe_alidade_meta = tel
-            return 0.0, tel
-
-        ids_list = [int(t) for t in token_ids]
-        role_ids = resolve_chat_role_token_ids(tokenizer)
-        chat_detected = has_chat_turn_marker(ids_list, role_ids)
-        tel = default_alidade_telemetry(enabled=True)
-        tel["chat_turn_detected"] = bool(chat_detected)
-
-        if len(ids_list) <= 1:
-            self._last_probe_alidade_meta = tel
-            return 0.0, tel
-
-        if (
-            config.alidade_require_chat_turn
-            and role_ids.get("turn_start_ids")
-            and not chat_detected
-        ):
-            tel["short_circuited"] = True
-            self._last_probe_alidade_meta = tel
-            return 0.0, tel
-
-        import torch
-
-        layers = get_transformer_layers(model)
-        num_layers = len(layers)
-        if not (0 <= alidade.dial_layer < num_layers):
-            raise ValueError(
-                f"Alidade dial_layer={alidade.dial_layer} out of bounds for model with {num_layers} layers."
-            )
-
-        probe_ids = extract_latest_user_probe_ids(ids_list, role_ids)
-        if not probe_ids:
-            probe_ids = ids_list
-
-        dev = self._infer_model_device(model)
-        captured: List[np.ndarray] = []
-
-        def probe_hook(module: Any, args: Tuple[Any, ...], output: Any) -> None:
-            h = output[0] if isinstance(output, tuple) else output
-            captured.append(h.detach().to(device="cpu", dtype=torch.float32).numpy())
-            raise AlidadeProbeStop()
-
-        handle = layers[alidade.dial_layer].register_forward_hook(probe_hook)
-        try:
-            with torch.no_grad():
-                input_ids = torch.tensor([probe_ids], dtype=torch.long, device=dev)
-                try:
-                    _ = model(input_ids)
-                except AlidadeProbeStop:
-                    pass
-        finally:
-            handle.remove()
-
-        if not captured:
-            raise RuntimeError(
-                f"Alidade dial_layer={alidade.dial_layer} was not executed during probe pass."
-            )
-
-        merged_special: Set[int] = set(config.special_token_ids)
-        merged_special.update(role_ids.get("special_ids") or set())
-        gate_g = float(
-            alidade.compute_gate(
-                captured[0],
-                token_ids=probe_ids,
-                role_ids=role_ids,
-                special_token_ids=merged_special,
-            )
-        )
-        tel["gate_g"] = gate_g
-        self._last_probe_alidade_meta = tel
-        return gate_g, copy.deepcopy(tel)
 
     def _resolve_torch_dtype_and_quant(self, precision: str) -> Tuple[Any, Optional[Any]]:
         import torch
@@ -897,10 +1074,6 @@ class TorchBackend(CartridgeBackend):
             )
         if state.logic_prompt_scaled_np is not None:
             entry["logic_prompt"] = torch.from_numpy(state.logic_prompt_scaled_np).to(
-                device=device, dtype=torch.float32
-            )
-        if state.alidade_clutch_active and state.alidade_clutch_p_soft_np is not None:
-            entry["alidade_clutch_p_soft"] = torch.from_numpy(state.alidade_clutch_p_soft_np).to(
                 device=device, dtype=torch.float32
             )
         if state.gearbox_clutch_active and state.gearbox_p_soft_np is not None:
@@ -1100,78 +1273,6 @@ class TorchBackend(CartridgeBackend):
         state.bridge_dst_device_cache[cache_key] = compiled
         return compiled
 
-    @staticmethod
-    def _get_alidade_console_device_slice(
-        state: _TorchHookState, layer_idx: int, device: Any
-    ) -> Optional[Dict[str, Any]]:
-        import torch
-
-        spec = state.alidade_console_specs.get(layer_idx)
-        if spec is None:
-            return None
-        cache_key = (layer_idx, str(device))
-        if cache_key in state.alidade_console_device_cache:
-            return state.alidade_console_device_cache[cache_key]
-
-        item: Dict[str, Any] = {
-            "layer": spec.layer,
-            "clamp_mode": spec.clamp_mode,
-            "num_pos": spec.num_pos,
-            "num_neg": spec.num_neg,
-            "apply_b_dec_to_input": spec.apply_b_dec_to_input,
-            "b_dec": (
-                torch.from_numpy(spec.b_dec_np).to(device=device, dtype=torch.float32)
-                if spec.b_dec_np is not None
-                else None
-            ),
-            "opening_anti_shell_dir": torch.from_numpy(spec.opening_anti_shell_dir_np).to(
-                device=device, dtype=torch.float32
-            ),
-            "opening_dir_scale": spec.opening_dir_scale,
-            "has_opening_dir": spec.has_opening_dir,
-        }
-        if spec.num_pos > 0 and spec.W_enc_pos_np is not None:
-            item["W_enc_pos"] = torch.from_numpy(spec.W_enc_pos_np).to(
-                device=device, dtype=torch.float32
-            )
-            item["b_enc_pos"] = torch.from_numpy(spec.b_enc_pos_np).to(
-                device=device, dtype=torch.float32
-            )
-            item["W_dec_pos_T"] = torch.from_numpy(spec.W_dec_pos_T_np).to(
-                device=device, dtype=torch.float32
-            )
-            item["theta_pos"] = torch.from_numpy(spec.theta_pos_np).to(
-                device=device, dtype=torch.float32
-            )
-            item["band_width_pos"] = torch.from_numpy(spec.band_width_pos_np).to(
-                device=device, dtype=torch.float32
-            )
-            item["target_levels_pos"] = torch.from_numpy(spec.target_levels_pos_np).to(
-                device=device, dtype=torch.float32
-            )
-            item["sensitivity_G_pos"] = torch.from_numpy(spec.sensitivity_G_pos_np).to(
-                device=device, dtype=torch.float32
-            )
-        if spec.num_neg > 0 and spec.W_enc_neg_np is not None:
-            item["W_enc_neg"] = torch.from_numpy(spec.W_enc_neg_np).to(
-                device=device, dtype=torch.float32
-            )
-            item["b_enc_neg"] = torch.from_numpy(spec.b_enc_neg_np).to(
-                device=device, dtype=torch.float32
-            )
-            item["W_dec_neg_T"] = torch.from_numpy(spec.W_dec_neg_T_np).to(
-                device=device, dtype=torch.float32
-            )
-            item["theta_neg"] = torch.from_numpy(spec.theta_neg_np).to(
-                device=device, dtype=torch.float32
-            )
-            item["band_width_neg"] = torch.from_numpy(spec.band_width_neg_np).to(
-                device=device, dtype=torch.float32
-            )
-
-        state.alidade_console_device_cache[cache_key] = item
-        return item
-
     def attach_cartridge(
         self,
         model: Any,
@@ -1182,16 +1283,16 @@ class TorchBackend(CartridgeBackend):
         concept_coeff: Optional[float] = None,
         logic_coeff: Optional[float] = None,
         bridge_coeff: Optional[float] = None,
+        slot2_coeff: Optional[float] = None,
+        slot3_coeff: Optional[float] = None,
         special_token_ids: Optional[Iterable[int]] = None,
-        preprobed_alidade_gate: Optional[float] = None,
         preprobed_gearbox: Optional[Dict[str, Any]] = None,
         preprobed_concepts: Optional[Dict[str, Any]] = None,
+        turn_probe_isolation: Optional[TurnProbeIsolationSpec] = None,
     ) -> None:
         import torch
         import torch.nn.functional as F
 
-        probe_meta = self._last_probe_alidade_meta
-        self._last_probe_alidade_meta = None
         gb_route = (
             preprobed_gearbox
             if preprobed_gearbox is not None
@@ -1206,7 +1307,7 @@ class TorchBackend(CartridgeBackend):
         self._last_probe_concepts_meta = None
         self.remove_hooks(model)
 
-        # Validate clamp_mode, bridge state_mode, and 4-bit prohibition for v2.1/v2.2/v2.3 cartridges
+        # Validate clamp_mode, bridge state_mode, and 4-bit prohibition for v2.1–v2.6 cartridges
         validate_clamp_mode(config.clamp_mode, allow_legacy_v2_0=True)
         state_mode = str(config.bridges_state_mode or "per_turn_stateless").strip().lower()
         if state_mode not in LEGAL_BRIDGE_STATE_MODES:
@@ -1217,19 +1318,23 @@ class TorchBackend(CartridgeBackend):
 
         gearbox_cfg = config.gearbox
         gearbox_active = bool(gearbox_cfg is not None and config.gearbox_enabled)
+        atlas_cfg = getattr(config, "concept_atlas", None)
+        atlas_active = bool(atlas_cfg is not None and getattr(config, "concept_atlas_enabled", True))
         concepts_cfg = config.faceted_concepts
-        concepts_active = bool(concepts_cfg is not None and config.faceted_concepts_enabled)
-        alidade_cfg = config.alidade
-        alidade_active = bool(
-            alidade_cfg is not None and config.alidade_enabled and not gearbox_active
+        faceted_active = bool(
+            concepts_cfg is not None and config.faceted_concepts_enabled and not atlas_active
         )
+        concepts_active = bool(atlas_active or faceted_active)
+        has_slot2_bank = config.slot2_cognition_bank is not None
+        has_slot3_bank = config.slot3_attitude_bank is not None
 
         is_v2_1 = (
             bool(config.layer_slices)
             or bool(config.bridges)
-            or alidade_active
             or gearbox_active
             or concepts_active
+            or has_slot2_bank
+            or has_slot3_bank
             or (config.clamp_mode in LEGAL_V2_1_CLAMP_MODES)
         )
         if is_v2_1:
@@ -1239,7 +1344,7 @@ class TorchBackend(CartridgeBackend):
             err_4bit = _inspect_torch_model_4bit(model)
             if err_4bit is not None:
                 raise ValueError(
-                    f"4-bit quantized model is strictly forbidden for Cartridge v2.1: {err_4bit}"
+                    f"4-bit quantized model is strictly forbidden for Cartridge v2.1/v2.6: {err_4bit}"
                 )
 
         layers = get_transformer_layers(model)
@@ -1250,6 +1355,17 @@ class TorchBackend(CartridgeBackend):
         c_coeff = config.concept_coeff if concept_coeff is None else float(concept_coeff)
         l_coeff = config.logic_coeff if logic_coeff is None else float(logic_coeff)
         b_coeff = config.bridge_coeff if bridge_coeff is None else float(bridge_coeff)
+        s2_coeff = config.slot2_coeff if slot2_coeff is None else float(slot2_coeff)
+        s3_coeff = config.slot3_coeff if slot3_coeff is None else float(slot3_coeff)
+
+        eff_forbid_pre_user = bool(
+            config.forbid_pre_user_soft_tokens or has_slot2_bank or has_slot3_bank
+        )
+        if eff_forbid_pre_user and l_coeff > 0.0 and config.logic_prompt is not None:
+            raise ValueError(
+                "Cartridge v2.6 coexistence guard (`forbid_pre_user_soft_tokens=True`) "
+                "forbids attaching pre-user `logic_prompt` soft tokens."
+            )
 
         active_bridges: List[SynapticBridgeItem] = (
             [b for b in config.bridges if b.enabled]
@@ -1305,6 +1421,68 @@ class TorchBackend(CartridgeBackend):
 
         merged_special: Set[int] = set(config.special_token_ids)
         merged_special.update(get_special_token_ids(tokenizer, extra_special_ids=special_token_ids))
+
+        # Instantiate Slot 2 Multi-Topic Cognition Hook & Slot 3 ValueForest Hook
+        slot2_hook: Optional[Slot2CognitionHook] = None
+        if config.slot2_cognition_bank is not None and config.slot2_cognition_enabled and s2_coeff > 0.0:
+            for l_s2 in config.slot2_cognition_bank.layers:
+                if not (0 <= l_s2 < num_layers):
+                    raise ValueError(
+                        f"Slot 2 cognition layer L{l_s2} out of bounds for model with {num_layers} layers."
+                    )
+            slot2_hook = Slot2CognitionHook(
+                config.slot2_cognition_bank,
+                special_token_ids=merged_special,
+                alpha_scale=float(s2_coeff),
+            )
+
+        slot3_hook: Optional[ValueForestHook] = None
+        if config.slot3_attitude_bank is not None and config.slot3_attitude_enabled and s3_coeff > 0.0:
+            for l_s3 in set(config.slot3_attitude_bank.probe_layers) | set(
+                config.slot3_attitude_bank.steer_layers
+            ):
+                if not (0 <= l_s3 < num_layers):
+                    raise ValueError(
+                        f"Slot 3 attitude layer L{l_s3} out of bounds for model with {num_layers} layers."
+                    )
+            eff_s3_bank = (
+                scale_value_tree_bank_doses(config.slot3_attitude_bank, res_scale=float(s3_coeff))
+                if abs(float(s3_coeff) - 1.0) > 1e-6
+                else config.slot3_attitude_bank
+            )
+            eff_lead_spec = (
+                config.slot3_lead_anti_spec
+                if config.slot3_lead_anti_spec is not None
+                else eff_s3_bank.lead_anti_spec
+            )
+            slot3_hook = ValueForestHook(
+                eff_s3_bank,
+                lead_anti_spec=eff_lead_spec,
+                special_token_ids=merged_special,
+                steer_prefill_mask_mode="exclude_spliced",
+            )
+
+        # Resolve shared layers and per-position joint norm ceilings (#044 + #050 v2)
+        s2_layer_set: Set[int] = set(slot2_hook.bank.layers) if slot2_hook is not None else set()
+        s3_probe_set: Set[int] = set(slot3_hook.bank.probe_layers) if slot3_hook is not None else set()
+        s3_steer_set: Set[int] = set(slot3_hook.bank.steer_layers) if slot3_hook is not None else set()
+        cohab_shared_layers: Set[int] = s2_layer_set & (s3_probe_set | s3_steer_set)
+
+        cohab_cfg = config.cohab_contract if isinstance(config.cohab_contract, dict) else {}
+        if isinstance(cohab_cfg.get("shared_layers"), (list, tuple)):
+            cohab_shared_layers |= {int(l) for l in cohab_cfg["shared_layers"]}
+
+        cohab_joint_cap: Optional[float] = None
+        cohab_early_cap: Optional[float] = None
+        cohab_early_win = 16
+        cohab_early_dec = 8
+        if cohab_shared_layers:
+            cohab_joint_cap = float(cohab_cfg.get("joint_max_delta_ratio", 0.18))
+            if slot3_hook is not None and slot3_hook.lead_anti_spec is not None:
+                cohab_early_cap = float(cohab_cfg.get("early_joint_max_delta_ratio", 0.28))
+                cohab_early_win = int(slot3_hook.lead_anti_spec.lead_window_tokens)
+                cohab_early_dec = int(slot3_hook.lead_anti_spec.lead_decay_tokens)
+        cohab_parallel_clean = bool(cohab_cfg.get("parallel_clean_readout", False))
 
         active_concept_np = None
         if config.concept_mode == "lexical_match_only" and config.keyword_patches:
@@ -1559,108 +1737,8 @@ class TorchBackend(CartridgeBackend):
                 else:
                     v21_max_ratio_by_layer[dst_l] = float(config.max_delta_ratio)
 
-        # Build Alidade Console BIOS specs
-        alidade_role_ids = resolve_chat_role_token_ids(tokenizer) if alidade_active else None
-        alidade_flags = resolve_alidade_runtime_flags(
-            config,
-            preprobed_alidade_gate,
-            chat_detected=bool(probe_meta.get("chat_turn_detected", False)) if probe_meta else False,
-            short_circuited=bool(probe_meta.get("short_circuited", False)) if probe_meta else False,
-        )
-        alidade_console_specs: Dict[int, _TorchAlidadeConsoleSpec] = {}
-        alidade_dial_layer: Optional[int] = None
-        alidade_max_console_layer = -1
-        alidade_clutch_p_soft_np: Optional[np.ndarray] = None
-        alidade_special_ids: Set[int] = set(merged_special)
-
-        if alidade_active and alidade_cfg is not None:
-            if not (0 <= alidade_cfg.dial_layer < num_layers):
-                raise ValueError(
-                    f"Alidade dial_layer={alidade_cfg.dial_layer} invalid for model with {num_layers} layers."
-                )
-            alidade_dial_layer = int(alidade_cfg.dial_layer)
-            if alidade_role_ids:
-                alidade_special_ids.update(alidade_role_ids.get("special_ids") or set())
-
-            if alidade_flags["clutch_active"] and alidade_cfg.p_clutch is not None:
-                alidade_clutch_p_soft_np = np.ascontiguousarray(
-                    alidade_cfg.p_clutch, dtype=np.float32
-                )
-
-            for l_idx, cs in sorted(alidade_cfg.console_slices.items()):
-                if not (0 <= l_idx < num_layers):
-                    raise ValueError(
-                        f"Alidade console layer={l_idx} invalid for model with {num_layers} layers."
-                    )
-                if l_idx > alidade_max_console_layer:
-                    alidade_max_console_layer = int(l_idx)
-                has_pos_c = cs.num_pos > 0
-                has_neg_c = cs.num_neg > 0
-                alidade_console_specs[l_idx] = _TorchAlidadeConsoleSpec(
-                    layer=int(l_idx),
-                    clamp_mode=alidade_cfg.clamp_mode,
-                    num_pos=cs.num_pos,
-                    num_neg=cs.num_neg,
-                    apply_b_dec_to_input=bool(cs.apply_b_dec_to_input),
-                    b_dec_np=(
-                        np.ascontiguousarray(cs.b_dec, dtype=np.float32)
-                        if (cs.apply_b_dec_to_input and cs.b_dec is not None)
-                        else None
-                    ),
-                    opening_anti_shell_dir_np=np.ascontiguousarray(
-                        cs.opening_anti_shell_dir, dtype=np.float32
-                    ),
-                    opening_dir_scale=float(cs.opening_dir_scale),
-                    has_opening_dir=bool(np.any(cs.opening_anti_shell_dir != 0.0)),
-                    W_enc_pos_np=(
-                        np.ascontiguousarray(cs.W_enc_pos, dtype=np.float32) if has_pos_c else None
-                    ),
-                    b_enc_pos_np=(
-                        np.ascontiguousarray(cs.b_enc_pos, dtype=np.float32) if has_pos_c else None
-                    ),
-                    W_dec_pos_T_np=(
-                        np.ascontiguousarray(cs.W_dec_pos.T, dtype=np.float32) if has_pos_c else None
-                    ),
-                    theta_pos_np=(
-                        np.ascontiguousarray(cs.theta_pos, dtype=np.float32) if has_pos_c else None
-                    ),
-                    band_width_pos_np=(
-                        np.ascontiguousarray(cs.band_width_pos, dtype=np.float32)
-                        if has_pos_c
-                        else None
-                    ),
-                    target_levels_pos_np=(
-                        np.ascontiguousarray(cs.target_levels_pos, dtype=np.float32)
-                        if has_pos_c
-                        else None
-                    ),
-                    sensitivity_G_pos_np=(
-                        np.ascontiguousarray(cs.sensitivity_G_pos, dtype=np.float32)
-                        if has_pos_c
-                        else None
-                    ),
-                    W_enc_neg_np=(
-                        np.ascontiguousarray(cs.W_enc_neg, dtype=np.float32) if has_neg_c else None
-                    ),
-                    b_enc_neg_np=(
-                        np.ascontiguousarray(cs.b_enc_neg, dtype=np.float32) if has_neg_c else None
-                    ),
-                    W_dec_neg_T_np=(
-                        np.ascontiguousarray(cs.W_dec_neg.T, dtype=np.float32) if has_neg_c else None
-                    ),
-                    theta_neg_np=(
-                        np.ascontiguousarray(cs.theta_neg, dtype=np.float32) if has_neg_c else None
-                    ),
-                    band_width_neg_np=(
-                        np.ascontiguousarray(cs.band_width_neg, dtype=np.float32)
-                        if has_neg_c
-                        else None
-                    ),
-                )
-
         # Configure Gearbox v2 + Slot 4 Faceted Concept Turn-Local Ephemeral Slot
         num_logic = int(logic_np.shape[0]) if logic_np is not None else 0
-        num_alidade_clutch = 0
         gearbox_clutch_active = False
         gearbox_p_soft_np: Optional[np.ndarray] = None
         gearbox_clutch_kv_start = 0
@@ -1694,17 +1772,48 @@ class TorchBackend(CartridgeBackend):
                 gearbox_tel["clutch_kv_start"] = gearbox_clutch_kv_start
                 gearbox_tel["clutch_kv_end"] = gearbox_clutch_kv_end
 
-            alidade_flags = resolve_alidade_runtime_flags(CartridgeRuntimeConfig(), None)
-        elif bool(alidade_flags["clutch_active"]) and alidade_clutch_p_soft_np is not None:
-            num_alidade_clutch = int(alidade_clutch_p_soft_np.shape[0])
-
-        num_soft_prefix = num_alidade_clutch + num_logic
+        num_soft_prefix = num_logic
         capsule_active = False
         capsule_kv_start = 0
         capsule_kv_end = 0
-        concept_fade_sched = GearboxFadeSchedule()
-        concepts_tel = default_faceted_concept_telemetry(enabled=concepts_active)
-        if concepts_active and concepts_cfg is not None:
+        concept_fade_sched = GearboxFadeSchedule(fade_start_step=None)
+        concept_fade_capsule = True
+        concepts_tel = default_faceted_concept_telemetry(enabled=faceted_active)
+        atlas_tel = default_concept_atlas_telemetry(enabled=atlas_active)
+        if atlas_active and atlas_cfg is not None:
+            concept_fade_sched = GearboxFadeSchedule(
+                fade_start_step=atlas_cfg.fade_schedule.fade_start_step,
+                fade_biases=atlas_cfg.fade_schedule.fade_biases,
+            )
+            concept_fade_capsule = bool(
+                fc_route.get("fade_capsule", False) if isinstance(fc_route, dict) else False
+            )
+            if isinstance(fc_route, dict) and fc_route.get("telemetry"):
+                atlas_tel = copy.deepcopy(fc_route["telemetry"])
+            atlas_tel["enabled"] = True
+            atlas_tel["fade_start_step"] = concept_fade_sched.fade_start_step
+            atlas_tel["fade_capsule"] = concept_fade_capsule
+            k_cap = int(fc_route.get("k_cap", 0)) if isinstance(fc_route, dict) else 0
+            cap_split = fc_route.get("target_split_idx") if isinstance(fc_route, dict) else None
+            if (
+                isinstance(fc_route, dict)
+                and bool(fc_route.get("capsule_active"))
+                and cap_split is not None
+                and k_cap > 0
+            ):
+                k_gb_offset = (
+                    gearbox_clutch_kv_end - gearbox_clutch_kv_start
+                    if gearbox_clutch_active
+                    else 0
+                )
+                capsule_kv_start = num_soft_prefix + int(cap_split) + k_gb_offset
+                capsule_kv_end = capsule_kv_start + k_cap
+                capsule_active = True
+                atlas_tel["capsule_active"] = True
+                atlas_tel["capsule_kv_start"] = capsule_kv_start
+                atlas_tel["capsule_kv_end"] = capsule_kv_end
+            concepts_tel = copy.deepcopy(atlas_tel)
+        elif faceted_active and concepts_cfg is not None:
             concept_fade_sched = GearboxFadeSchedule(
                 fade_start_step=concepts_cfg.fade_start_step,
                 fade_biases=concepts_cfg.fade_biases,
@@ -1732,21 +1841,27 @@ class TorchBackend(CartridgeBackend):
                 concepts_tel["capsule_active"] = True
                 concepts_tel["capsule_kv_start"] = capsule_kv_start
                 concepts_tel["capsule_kv_end"] = capsule_kv_end
+        else:
+            concept_fade_capsule = False
 
         if gearbox_clutch_active and capsule_active:
             ephemeral_active = True
             ephemeral_kv_start = gearbox_clutch_kv_start
-            ephemeral_kv_end = capsule_kv_end
-            gb_fs = gearbox_fade_sched.fade_start_step
-            cp_fs = concept_fade_sched.fade_start_step
-            if gb_fs is not None and cp_fs is not None:
-                eff_fs = min(gb_fs, cp_fs)
+            if concept_fade_capsule:
+                ephemeral_kv_end = capsule_kv_end
+                gb_fs = gearbox_fade_sched.fade_start_step
+                cp_fs = concept_fade_sched.fade_start_step
+                if gb_fs is not None and cp_fs is not None:
+                    eff_fs = min(gb_fs, cp_fs)
+                else:
+                    eff_fs = gb_fs if gb_fs is not None else cp_fs
+                ephemeral_fade_sched = GearboxFadeSchedule(
+                    fade_start_step=eff_fs,
+                    fade_biases=gearbox_fade_sched.fade_biases,
+                )
             else:
-                eff_fs = gb_fs if gb_fs is not None else cp_fs
-            ephemeral_fade_sched = GearboxFadeSchedule(
-                fade_start_step=eff_fs,
-                fade_biases=gearbox_fade_sched.fade_biases,
-            )
+                ephemeral_kv_end = gearbox_clutch_kv_end
+                ephemeral_fade_sched = gearbox_fade_sched
         elif gearbox_clutch_active:
             ephemeral_active = True
             ephemeral_kv_start = gearbox_clutch_kv_start
@@ -1756,13 +1871,50 @@ class TorchBackend(CartridgeBackend):
             ephemeral_active = True
             ephemeral_kv_start = capsule_kv_start
             ephemeral_kv_end = capsule_kv_end
-            ephemeral_fade_sched = concept_fade_sched
+            ephemeral_fade_sched = (
+                concept_fade_sched
+                if concept_fade_capsule
+                else GearboxFadeSchedule(fade_start_step=None)
+            )
         else:
             ephemeral_active = False
             ephemeral_kv_start = 0
             ephemeral_kv_end = 0
-            ephemeral_fade_sched = GearboxFadeSchedule()
-        ephemeral_track_tokens = bool(gearbox_active or ephemeral_active)
+            ephemeral_fade_sched = GearboxFadeSchedule(fade_start_step=None)
+        ephemeral_track_tokens = bool(
+            gearbox_active
+            or ephemeral_active
+            or slot2_hook is not None
+            or slot3_hook is not None
+        )
+        install_attn_fade_hooks = bool(
+            ephemeral_active
+            and ephemeral_kv_end > ephemeral_kv_start
+            and ephemeral_fade_sched.fade_start_step is not None
+        )
+        if gearbox_active and gearbox_cfg is not None:
+            gearbox_tel["clutch_objective"] = gearbox_cfg.clutch_objective
+            gearbox_tel["attn_fade_hooks_installed"] = bool(
+                ephemeral_active
+                and ephemeral_fade_sched.fade_start_step is not None
+                and gearbox_clutch_active
+            )
+
+        # Resolve initial TurnProbeIsolationSpec if provided or embedded in gb_route
+        eff_iso = (
+            TurnProbeIsolationSpec.from_dict(turn_probe_isolation)
+            if isinstance(turn_probe_isolation, Mapping)
+            else turn_probe_isolation
+        )
+        if (
+            eff_iso is None
+            and isinstance(gb_route, dict)
+            and isinstance(gb_route.get("turn_probe_isolation"), dict)
+        ):
+            try:
+                eff_iso = TurnProbeIsolationSpec.from_dict(gb_route["turn_probe_isolation"])
+            except Exception:
+                eff_iso = None
 
         state = _TorchHookState(
             style_type=config.style_type,
@@ -1790,23 +1942,6 @@ class TorchBackend(CartridgeBackend):
             bridge_src_banks=bridge_src_banks,
             bridge_dst_specs=bridge_dst_specs,
             bridge_telemetry=bridge_telemetry,
-            alidade_active=alidade_active,
-            alidade_cfg=alidade_cfg,
-            alidade_require_chat_turn=bool(config.alidade_require_chat_turn),
-            alidade_role_ids=alidade_role_ids,
-            alidade_special_ids=alidade_special_ids,
-            alidade_gate_latched=bool(alidade_flags["gate_latched"]),
-            alidade_gate_g=float(alidade_flags["gate_g"]),
-            alidade_clutch_active=bool(alidade_flags["clutch_active"]),
-            alidade_clutch_p_soft_np=alidade_clutch_p_soft_np,
-            alidade_console_active=bool(alidade_flags["console_active"]),
-            alidade_console_scale=float(alidade_flags["console_scale"]),
-            alidade_eff_g=float(alidade_flags["eff_g"]),
-            alidade_decode_step=0,
-            alidade_max_console_layer=alidade_max_console_layer,
-            explicit_max_delta_ratio_layers=set(config.max_delta_ratio_by_layer.keys()),
-            alidade_console_specs=alidade_console_specs,
-            alidade_telemetry=alidade_flags["telemetry"],
             gearbox_active=gearbox_active,
             gearbox_clutch_active=gearbox_clutch_active,
             gearbox_p_soft_np=gearbox_p_soft_np,
@@ -1824,9 +1959,19 @@ class TorchBackend(CartridgeBackend):
             ephemeral_kv_end=ephemeral_kv_end,
             ephemeral_fade_schedule=ephemeral_fade_sched,
             faceted_concept_telemetry=concepts_tel,
+            concept_atlas_telemetry=atlas_tel,
+            slot2_hook=slot2_hook,
+            slot3_hook=slot3_hook,
+            cohab_shared_layers=cohab_shared_layers,
+            cohab_joint_max_delta_ratio=cohab_joint_cap,
+            cohab_early_joint_max_delta_ratio=cohab_early_cap,
+            cohab_early_window_steps=cohab_early_win,
+            cohab_early_decay_steps=cohab_early_dec,
+            cohab_parallel_clean_readout=cohab_parallel_clean,
+            turn_probe_isolation=eff_iso,
         )
 
-        # 1. Register embedding forward hook (Alidade/Gearbox clutch + Logic prefix replacement + clamp masks)
+        # 1. Register embedding forward hook (Gearbox clutch + Logic prefix replacement + clamp masks)
         def embed_hook(module: Any, args: Tuple[Any, ...], output: Any) -> Any:
             if not args or not isinstance(args[0], torch.Tensor):
                 return output
@@ -1839,29 +1984,27 @@ class TorchBackend(CartridgeBackend):
             bsz, seq_len = x_2d.shape
             num_soft_replaced = 0
 
-            clutch_p = dev_tensors.get("alidade_clutch_p_soft") if state.alidade_clutch_active else None
+            if state.slot2_hook is not None or state.slot3_hook is not None:
+                try:
+                    state.current_chunk_token_ids = [
+                        int(t) for t in x_2d[0].detach().cpu().tolist()
+                    ]
+                except Exception:
+                    state.current_chunk_token_ids = None
+
             lp = dev_tensors.get("logic_prompt")
-            num_clutch = int(clutch_p.shape[0]) if clutch_p is not None else 0
-            num_logic = int(lp.shape[0]) if lp is not None else 0
-            num_total_soft = num_clutch + num_logic
+            num_total_soft = int(lp.shape[0]) if lp is not None else 0
 
             chunk_start = int(state.ephemeral_seen_tokens) if hasattr(state, "ephemeral_seen_tokens") else int(state.gearbox_seen_tokens)
             chunk_end = chunk_start + int(seq_len)
 
-            if num_total_soft > 0 and state.is_first_pass and seq_len >= num_total_soft:
-                prefix_parts: List[Any] = []
-                for p_t in (clutch_p, lp):
-                    if p_t is None:
-                        continue
-                    p_cast = p_t.to(dtype=emb.dtype)
-                    if is_1d:
-                        prefix_parts.append(p_cast)
-                    else:
-                        prefix_parts.append(p_cast.unsqueeze(0).expand(bsz, p_cast.shape[0], p_cast.shape[1]))
+            if num_total_soft > 0 and state.is_first_pass and seq_len >= num_total_soft and lp is not None:
+                p_cast = lp.to(dtype=emb.dtype)
                 if is_1d:
-                    emb = torch.cat(prefix_parts + [emb[num_total_soft:, :]], dim=0)
+                    emb = torch.cat([p_cast, emb[num_total_soft:, :]], dim=0)
                 else:
-                    emb = torch.cat(prefix_parts + [emb[:, num_total_soft:, :]], dim=1)
+                    p_bcast = p_cast.unsqueeze(0).expand(bsz, p_cast.shape[0], p_cast.shape[1])
+                    emb = torch.cat([p_bcast, emb[:, num_total_soft:, :]], dim=1)
                 state.is_first_pass = False
                 num_soft_replaced = num_total_soft
 
@@ -1903,26 +2046,6 @@ class TorchBackend(CartridgeBackend):
             if state.ephemeral_track_tokens:
                 state.ephemeral_seen_tokens = chunk_end
                 state.gearbox_seen_tokens = chunk_end
-
-            # Direct attach_cartridge Alidade fallback (when preprobed_alidade_gate was None)
-            if state.alidade_active and not state.alidade_gate_latched and seq_len > 1:
-                raw_ids = [int(t) for t in x_2d[0, num_soft_replaced:].detach().cpu().tolist()]
-                state.alidade_last_token_ids = raw_ids
-                chat_det = has_chat_turn_marker(raw_ids, state.alidade_role_ids)
-                state.alidade_telemetry["chat_turn_detected"] = bool(chat_det)
-                if (
-                    state.alidade_require_chat_turn
-                    and state.alidade_role_ids
-                    and state.alidade_role_ids.get("turn_start_ids")
-                    and not chat_det
-                ):
-                    state.alidade_gate_g = 0.0
-                    state.alidade_gate_latched = True
-                    state.alidade_console_active = False
-                    state.alidade_console_scale = 0.0
-                    state.alidade_eff_g = 0.0
-                    state.alidade_telemetry["gate_g"] = 0.0
-                    state.alidade_telemetry["short_circuited"] = True
 
             # Automatic lexical match fallback if prompt_text was not explicitly passed
             if (
@@ -1978,23 +2101,7 @@ class TorchBackend(CartridgeBackend):
                 mask = mask.clone()
                 mask[:, :n_skip, :] = 0.0
 
-            eff_real_len = max(0, int(seq_len) - int(num_soft_replaced))
-            if (
-                seq_len > 1
-                and state.alidade_clutch_active
-                and state.clamp_prefill_mode == "non_special"
-                and eff_real_len > 128
-            ):
-                state.alidade_long_prefill_decode_only = True
-
-            if seq_len > 1 and (
-                state.clamp_prefill_mode == "decode_or_last"
-                or (
-                    state.alidade_clutch_active
-                    and state.clamp_prefill_mode == "non_special"
-                    and (eff_real_len > 128 or state.alidade_long_prefill_decode_only)
-                )
-            ):
+            if seq_len > 1 and state.clamp_prefill_mode == "decode_or_last":
                 mask = mask.clone()
                 mask[:, :-1, :] = 0.0
 
@@ -2025,14 +2132,13 @@ class TorchBackend(CartridgeBackend):
                 mask_fb[..., :n_skip, :] = 0.0
             return mask_fb
 
-        # 2. Register unified layer forward hooks on target layers
+        # 2. Register unified layer forward hooks on target layers (union of ALL active slots!)
+        # Fixed layer execution order: ("slot2", "style", "slot3") + shared-layer joint norm ceiling
         style_set = set(config.style_layers)
         concept_set = set(config.concept_layers)
         slice_set = set(v21_specs_by_layer.keys())
         bridge_src_set = set(bridge_src_banks.keys())
         bridge_dst_set = set(bridge_dst_specs.keys())
-        alidade_dial_set = {alidade_dial_layer} if alidade_dial_layer is not None else set()
-        alidade_console_set = set(alidade_console_specs.keys())
         target_indices = sorted(
             idx
             for idx in (
@@ -2041,8 +2147,10 @@ class TorchBackend(CartridgeBackend):
                 | slice_set
                 | bridge_src_set
                 | bridge_dst_set
-                | alidade_dial_set
-                | alidade_console_set
+                | s2_layer_set
+                | s3_probe_set
+                | s3_steer_set
+                | cohab_shared_layers
             )
             if 0 <= idx < num_layers
         )
@@ -2053,8 +2161,10 @@ class TorchBackend(CartridgeBackend):
             has_v21 = idx in slice_set
             is_bridge_src = idx in bridge_src_set
             is_bridge_dst = idx in bridge_dst_set
-            is_alidade_dial = idx in alidade_dial_set
-            is_alidade_console = idx in alidade_console_set
+            is_slot2 = idx in s2_layer_set
+            is_slot3_probe = idx in s3_probe_set
+            is_slot3_steer = idx in s3_steer_set
+            is_cohab_shared = idx in cohab_shared_layers
 
             def _make_layer_hook(
                 layer_idx: int,
@@ -2063,57 +2173,35 @@ class TorchBackend(CartridgeBackend):
                 do_v21: bool,
                 do_b_src: bool,
                 do_b_dst: bool,
-                do_a_dial: bool,
-                do_a_console: bool,
+                do_slot2: bool,
+                do_slot3_probe: bool,
+                do_slot3_steer: bool,
+                do_cohab_shared: bool,
             ) -> Any:
                 def layer_hook(module: Any, args: Tuple[Any, ...], output: Any) -> Any:
                     is_tuple = isinstance(output, tuple)
                     h = output[0] if is_tuple else output
+                    h_in = h
                     orig_dtype = h.dtype
                     seq_len_h = int(h.shape[-2])
                     dev_tensors = self._get_device_tensors(state, h.device)
 
-                    # 0a. Alidade Read-Only Dial Observer (direct attach fallback when not preprobed)
-                    if (
-                        do_a_dial
-                        and state.alidade_active
-                        and not state.alidade_gate_latched
-                        and state.alidade_cfg is not None
-                    ):
-                        h_obs_np = h.detach().to(device="cpu", dtype=torch.float32).numpy()
-                        g_obs = float(
-                            state.alidade_cfg.compute_gate(
-                                h_obs_np,
-                                token_ids=state.alidade_last_token_ids,
-                                role_ids=state.alidade_role_ids,
-                                special_token_ids=state.alidade_special_ids,
-                            )
-                        )
-                        state.alidade_gate_g = g_obs
-                        state.alidade_gate_latched = True
-                        state.alidade_console_active = g_obs > 0.0
-                        state.alidade_console_scale = 1.0 if g_obs > 0.0 else 0.0
-                        state.alidade_eff_g = g_obs
-                        state.alidade_telemetry["gate_g"] = g_obs
-                        state.alidade_telemetry["console_active"] = state.alidade_console_active
-                        state.alidade_telemetry["console_scale"] = state.alidade_console_scale
-
-                    # 0b. Upstream Bridge Probe Observation (read-only on raw h BEFORE any layer steering!)
+                    # 0. Upstream Bridge Probe Observation (read-only on raw h_in BEFORE any layer steering!)
                     bridge_probe_mask_cached: Optional[Any] = None
                     if do_b_src:
-                        src_bank = self._get_bridge_src_device_bank(state, layer_idx, h.device)
+                        src_bank = self._get_bridge_src_device_bank(state, layer_idx, h_in.device)
                         if src_bank is not None:
                             b_mask = state.current_bridge_probe_mask
                             if b_mask is None or int(b_mask.shape[-2]) != seq_len_h:
                                 bridge_probe_mask_cached = _build_fallback_bridge_mask(
-                                    h, state.bridge_skip_prefix_positions
+                                    h_in, state.bridge_skip_prefix_positions
                                 )
                             else:
                                 bridge_probe_mask_cached = b_mask.to(
-                                    device=h.device, dtype=torch.float32
+                                    device=h_in.device, dtype=torch.float32
                                 )
 
-                            x_raw_f32 = h.to(torch.float32)
+                            x_raw_f32 = h_in.to(torch.float32)
                             pre_all = F.linear(
                                 x_raw_f32, src_bank["W_probe_all"], src_bank["b_probe_all"]
                             )
@@ -2127,7 +2215,7 @@ class TorchBackend(CartridgeBackend):
                                 0.0,
                                 3.0,
                             )
-                            batch_shape = tuple(int(d) for d in h.shape[:-2])
+                            batch_shape = tuple(int(d) for d in h_in.shape[:-2])
                             if seq_len_h > 1:
                                 causal_all = torch.cummax(norm_all, dim=-2).values
                                 state.bridge_pending_all[layer_idx] = causal_all
@@ -2140,7 +2228,7 @@ class TorchBackend(CartridgeBackend):
                                     and state.bridge_src_batch_shape.get(layer_idx) == batch_shape
                                 ):
                                     latched = torch.maximum(
-                                        prev_ctx.to(device=h.device, dtype=torch.float32),
+                                        prev_ctx.to(device=h_in.device, dtype=torch.float32),
                                         norm_all,
                                     )
                                 else:
@@ -2149,6 +2237,16 @@ class TorchBackend(CartridgeBackend):
                                 state.bridge_ctx_all[layer_idx] = latched
                                 state.bridge_pending_all[layer_idx] = latched
 
+                    modified = False
+                    slots_applied: List[str] = []
+
+                    # 1. SLOT 2: Zero-Synthetic Multi-Topic Cognition Hook
+                    if do_slot2 and state.slot2_hook is not None:
+                        h = state.slot2_hook.apply_layer(layer_idx, h)
+                        modified = True
+                        slots_applied.append("slot2")
+
+                    # 2. STYLE / v2.1 Slices / Bridges / Lexical Concept (`style_before_attitude`)
                     mask = state.current_clamp_mask
                     if mask is None or int(mask.shape[-2]) != seq_len_h:
                         mask_eff: Any = 1.0
@@ -2157,16 +2255,7 @@ class TorchBackend(CartridgeBackend):
                         mask_eff = mask.to(device=h.device, dtype=torch.float32)
                         bridge_mask_eff = mask_eff
 
-                    alidade_console_run = bool(
-                        do_a_console
-                        and state.alidade_active
-                        and state.alidade_console_active
-                        and state.alidade_eff_g > 0.0
-                        and state.alidade_cfg is not None
-                    )
-                    modified = False
-
-                    if do_v21 or do_b_dst or alidade_console_run:
+                    if do_v21 or do_b_dst:
                         x_f32: Optional[Any] = None
                         delta_base_raw: Optional[Any] = None
                         delta_bridge_raw: Optional[Any] = None
@@ -2476,166 +2565,10 @@ class TorchBackend(CartridgeBackend):
                                             else (delta_bridge_raw + d_bridge)
                                         )
 
-                        alidade_applied = False
-                        if alidade_console_run and state.alidade_cfg is not None:
-                            acs = self._get_alidade_console_device_slice(
-                                state, layer_idx, h.device
-                            )
-                            if acs is not None:
-                                if x_f32 is None:
-                                    x_f32 = h.to(torch.float32)
-                                x_last = x_f32[..., -1:, :]
-                                x_in_last = (
-                                    (x_last - acs["b_dec"])
-                                    if (acs["apply_b_dec_to_input"] and acs["b_dec"] is not None)
-                                    else x_last
-                                )
-                                a_cfg = state.alidade_cfg
-                                eff_g = float(state.alidade_eff_g)
-                                cur_step = 0 if seq_len_h > 1 else int(state.alidade_decode_step)
-
-                                d_console: Optional[Any] = None
-                                eff_alpha_neg = float(a_cfg.alpha_neg) * eff_g
-                                if acs["num_neg"] > 0 and eff_alpha_neg > 0.0 and "W_enc_neg" in acs:
-                                    pre_neg = F.linear(x_in_last, acs["W_enc_neg"], acs["b_enc_neg"])
-                                    theta_neg = acs["theta_neg"]
-                                    f_neg = F.relu(pre_neg) * (pre_neg > theta_neg).to(torch.float32)
-                                    active_neg = f_neg > 0.0
-                                    active_scale = min(eff_alpha_neg, 1.0)
-                                    if acs["clamp_mode"] == "group_a_active_only" or eff_alpha_neg <= 1.0:
-                                        delta_f_neg = torch.where(
-                                            active_neg,
-                                            -active_scale * f_neg,
-                                            torch.zeros_like(pre_neg),
-                                        )
-                                    else:
-                                        bw_neg = torch.clamp(acs["band_width_neg"], min=1e-6)
-                                        in_band_neg = (
-                                            (~active_neg)
-                                            & (pre_neg >= (theta_neg - bw_neg))
-                                            & (pre_neg <= theta_neg)
-                                        )
-                                        band_coef = min(max(eff_alpha_neg - 1.0, 0.0), 1.0)
-                                        band_atten = -band_coef * F.relu(pre_neg)
-                                        delta_f_neg = torch.where(
-                                            active_neg,
-                                            -1.0 * f_neg,
-                                            torch.where(
-                                                in_band_neg,
-                                                band_atten,
-                                                torch.zeros_like(pre_neg),
-                                            ),
-                                        )
-                                    d_console = delta_f_neg @ acs["W_dec_neg_T"]
-
-                                eff_alpha_pos = float(a_cfg.alpha_pos) * eff_g
-                                if acs["num_pos"] > 0 and eff_alpha_pos > 0.0 and "W_enc_pos" in acs:
-                                    pre_pos = F.linear(x_in_last, acs["W_enc_pos"], acs["b_enc_pos"])
-                                    theta_eff = (
-                                        acs["theta_pos"]
-                                        - float(a_cfg.sensitization_kappa)
-                                        * eff_g
-                                        * acs["sensitivity_G_pos"]
-                                    )
-                                    sensitized_active = pre_pos > theta_eff
-                                    boost = eff_alpha_pos * acs["target_levels_pos"]
-                                    if acs["clamp_mode"] == "group_a_active_only":
-                                        delta_f_pos = torch.where(
-                                            sensitized_active, boost, torch.zeros_like(pre_pos)
-                                        )
-                                    else:
-                                        bw_pos = torch.clamp(acs["band_width_pos"], min=1e-6)
-                                        in_band_pos = (
-                                            (~sensitized_active)
-                                            & (pre_pos >= (theta_eff - bw_pos))
-                                            & (pre_pos <= theta_eff)
-                                        )
-                                        band_pos = torch.clamp(
-                                            (pre_pos - (theta_eff - bw_pos)) / bw_pos, 0.0, 1.0
-                                        )
-                                        soft_floor = boost * (0.25 + 0.75 * band_pos)
-                                        delta_f_pos = torch.where(
-                                            sensitized_active,
-                                            boost,
-                                            torch.where(
-                                                in_band_pos, soft_floor, torch.zeros_like(pre_pos)
-                                            ),
-                                        )
-                                    d_pos = delta_f_pos @ acs["W_dec_pos_T"]
-                                    d_console = d_pos if d_console is None else (d_console + d_pos)
-
-                                w_open = compute_alidade_opening_weight(
-                                    cur_step,
-                                    a_cfg.opening_window_steps,
-                                    a_cfg.steady_register_floor,
-                                )
-                                eff_open_gain = (
-                                    float(a_cfg.opening_dir_gain) * acs["opening_dir_scale"] * w_open
-                                )
-                                if eff_open_gain > 0.0 and acs["has_opening_dir"]:
-                                    d_open = eff_open_gain * acs["opening_anti_shell_dir"]
-                                    d_console = d_open if d_console is None else (d_console + d_open)
-
-                                if d_console is not None:
-                                    non_spec = state.current_non_spec_mask
-                                    if non_spec is not None and int(non_spec.shape[-2]) == seq_len_h:
-                                        d_console = d_console * non_spec[..., -1:, :].to(
-                                            device=h.device, dtype=torch.float32
-                                        )
-                                    norm_x_last = torch.linalg.vector_norm(
-                                        x_last, ord=2, dim=-1, keepdim=True
-                                    )
-                                    norm_dc = torch.linalg.vector_norm(
-                                        d_console, ord=2, dim=-1, keepdim=True
-                                    )
-                                    c_cap = float(a_cfg.max_delta_ratio)
-                                    c_scale = torch.where(
-                                        norm_dc > c_cap * norm_x_last,
-                                        (c_cap * norm_x_last) / torch.clamp(norm_dc, min=1e-12),
-                                        torch.ones_like(norm_dc),
-                                    )
-                                    d_console = d_console * c_scale
-
-                                    if delta_base_raw is None:
-                                        if seq_len_h == 1:
-                                            delta_base_raw = d_console
-                                        else:
-                                            delta_base_raw = torch.zeros_like(x_f32)
-                                            delta_base_raw[..., -1:, :] = d_console
-                                    else:
-                                        if seq_len_h == 1:
-                                            delta_base_raw = delta_base_raw + d_console
-                                        else:
-                                            delta_base_raw = delta_base_raw.clone()
-                                            delta_base_raw[..., -1:, :] = (
-                                                delta_base_raw[..., -1:, :] + d_console
-                                            )
-                                    alidade_applied = True
-
-                                if layer_idx == state.alidade_max_console_layer:
-                                    state.alidade_decode_step = (
-                                        1 if seq_len_h > 1 else (cur_step + 1)
-                                    )
-                                    state.alidade_telemetry["decode_step"] = int(
-                                        state.alidade_decode_step
-                                    )
-                                    state.alidade_telemetry["console_steps"] += 1
-
                         if delta_base_raw is not None or delta_bridge_raw is not None:
                             layer_max_ratio = state.v21_max_ratio_by_layer.get(
                                 layer_idx, state.max_delta_ratio
                             )
-                            if (
-                                alidade_applied
-                                and state.alidade_cfg is not None
-                                and layer_idx not in state.explicit_max_delta_ratio_layers
-                            ):
-                                if do_v21 or do_b_dst:
-                                    layer_max_ratio = max(
-                                        layer_max_ratio, float(state.alidade_cfg.max_delta_ratio)
-                                    )
-                                else:
-                                    layer_max_ratio = float(state.alidade_cfg.max_delta_ratio)
                             if norm_x is None:
                                 norm_x = torch.linalg.vector_norm(
                                     x_f32, ord=2, dim=-1, keepdim=True
@@ -2700,6 +2633,7 @@ class TorchBackend(CartridgeBackend):
                                 )
                                 h = h + (delta_x_raw * scale).to(orig_dtype)
                             modified = True
+                            slots_applied.append("style")
                     elif not state.is_v2_1 and do_style and state.style_coeff > 0.0:
                         if state.style_type == "sae_soft_clamp" and "W_enc_slice" in dev_tensors:
                             x_f32 = h.to(torch.float32)
@@ -2720,6 +2654,7 @@ class TorchBackend(CartridgeBackend):
                             )
                             h = h + (delta_x * scale).to(orig_dtype)
                             modified = True
+                            slots_applied.append("style")
 
                     if (
                         do_concept
@@ -2730,6 +2665,31 @@ class TorchBackend(CartridgeBackend):
                         delta_c = (state.concept_coeff * dev_tensors["concept_vec"]) * mask_eff
                         h = h + delta_c.to(orig_dtype)
                         modified = True
+                        slots_applied.append("style")
+
+                    # 3. SLOT 3: ValueForest + Token-0 LeadAntiCapitulationSpec
+                    if state.slot3_hook is not None:
+                        if do_slot3_probe:
+                            h_probe_src = h_in if state.cohab_parallel_clean_readout else h
+                            state.slot3_hook.apply_upstream_layer(
+                                layer_idx, h_probe_src, token_ids=state.current_chunk_token_ids
+                            )
+                        if do_slot3_steer:
+                            h = state.slot3_hook.apply_downstream_layer(
+                                layer_idx, h, token_ids=state.current_chunk_token_ids
+                            )
+                            modified = True
+                            slots_applied.append("slot3")
+
+                    # 4. Shared-Layer Per-Position Joint Norm Ceiling (#044 + #050 v2)
+                    if (
+                        modified
+                        and do_cohab_shared
+                        and state.cohab_joint_max_delta_ratio is not None
+                    ):
+                        h = _apply_joint_ceiling_and_audit(
+                            state, layer_idx, h_in, h, slots_applied
+                        )
 
                     if not modified:
                         return output
@@ -2747,14 +2707,17 @@ class TorchBackend(CartridgeBackend):
                     has_v21,
                     is_bridge_src,
                     is_bridge_dst,
-                    is_alidade_dial,
-                    is_alidade_console,
+                    is_slot2,
+                    is_slot3_probe,
+                    is_slot3_steer,
+                    is_cohab_shared,
                 )
             )
             self._hook_handles.append(handle)
 
         # 3. Register self_attn-only additive mask fade pre/post hooks for Gearbox v2 + Capsule
-        if state.ephemeral_active and state.ephemeral_kv_end > state.ephemeral_kv_start:
+        # Fast-path: skip ALL self_attn hook registration when fade_start_step is None!
+        if install_attn_fade_hooks:
             attn_entries: List[Tuple[int, Any]] = []
             for l_idx, layer in enumerate(layers):
                 attn = (
@@ -2961,14 +2924,23 @@ class TorchBackend(CartridgeBackend):
 
         self._active_state = state
 
+        # Synchronize initial turn isolation on Slot 2 & Slot 3 hooks immediately
+        if eff_iso is not None or slot2_hook is not None or slot3_hook is not None:
+            self.reset_turn(isolation=eff_iso, token_ids=None)
+
     def remove_hooks(self, model: Optional[Any] = None) -> None:
         if self._active_state is not None:
             self._last_bridge_telemetry = _snapshot_bridge_telemetry(self._active_state)
-            self._last_alidade_telemetry = _snapshot_alidade_telemetry(self._active_state)
             self._last_gearbox_telemetry = _snapshot_gearbox_telemetry(self._active_state)
             self._last_faceted_concept_telemetry = _snapshot_faceted_concept_telemetry(
                 self._active_state
             )
+            self._last_concept_atlas_telemetry = _snapshot_concept_atlas_telemetry(
+                self._active_state
+            )
+            self._last_slot2_telemetry = _snapshot_slot2_telemetry(self._active_state)
+            self._last_slot3_telemetry = _snapshot_slot3_telemetry(self._active_state)
+            self._last_cohab_telemetry = _snapshot_cohab_telemetry(self._active_state)
             self._active_state = None
         for handle in self._hook_handles:
             try:
@@ -3050,6 +3022,113 @@ class TorchBackend(CartridgeBackend):
             )
         return items
 
+    def extract_multilayer_activations(
+        self,
+        model: Any,
+        tokenizer: Any,
+        texts: Sequence[str],
+        target_layers: Optional[Sequence[int]] = None,
+        exclude_special_tokens: bool = True,
+        pooling: str = "none",
+        *,
+        layers: Optional[Sequence[int]] = None,
+    ) -> Dict[int, Union[List[LayerActivationItem], np.ndarray]]:
+        """Single-pass multi-layer residual capture using PyTorch forward hooks + early stop."""
+        import torch
+
+        eff_target_layers = target_layers if target_layers is not None else layers
+        if eff_target_layers is None:
+            raise ValueError("extract_multilayer_activations requires target_layers (or layers).")
+        model_layers = get_transformer_layers(model)
+        num_layers = len(model_layers)
+        req_layers = sorted(
+            {int(l) if int(l) >= 0 else num_layers + int(l) for l in eff_target_layers}
+        )
+        if not req_layers:
+            return {}
+        for l_idx in req_layers:
+            if not (0 <= l_idx < num_layers):
+                raise IndexError(f"target_layer {l_idx} out of bounds for {num_layers} layers.")
+
+        special_ids = get_special_token_ids(tokenizer) if exclude_special_tokens else set()
+        dev = self._infer_model_device(model)
+        items_by_layer: Dict[int, List[LayerActivationItem]] = {l: [] for l in req_layers}
+
+        max_layer = req_layers[-1]
+        captured: Dict[int, np.ndarray] = {}
+        handles: List[Any] = []
+
+        def _make_cap_hook(target_l: int, stop_after: bool) -> Any:
+            def cap_hook(module: Any, args: Tuple[Any, ...], output: Any) -> None:
+                h = output[0] if isinstance(output, tuple) else output
+                captured[target_l] = h[0].detach().to(device="cpu", dtype=torch.float32).numpy()
+                if stop_after:
+                    raise ProbeEarlyStop()
+
+            return cap_hook
+
+        for l_idx in req_layers:
+            handles.append(
+                model_layers[l_idx].register_forward_hook(
+                    _make_cap_hook(l_idx, stop_after=(l_idx == max_layer))
+                )
+            )
+        try:
+            with torch.no_grad():
+                for text in texts:
+                    tokens = list(tokenizer.encode(text))
+                    if not tokens:
+                        continue
+                    captured.clear()
+                    input_ids = torch.tensor([tokens], dtype=torch.long, device=dev)
+                    try:
+                        _ = model(input_ids)
+                    except ProbeEarlyStop:
+                        pass
+                    if exclude_special_tokens:
+                        valid_pos = [i for i, tid in enumerate(tokens) if tid not in special_ids]
+                        if not valid_pos:
+                            valid_pos = [len(tokens) - 1]
+                    else:
+                        valid_pos = list(range(len(tokens)))
+                    valid_tids = [int(tokens[i]) for i in valid_pos]
+                    for l_idx in req_layers:
+                        if l_idx not in captured:
+                            raise RuntimeError(
+                                f"Layer {l_idx} was not executed during multi-layer capture."
+                            )
+                        seq_states = np.ascontiguousarray(captured[l_idx][valid_pos], dtype=np.float32)
+                        items_by_layer[l_idx].append(
+                            LayerActivationItem(hidden_states=seq_states, token_ids=valid_tids)
+                        )
+        finally:
+            for hdl in handles:
+                try:
+                    hdl.remove()
+                except Exception:
+                    pass
+
+        pool_mode = (pooling or "none").strip().lower()
+        out_map: Dict[int, Union[List[LayerActivationItem], np.ndarray]] = {}
+        for l_idx, items in items_by_layer.items():
+            if pool_mode == "last":
+                out_map[l_idx] = (
+                    np.stack([it.hidden_states[-1] for it in items], axis=0).astype(np.float32)
+                    if items
+                    else np.zeros((0, 0), dtype=np.float32)
+                )
+            elif pool_mode == "mean":
+                out_map[l_idx] = (
+                    np.stack([it.hidden_states.mean(axis=0) for it in items], axis=0).astype(
+                        np.float32
+                    )
+                    if items
+                    else np.zeros((0, 0), dtype=np.float32)
+                )
+            else:
+                out_map[l_idx] = items
+        return out_map
+
     def generate(
         self,
         model: Any,
@@ -3063,7 +3142,8 @@ class TorchBackend(CartridgeBackend):
         concept_coeff: Optional[float] = None,
         logic_coeff: Optional[float] = None,
         bridge_coeff: Optional[float] = None,
-        preprobed_alidade_gate: Optional[float] = None,
+        slot2_coeff: Optional[float] = None,
+        slot3_coeff: Optional[float] = None,
         preprobed_gearbox: Optional[Dict[str, Any]] = None,
         preprobed_concepts: Optional[Dict[str, Any]] = None,
     ) -> str:
@@ -3075,16 +3155,31 @@ class TorchBackend(CartridgeBackend):
             if cartridge is not None:
                 eff_gearbox_route = preprobed_gearbox
                 eff_concepts_route = preprobed_concepts
-                eff_alidade_gate = preprobed_alidade_gate
                 need_gb = (
                     cartridge.gearbox is not None
                     and cartridge.gearbox_enabled
                     and eff_gearbox_route is None
                 )
                 need_fc = (
-                    cartridge.faceted_concepts is not None
-                    and cartridge.faceted_concepts_enabled
+                    (
+                        (
+                            getattr(cartridge, "concept_atlas", None) is not None
+                            and getattr(cartridge, "concept_atlas_enabled", True)
+                        )
+                        or (
+                            cartridge.faceted_concepts is not None
+                            and cartridge.faceted_concepts_enabled
+                        )
+                    )
                     and eff_concepts_route is None
+                )
+                need_iso = bool(
+                    need_gb
+                    or need_fc
+                    or eff_gearbox_route is not None
+                    or eff_concepts_route is not None
+                    or (cartridge.slot2_cognition_bank is not None and cartridge.slot2_cognition_enabled)
+                    or (cartridge.slot3_attitude_bank is not None and cartridge.slot3_attitude_enabled)
                 )
                 if need_gb or need_fc:
                     eff_gearbox_route, eff_concepts_route = self._probe_turn_local_gates(
@@ -3096,15 +3191,56 @@ class TorchBackend(CartridgeBackend):
                         preprobed_gearbox=eff_gearbox_route,
                         preprobed_concepts=eff_concepts_route,
                     )
-                if not (cartridge.gearbox is not None and cartridge.gearbox_enabled):
-                    if (
-                        cartridge.alidade is not None
-                        and cartridge.alidade_enabled
-                        and eff_alidade_gate is None
+
+                l_coeff = cartridge.logic_coeff if logic_coeff is None else float(logic_coeff)
+                num_logic = (
+                    int(cartridge.logic_prompt.shape[0])
+                    if (cartridge.logic_prompt is not None and l_coeff > 0.0)
+                    else 0
+                )
+                eff_forbid_pre_user = bool(
+                    cartridge.forbid_pre_user_soft_tokens
+                    or cartridge.slot2_cognition_bank is not None
+                    or cartridge.slot3_attitude_bank is not None
+                )
+                if eff_forbid_pre_user and num_logic > 0:
+                    raise ValueError(
+                        "Cartridge v2.6 coexistence guard (`forbid_pre_user_soft_tokens=True`) "
+                        f"forbids prepending {num_logic} pre-user `logic_prompt` soft tokens."
+                    )
+
+                eff_iso: Optional[TurnProbeIsolationSpec] = None
+                if need_iso:
+                    eff_iso = self.resolve_turn_probe_isolation_for_prompt(
+                        raw_ids,
+                        cartridge,
+                        tokenizer=tokenizer,
+                        logic_coeff=logic_coeff,
+                        gearbox_route=eff_gearbox_route,
+                        concept_route=eff_concepts_route,
+                    )
+                    if eff_gearbox_route is not None and (
+                        num_logic > 0
+                        or eff_gearbox_route.get("turn_probe_isolation") is None
+                        or (eff_concepts_route is not None and eff_concepts_route.get("capsule_active"))
                     ):
-                        eff_alidade_gate, _ = self.probe_alidade_gate(
-                            model, tokenizer, raw_ids, cartridge
+                        gb_iso = (
+                            eff_iso
+                            if eff_iso is not None
+                            else self.compute_turn_probe_isolation(
+                                raw_ids,
+                                cartridge,
+                                tokenizer=tokenizer,
+                                logic_coeff=logic_coeff,
+                                gearbox_route=eff_gearbox_route,
+                                concept_route=eff_concepts_route,
+                            )
                         )
+                        iso_dict = gb_iso.to_dict()
+                        eff_gearbox_route = copy.deepcopy(eff_gearbox_route)
+                        eff_gearbox_route["turn_probe_isolation"] = iso_dict
+                        if isinstance(eff_gearbox_route.get("telemetry"), dict):
+                            eff_gearbox_route["telemetry"]["turn_probe_isolation"] = copy.deepcopy(iso_dict)
 
                 self.attach_cartridge(
                     model=model,
@@ -3115,23 +3251,28 @@ class TorchBackend(CartridgeBackend):
                     concept_coeff=concept_coeff,
                     logic_coeff=logic_coeff,
                     bridge_coeff=bridge_coeff,
-                    preprobed_alidade_gate=eff_alidade_gate,
+                    slot2_coeff=slot2_coeff,
+                    slot3_coeff=slot3_coeff,
                     preprobed_gearbox=eff_gearbox_route,
                     preprobed_concepts=eff_concepts_route,
+                    turn_probe_isolation=eff_iso,
                 )
                 full_ids = self.prepare_token_ids_with_prefixes(
                     raw_ids,
                     cartridge,
                     tokenizer=tokenizer,
                     logic_coeff=logic_coeff,
-                    alidade_gate_g=eff_alidade_gate,
                     gearbox_route=eff_gearbox_route,
                     concept_route=eff_concepts_route,
                 )
+                if self._active_state is not None and (
+                    self._active_state.slot2_hook is not None
+                    or self._active_state.slot3_hook is not None
+                ):
+                    self.reset_turn(isolation=eff_iso, token_ids=full_ids)
             else:
                 self.reset_gearbox_state()
                 self.reset_faceted_concept_state()
-                self.reset_alidade_state()
                 full_ids = raw_ids
 
             input_ids = torch.tensor([full_ids], dtype=torch.long, device=dev)

@@ -1,8 +1,0 @@
-pyyaml
-httpx
-torch
-transformers
-accelerate
-bitsandbytes
-mlx
-mlx-lm

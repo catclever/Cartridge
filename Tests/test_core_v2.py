@@ -572,19 +572,25 @@ class TestDualBackendsAndCartridgeRuntime(unittest.TestCase):
         backend = create_backend("mlx")
         h_before = forward_mlx([1, 12, 15, 2])
 
-        cfg_v1 = CartridgeRuntimeConfig(
-            name="v1_repe_mlx",
-            version="1.0",
-            style_type="repe_vector",
+        cfg_v2 = CartridgeRuntimeConfig(
+            name="v2_sae_mlx",
+            version="2.0",
+            style_type="sae_soft_clamp",
             style_layers=[0],
-            style_coeff=0.5,
-            style_vector=self.vec_rose,
-            concept_mode="global_vector",
+            style_coeff=1.0,
+            W_enc_slice=self.W_enc_slice,
+            W_dec_slice=self.W_dec_slice,
+            b_enc_slice=self.b_enc_slice,
+            theta_slice=self.theta_slice,
+            target_levels=np.array([3.0, 3.0, 3.0], dtype=np.float32),
+            beta=4.0,
+            max_delta_ratio=0.25,
+            concept_mode="lexical_match_only",
             concept_layers=[1],
             concept_coeff=0.4,
-            global_concept_vector=self.vec_fox,
+            keyword_patches={"玫瑰": self.vec_rose},
         )
-        backend.attach_cartridge(model, cfg_v1, tokenizer=self.tokenizer)
+        backend.attach_cartridge(model, cfg_v2, tokenizer=self.tokenizer, prompt_text="一朵玫瑰")
         try:
             # Verify strictly class-level patching (NEVER instance-level __dict__['__call__'])
             self.assertIsNot(LayerType.__call__, orig_layer_call)
@@ -593,8 +599,8 @@ class TestDualBackendsAndCartridgeRuntime(unittest.TestCase):
             self.assertNotIn("__call__", model.model.layers[1].__dict__)
             self.assertNotIn("__call__", model.model.embed_tokens.__dict__)
 
-            h_steered_v1 = forward_mlx([1, 12, 15, 2])
-            self.assertGreater(float(np.max(np.abs(h_steered_v1 - h_before))), 1e-2)
+            h_steered_v2 = forward_mlx([1, 12, 15, 2])
+            self.assertGreater(float(np.max(np.abs(h_steered_v2 - h_before))), 1e-2)
         finally:
             backend.remove_hooks(model)
 
@@ -731,20 +737,12 @@ class TestDualBackendsAndCartridgeRuntime(unittest.TestCase):
         self.assertEqual(resolve_backend_name("mlx"), "mlx")
         self.assertEqual(resolve_backend_name("torch"), "torch")
 
-        # Verify load_cartridge_bundle for both v1 and v2.0 manifests
+        # Verify load_cartridge_bundle rejects v1 / .pt manifests and loads v2.x cleanly
         with tempfile.TemporaryDirectory() as tmpdir:
-            v1_dir = os.path.join(tmpdir, "cart_v1")
-            os.makedirs(v1_dir)
-            save_safetensors_numpy({"style_vector": self.vec_rose}, os.path.join(v1_dir, "style_vector.safetensors"))
-            save_safetensors_numpy(
-                {"global_concept1_vector": self.vec_fox},
-                os.path.join(v1_dir, "global_concept1_vector.safetensors"),
-            )
-            save_safetensors_numpy(
-                {"logic_prompt": self.logic_prompt},
-                os.path.join(v1_dir, "logic_prompt.safetensors"),
-            )
-            with open(os.path.join(v1_dir, "manifest.json"), "w", encoding="utf-8") as f:
+            # 1. Missing version -> ValueError
+            v1_missing_ver = os.path.join(tmpdir, "cart_v1_missing_ver")
+            os.makedirs(v1_missing_ver)
+            with open(os.path.join(v1_missing_ver, "manifest.json"), "w", encoding="utf-8") as f:
                 json.dump(
                     {
                         "name": "LittlePrinceV1",
@@ -753,13 +751,65 @@ class TestDualBackendsAndCartridgeRuntime(unittest.TestCase):
                     },
                     f,
                 )
+            with self.assertRaises(ValueError):
+                load_cartridge_bundle(v1_missing_ver)
 
-            c1 = load_cartridge_bundle(v1_dir)
-            self.assertEqual(c1.style_type, "repe_vector")
-            self.assertEqual(c1.style_layers, [15])
-            self.assertEqual(c1.concept_mode, "global_vector")
-            self.assertEqual(c1.concept_layers, [10])
-            self.assertIsNotNone(c1.logic_prompt)
+            # 2. Explicit version "1.0" -> ValueError
+            v1_explicit_ver = os.path.join(tmpdir, "cart_v1_explicit_ver")
+            os.makedirs(v1_explicit_ver)
+            with open(os.path.join(v1_explicit_ver, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump({"version": "1.0", "name": "LegacyV1"}, f)
+            with self.assertRaises(ValueError):
+                load_cartridge_bundle(v1_explicit_ver)
+
+            # 3. style.type == "repe_vector" -> ValueError
+            v1_repe_dir = os.path.join(tmpdir, "cart_repe")
+            os.makedirs(v1_repe_dir)
+            with open(os.path.join(v1_repe_dir, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "version": "2.0",
+                        "name": "BadRepe",
+                        "style": {"type": "repe_vector", "layers": [15]},
+                    },
+                    f,
+                )
+            with self.assertRaises(ValueError):
+                load_cartridge_bundle(v1_repe_dir)
+
+            # 4. concept.mode == "global_vector" -> ValueError
+            v1_global_dir = os.path.join(tmpdir, "cart_global_vec")
+            os.makedirs(v1_global_dir)
+            with open(os.path.join(v1_global_dir, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "version": "2.0",
+                        "name": "BadGlobalConcept",
+                        "style": {"type": "none"},
+                        "concept": {"mode": "global_vector", "layers": [10]},
+                    },
+                    f,
+                )
+            with self.assertRaises(ValueError):
+                load_cartridge_bundle(v1_global_dir)
+
+            # 5. Legacy .pt weights -> ValueError
+            v1_pt_dir = os.path.join(tmpdir, "cart_pt")
+            os.makedirs(v1_pt_dir)
+            with open(os.path.join(v1_pt_dir, "keyword_patch.pt"), "wb") as f:
+                f.write(b"dummy")
+            with open(os.path.join(v1_pt_dir, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "version": "2.0",
+                        "name": "BadPtConcept",
+                        "style": {"type": "none"},
+                        "concept": {"mode": "lexical_match_only", "file": "keyword_patch.pt"},
+                    },
+                    f,
+                )
+            with self.assertRaises(ValueError):
+                load_cartridge_bundle(v1_pt_dir)
 
             v2_dir = os.path.join(tmpdir, "cart_v2")
             os.makedirs(v2_dir)
@@ -820,6 +870,40 @@ class TestDualBackendsAndCartridgeRuntime(unittest.TestCase):
             self.assertEqual(set(c2.keyword_patches.keys()), {"玫瑰", "狐狸"})
             self.assertEqual(c2.W_enc_slice.shape, (3, self.d_model))
             self.assertEqual(c2.W_dec_slice.shape, (self.d_model, 3))
+
+            # 6. Version "2.2" manifest loads cleanly
+            v22_dir = os.path.join(tmpdir, "cart_v22")
+            os.makedirs(v22_dir)
+            save_safetensors_numpy(
+                {"logic_prompt": self.logic_prompt},
+                os.path.join(v22_dir, "logic_prompt.safetensors"),
+            )
+            with open(os.path.join(v22_dir, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "version": "2.2",
+                        "name": "LittlePrinceV2_2",
+                        "base_model": "Qwen/Qwen3-8B",
+                        "style": {"type": "none"},
+                        "concept": {"mode": "disabled"},
+                        "logic": {"file": "logic_prompt.safetensors", "default_coeff": 1.0},
+                    },
+                    f,
+                )
+            c22 = load_cartridge_bundle(v22_dir)
+            self.assertEqual(c22.version, "2.2")
+            self.assertIsNotNone(c22.logic_prompt)
+
+            # 7. Real on-disk v2.1/v2.2 soul cartridges (if present in repo) continue loading cleanly
+            repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+            for rel_cart in (
+                os.path.join("cartridges", "Qwen3-8B_小王子_v2_1_soul"),
+                os.path.join("cartridges", "Qwen3-8B_小王子_v2_2_soul"),
+            ):
+                disk_cart = os.path.join(repo_root, rel_cart)
+                if os.path.isfile(os.path.join(disk_cart, "manifest.json")):
+                    loaded_disk = load_cartridge_bundle(disk_cart)
+                    self.assertTrue(loaded_disk.version.startswith("2"))
 
 
 if __name__ == "__main__":

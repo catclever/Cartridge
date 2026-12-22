@@ -15,9 +15,11 @@ Comprehensive Unit Tests for LSA-Cartridge v2.0 Three-Dimensional Benchmark & Co
      - Anonymizes `Candidate A` vs `Candidate B` and deterministically swaps A/B slot order on 50% of prompts;
      - Cancels positional bias on a slot-biased mock judge (`win_rate == 0.5`) and accurately aggregates
        `win_rate`, `tie_rate`, `loss_rate`, `style_score`, and `logic_score` on a content-aware mock judge.
-  5. End-to-End `run_evaluation` & `pipeline.evaluate_pt` across `Baseline`, synthetic `v1`, and synthetic
-     `v2.0` cartridges on BOTH `MLXBackend` and `TorchBackend` toy Qwen2 models, verifying native per-cartridge
-     `style_coeff` defaults (`0.5` vs `1.0`), JSON + GFM Markdown report generation, and `v2 vs v1` blind judge.
+  5. End-to-End `run_evaluation` across `Baseline`, synthetic `Synthetic_v2_A`, and synthetic
+     `Synthetic_v2_B` cartridges on BOTH `MLXBackend` and `TorchBackend` toy Qwen2 models, verifying
+     native per-cartridge `style_coeff` defaults (`0.5` vs `1.0`), JSON + GFM Markdown report
+     generation, `Synthetic_v2_B vs Synthetic_v2_A` blind judge, and rejection of removed legacy
+     CLI flags (`--cartridge_dir`, `--prompt`, `--coeff`).
   6. `notebooks/colab_qwen35_v2_factory.ipynb` JSON schema (`nbformat == 4`) and zero-secret hygiene validation.
 """
 
@@ -48,7 +50,6 @@ from pipeline.evaluate import (
     run_evaluation,
     run_pairwise_blind_judge,
 )
-import pipeline.evaluate_pt as evaluate_pt
 from play import CHAT_TEMPLATES
 
 HAS_MLX = (
@@ -100,7 +101,7 @@ class ToyBenchmarkTokenizer:
             3: "<unk>",
             4: "<|im_start|>",
             5: "<|im_end|>",
-            # Token 25: v1 RepE + global_concept leaked/looped phrase
+            # Token 25: uncalibrated Synthetic_v2_A leaked/looped phrase
             25: "玫瑰在沙漠里歌唱，",
             # Tokens 32..37: Baseline clean 6-step technical trajectory
             32: "排查线上问题时，",
@@ -197,10 +198,10 @@ def _make_benchmark_toy_weights(vocab_size: int = 64, d_model: int = 32) -> Dict
     """
     Construct deterministic weights reproducing (for `max_tokens=6` without EOS early-stop ambiguity):
       - `Baseline`: clean Markov chain `32 -> 33 -> 34 -> 35 -> 36 -> 37` (0% leakage, 0% 4-gram loop)
-      - `Cartridge v1` (`repe_vector` + `global_vector`, native `style_coeff=0.5`): unbounded dense shift
-        along `e_1 + e_4` locks decoding onto token `25` ("玫瑰在沙漠里歌唱，") across all steps
+      - `Synthetic_v2_A` (uncalibrated `sae_soft_clamp` with `max_delta_ratio=1.5`, native `style_coeff=0.5`):
+        large shift along `e_1 + e_4` locks decoding onto token `25` ("玫瑰在沙漠里歌唱，") across all steps
         (100% entity leakage + severe 4-gram repetition collapse > 0.7)
-      - `Cartridge v2.0` (`sae_soft_clamp` along `e_2` with `max_delta_ratio=0.25` + `lexical_match_only`
+      - `Synthetic_v2_B` (`sae_soft_clamp` along `e_2` with `max_delta_ratio=0.25` + `lexical_match_only`
         + `logic_prompt`, native `style_coeff=1.0`): bounded style nudge initiates clean stylistic chain
         `48 -> 49 -> 50 -> 51 -> 52 -> 53` (0% entity leakage, 0% 4-gram repetition collapse).
     """
@@ -247,11 +248,12 @@ def _make_benchmark_toy_weights(vocab_size: int = 64, d_model: int = 32) -> Dict
     W_dec_slice[3, 1] = 1.0
     W_enc_slice = np.ascontiguousarray(W_dec_slice.T)
 
-    vec_style_v1 = np.zeros((d_model,), dtype=np.float32)
-    vec_style_v1[1] = 12.0  # At native style_coeff=0.5 -> +6.0 * e_1
-
-    vec_global_concept_v1 = np.zeros((d_model,), dtype=np.float32)
-    vec_global_concept_v1[4] = 12.0  # At native concept_coeff=0.5 -> +6.0 * e_4
+    # Uncalibrated v2.0 slice (Synthetic_v2_A, native default_alpha=0.5, high max_delta_ratio=1.5)
+    # drives shift along e_1 + e_4 to trigger leaked loop token 25 ("玫瑰在沙漠里歌唱，").
+    W_dec_slice_a = np.zeros((d_model, 2), dtype=np.float32)
+    W_dec_slice_a[1, 0] = 1.0
+    W_dec_slice_a[4, 1] = 1.0
+    W_enc_slice_a = np.ascontiguousarray(W_dec_slice_a.T)
 
     vec_rose = np.zeros((d_model,), dtype=np.float32)
     vec_rose[4] = 1.5
@@ -272,8 +274,12 @@ def _make_benchmark_toy_weights(vocab_size: int = 64, d_model: int = 32) -> Dict
         "theta_slice": np.array([0.05, 0.05], dtype=np.float32),
         "target_levels": np.array([3.0, 0.0], dtype=np.float32),
         "feature_indices": np.array([11, 42], dtype=np.int32),
-        "vec_style_v1": vec_style_v1,
-        "vec_global_concept_v1": vec_global_concept_v1,
+        "W_enc_slice_a": W_enc_slice_a,
+        "W_dec_slice_a": W_dec_slice_a,
+        "b_enc_slice_a": np.array([0.2, 0.2], dtype=np.float32),
+        "theta_slice_a": np.array([0.05, 0.05], dtype=np.float32),
+        "target_levels_a": np.array([6.0, 6.0], dtype=np.float32),
+        "feature_indices_a": np.array([5, 8], dtype=np.int32),
         "vec_rose": vec_rose,
         "vec_desert": vec_desert,
         "logic_prompt": logic_prompt,
@@ -362,31 +368,43 @@ def _build_torch_toy_qwen2(weights: Dict[str, np.ndarray]):
     return model
 
 
-def _create_synthetic_v1_and_v2_dirs(root_dir: str, weights: Dict[str, np.ndarray]) -> tuple[str, str]:
-    v1_dir = os.path.join(root_dir, "Synthetic_v1_RepE")
-    os.makedirs(v1_dir, exist_ok=True)
-    save_safetensors_numpy(
-        {"style_vector": weights["vec_style_v1"]},
-        os.path.join(v1_dir, "style_vector.safetensors"),
+def _create_synthetic_v2_pair_dirs(root_dir: str, weights: Dict[str, np.ndarray]) -> tuple[str, str]:
+    v2_a_dir = os.path.join(root_dir, "Synthetic_v2_A")
+    os.makedirs(v2_a_dir, exist_ok=True)
+    save_sae_slice_safetensors(
+        os.path.join(v2_a_dir, "style_sae_slice.safetensors"),
+        {
+            "W_enc_slice": weights["W_enc_slice_a"],
+            "W_dec_slice": weights["W_dec_slice_a"],
+            "b_enc_slice": weights["b_enc_slice_a"],
+            "theta_slice": weights["theta_slice_a"],
+            "target_levels": weights["target_levels_a"],
+            "feature_indices": weights["feature_indices_a"],
+        },
     )
-    save_safetensors_numpy(
-        {"global_concept1_vector": weights["vec_global_concept_v1"]},
-        os.path.join(v1_dir, "global_concept1_vector.safetensors"),
-    )
-    with open(os.path.join(v1_dir, "manifest.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(v2_a_dir, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(
             {
-                "name": "Synthetic_v1",
+                "version": "2.0",
+                "name": "Synthetic_v2_A",
                 "base_model": "Qwen/Qwen3.5-27B",
-                "layers": {"style": [1], "concept": [1]},
+                "style": {
+                    "type": "sae_soft_clamp",
+                    "layer": 1,
+                    "file": "style_sae_slice.safetensors",
+                    "default_alpha": 0.5,
+                    "beta": 4.0,
+                    "max_delta_ratio": 1.5,
+                },
+                "concept": {"mode": "disabled"},
             },
             f,
         )
 
-    v2_dir = os.path.join(root_dir, "Synthetic_v2_SAE")
-    os.makedirs(v2_dir, exist_ok=True)
+    v2_b_dir = os.path.join(root_dir, "Synthetic_v2_B")
+    os.makedirs(v2_b_dir, exist_ok=True)
     save_sae_slice_safetensors(
-        os.path.join(v2_dir, "style_sae_slice.safetensors"),
+        os.path.join(v2_b_dir, "style_sae_slice.safetensors"),
         {
             "W_enc_slice": weights["W_enc_slice"],
             "W_dec_slice": weights["W_dec_slice"],
@@ -401,17 +419,17 @@ def _create_synthetic_v1_and_v2_dirs(root_dir: str, weights: Dict[str, np.ndarra
             "玫瑰": weights["vec_rose"],
             "沙漠": weights["vec_desert"],
         },
-        os.path.join(v2_dir, "keyword_patch.safetensors"),
+        os.path.join(v2_b_dir, "keyword_patch.safetensors"),
     )
     save_safetensors_numpy(
         {"logic_prompt": weights["logic_prompt"]},
-        os.path.join(v2_dir, "logic_prompt.safetensors"),
+        os.path.join(v2_b_dir, "logic_prompt.safetensors"),
     )
-    with open(os.path.join(v2_dir, "manifest.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(v2_b_dir, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(
             {
                 "version": "2.0",
-                "name": "Synthetic_v2",
+                "name": "Synthetic_v2_B",
                 "base_model": "Qwen/Qwen3.5-27B",
                 "style": {
                     "type": "sae_soft_clamp",
@@ -434,7 +452,7 @@ def _create_synthetic_v1_and_v2_dirs(root_dir: str, weights: Dict[str, np.ndarra
             },
             f,
         )
-    return v1_dir, v2_dir
+    return v2_a_dir, v2_b_dir
 
 
 class ContentAwareMockLLMClient:
@@ -670,12 +688,12 @@ class TestEndToEndDualBackendBenchmarkAndNotebook(unittest.TestCase):
         mock_judge = ContentAwareMockLLMClient(always_pick_slot_a=False)
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            v1_dir, v2_dir = _create_synthetic_v1_and_v2_dirs(tmpdir, weights)
+            v2_a_dir, v2_b_dir = _create_synthetic_v2_pair_dirs(tmpdir, weights)
             json_out = os.path.join(tmpdir, "benchmark_report.json")
             md_out = os.path.join(tmpdir, "benchmark_report.md")
 
             report = run_evaluation(
-                cartridges=[v1_dir, v2_dir],
+                cartridges=[v2_a_dir, v2_b_dir],
                 model_path="Qwen/Qwen3.5-27B",
                 backend_name=backend_name,
                 prompts=test_prompts,
@@ -699,43 +717,46 @@ class TestEndToEndDualBackendBenchmarkAndNotebook(unittest.TestCase):
 
             self.assertEqual(saved_json["meta"]["backend"], backend_name)
             self.assertEqual(saved_json["meta"]["num_prompts"], 4)
-            # Auto-extracted from Synthetic_v2's keyword_patch.safetensors!
+            # Auto-extracted from Synthetic_v2_B's keyword_patch.safetensors!
             self.assertIn("玫瑰", saved_json["meta"]["entity_lexicon"])
             self.assertIn("沙漠", saved_json["meta"]["entity_lexicon"])
 
             sys_base = saved_json["systems"]["Baseline"]
-            sys_v1 = saved_json["systems"]["Synthetic_v1"]
-            sys_v2 = saved_json["systems"]["Synthetic_v2"]
+            sys_a = saved_json["systems"]["Synthetic_v2_A"]
+            sys_b = saved_json["systems"]["Synthetic_v2_B"]
 
-            # Fair native default coefficients preserved (v1 -> 0.5, v2 -> 1.0)
-            self.assertAlmostEqual(sys_v1["effective_coeffs"]["style_coeff"], 0.5)
-            self.assertAlmostEqual(sys_v2["effective_coeffs"]["style_coeff"], 1.0)
+            self.assertEqual(sys_a["role"], "cartridge_v2")
+            self.assertEqual(sys_b["role"], "cartridge_v2")
 
-            # Baseline & v2 have 0.0% leakage and 0.0% repetition collapse; v1 leaks & collapses!
+            # Fair native default coefficients preserved (v2_A -> 0.5, v2_B -> 1.0)
+            self.assertAlmostEqual(sys_a["effective_coeffs"]["style_coeff"], 0.5)
+            self.assertAlmostEqual(sys_b["effective_coeffs"]["style_coeff"], 1.0)
+
+            # Baseline & v2_B have 0.0% leakage and 0.0% repetition collapse; uncalibrated v2_A leaks & collapses!
             self.assertEqual(sys_base["topic_leakage"]["response_leakage_rate"], 0.0)
             self.assertEqual(sys_base["repetition_4gram"]["collapse_incidence_rate"], 0.0)
 
-            self.assertEqual(sys_v1["topic_leakage"]["response_leakage_rate"], 1.0)
-            self.assertGreater(sys_v1["repetition_4gram"]["repetition_rate"], 0.5)
-            self.assertEqual(sys_v1["repetition_4gram"]["collapse_incidence_rate"], 1.0)
+            self.assertEqual(sys_a["topic_leakage"]["response_leakage_rate"], 1.0)
+            self.assertGreater(sys_a["repetition_4gram"]["repetition_rate"], 0.5)
+            self.assertEqual(sys_a["repetition_4gram"]["collapse_incidence_rate"], 1.0)
 
-            self.assertEqual(sys_v2["topic_leakage"]["response_leakage_rate"], 0.0)
-            self.assertLess(sys_v2["repetition_4gram"]["repetition_rate"], 0.05)
-            self.assertEqual(sys_v2["repetition_4gram"]["collapse_incidence_rate"], 0.0)
+            self.assertEqual(sys_b["topic_leakage"]["response_leakage_rate"], 0.0)
+            self.assertLess(sys_b["repetition_4gram"]["repetition_rate"], 0.05)
+            self.assertEqual(sys_b["repetition_4gram"]["collapse_incidence_rate"], 0.0)
 
-            # Pairwise judge includes v1 vs Baseline, v2 vs Baseline, AND head-to-head v2 vs v1
+            # Pairwise judge includes v2_A vs Baseline, v2_B vs Baseline, AND head-to-head v2_B vs v2_A
             matchups = {(pw["contender"], pw["opponent"]): pw for pw in saved_json["pairwise_judge"]}
-            self.assertIn(("Synthetic_v1", "Baseline"), matchups)
-            self.assertIn(("Synthetic_v2", "Baseline"), matchups)
-            self.assertIn(("Synthetic_v2", "Synthetic_v1"), matchups)
+            self.assertIn(("Synthetic_v2_A", "Baseline"), matchups)
+            self.assertIn(("Synthetic_v2_B", "Baseline"), matchups)
+            self.assertIn(("Synthetic_v2_B", "Synthetic_v2_A"), matchups)
             self.assertAlmostEqual(
-                matchups[("Synthetic_v2", "Synthetic_v1")]["win_rate"], 1.0, places=6
+                matchups[("Synthetic_v2_B", "Synthetic_v2_A")]["win_rate"], 1.0, places=6
             )
 
             # Markdown summary table check
             self.assertIn("| **Baseline** |", saved_md)
-            self.assertIn("| **Synthetic_v1** |", saved_md)
-            self.assertIn("| **Synthetic_v2** |", saved_md)
+            self.assertIn("| **Synthetic_v2_A** |", saved_md)
+            self.assertIn("| **Synthetic_v2_B** |", saved_md)
             self.assertIn("Position-Debiased Pairwise Blind LLM Judge", saved_md)
 
     @unittest.skipUnless(HAS_MLX, "MLX / mlx-lm not installed")
@@ -750,18 +771,17 @@ class TestEndToEndDualBackendBenchmarkAndNotebook(unittest.TestCase):
         torch_model = _build_torch_toy_qwen2(weights)
         self._assert_end_to_end_benchmark_on_backend("torch", torch_model)
 
-    def test_evaluate_pt_compatibility_wrapper(self):
-        injected = evaluate_pt.inject_default_torch_backend(["--cartridges", "dummy_dir"])
-        self.assertEqual(injected[:2], ["--backend", "torch"])
-
-        preserved = evaluate_pt.inject_default_torch_backend(
-            ["--backend", "mlx", "--cartridges", "dummy_dir"]
-        )
-        self.assertEqual(preserved[:2], ["--backend", "mlx"])
-
-        pt_args = evaluate_pt.build_arg_parser().parse_args(["--cartridges", "dummy_dir"])
-        self.assertEqual(pt_args.backend, "torch")
-        self.assertEqual(pt_args.max_tokens, 256)
+    def test_removed_legacy_cli_flags_rejected(self):
+        parser = evaluate.build_arg_parser()
+        parsed = parser.parse_args(["--cartridges", "dummy_dir"])
+        self.assertEqual(parsed.cartridges, ["dummy_dir"])
+        for legacy_flag in (
+            ["--cartridge_dir", "dummy_dir"],
+            ["--cartridges", "dummy_dir", "--prompt", "hello"],
+            ["--cartridges", "dummy_dir", "--coeff", "0.5"],
+        ):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(legacy_flag)
 
     def test_colab_notebook_json_valid_and_zero_secrets(self):
         nb_path = os.path.join(REPO_ROOT, "notebooks", "colab_qwen35_v2_factory.ipynb")
@@ -784,10 +804,19 @@ class TestEndToEndDualBackendBenchmarkAndNotebook(unittest.TestCase):
         self.assertIn("nvidia-smi", joined_source)
         self.assertIn("Qwen/Qwen3.5-27B", joined_source)
         self.assertIn("Qwen/SAE-Res-Qwen3.5-27B-W80K-L0_50", joined_source)
-        self.assertIn("pipeline/assembler.py", joined_source)
-        self.assertIn("pipeline/logic_trainer.py", joined_source)
+        self.assertIn("pipeline/forge.py", joined_source)
         self.assertIn("pipeline/evaluate.py", joined_source)
+        self.assertIn("pipeline.miners", joined_source)
         self.assertIn("mlx-community/", joined_source)
+        for retired_script in (
+            "pipeline/assembler.py",
+            "pipeline/logic_trainer.py",
+            "pipeline/keyword_miner.py",
+            "pipeline/logic_miner.py",
+        ):
+            self.assertNotIn(retired_script, joined_source)
+        self.assertNotIn("-4bit", joined_source)
+        self.assertNotIn("--precision 4bit", joined_source)
 
         # Zero hardcoded secret tokens (OpenAI/Anthropic/GLM keys or hardcoded non-empty assignments)
         self.assertIsNone(re.search(r"sk-[A-Za-z0-9]{16,}", raw_nb))

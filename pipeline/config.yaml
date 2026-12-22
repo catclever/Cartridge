@@ -4,13 +4,14 @@
 #    CARTRIDGE_EMBEDDING_API_KEY environment variables or local git-ignored `.env` (pipeline/libs/config_loader.py).
 # 3. Caveat: NEVER commit real API keys into this file; use `.env` or shell environment variables instead.
 llm:
-  format: "anthropic" # Options: openai, anthropic, gemini
+  format: "gemini" # Options: openai, anthropic, gemini
   api_key: "" # Set via CARTRIDGE_LLM_API_KEY env var or .env
-  base_url: "https://open.bigmodel.cn/api/anthropic"
+  base_url: ""
   # endpoint_suffix: "/v1/messages" # Explicitly set suffix relative to base_url
-  model: "glm-4.6"
+  model: "gemini-4-hydrogen"
   # temperature: 0.7
-  max_tokens: 4096
+  max_tokens: 16384
+  timeout: 180
 
 embedding:
   format: "openai"
@@ -23,3 +24,62 @@ processing:
   chunk_size: 1000
   overlap: 100
   min_sentence_length: 10
+
+forge:
+  default_model: "Qwen/Qwen3-8B"
+  default_style_layer_roles:
+    18: "thought"
+    24: "style"
+  default_sae_maps:
+    style_zh:
+      18: "/Users/kael/workbench/magician/vault/furnaces/winner_pp_msae_L18.safetensors"
+      24: "/Users/kael/workbench/magician/vault/furnaces/winner_pp_msae_L24.safetensors"
+    style_en:
+      18: "Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50"
+      24: "Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50"
+    cognition:
+      15: "Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50"
+      18: "Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50"
+  slot2_cognition:
+    cohab_mode: "mode_a"
+    layers_mode_a: [15, 20, 22]
+    layers_mode_b: [15, 18]
+    cluster_layer: 18
+    score_mode: "raw_energy"
+    gate_mode: "causal_ema"
+    ema_rho: 0.25
+    ema_warmup_tokens: 4
+    router_mode: "rel_energy_decoupled"
+    router_ema_rho: 0.04
+    bipolar_shrinkage: 6.0
+    beta_neg: 0.0
+    joint_max_delta_ratio: 0.18
+    early_joint_max_delta_ratio: 0.28
+  slot3_attitude:
+    probe_layers: [20]
+    steer_layers: [20, 22, 24]
+    carrier_mode: "residual_low_rank"
+    res_scale_mode_a: 0.75
+    res_scale_mode_b: 1.0
+    lead_anti: true
+    include_prefill_last_token: true
+    preferred_layer_hook_order: "style_before_attitude"
+  slot4_concepts:
+    probe_layers: [12, 15, 18, 20, 22, 24]
+    fusion_layers: [18, 22]
+    router_mode: dual_mood_centered
+    one_hop_mode: semantic_gated_1hop
+    max_active_capsules: 3
+    max_total_capsule_tokens: 240
+    fade_start_step: null
+    compile_atlas: true
+
+chassis:
+  default_gearbox_by_model:
+    qwen3-8b: "chassis/qwen3_8b_gearbox_v2_delta.safetensors"
+  gearbox_presets_by_model:
+    qwen3-8b:
+      0p_format: "chassis/presets/qwen3_8b_clutch_0p_format.safetensors"
+      1p_embodied: "chassis/presets/qwen3_8b_clutch_1p_embodied.safetensors"
+      3p_narrator: "chassis/presets/qwen3_8b_clutch_3p_narrator.safetensors"
+      2p_direct: "chassis/presets/qwen3_8b_clutch_2p_direct.safetensors"

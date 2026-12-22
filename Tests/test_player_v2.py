@@ -1,18 +1,17 @@
 """
 Comprehensive Unit Tests for Unified Dual-Backend Runtime Player & Comparator:
-  1. `play.py` (`CartridgePlayer` / `MLXCartridgePlayer`, `find_model_from_cache`, `--instruct auto`
+  1. `play.py` (`CartridgePlayer`, `find_model_from_cache`, `--instruct auto`
      detection for `Qwen/Qwen3-8B` & `Qwen/Qwen3.5-27B` vs `-Base`).
   2. Symmetric `mlx` (`MLXBackend`) and `torch` (`TorchBackend`) end-to-end generation with toy
      CausalLM models (zero network/HF downloads):
-       - `v1` (`repe_vector` + `global_vector`) `hooks=False` vs `hooks=True`
+       - Rejection of legacy `v1` manifests (`ValueError`)
        - `v2.0` (`sae_soft_clamp` + `lexical_match_only` + `logic_prompt`) `hooks=False` vs `hooks=True`
        - Dynamic `/style` (`style_coeff = 0.0` exact equivalence with `hooks=False`, `style_coeff = 2.0`
          active steering while strictly respecting `max_delta_ratio`)
        - `lexical_match_only` Concept steering scoped to current `user_input` (immune to chat template
          tokens and prior multi-turn messages)
        - Interactive `chat_loop()` slash commands (`/style`, `/info`, `/step`, `/mode`, `/clear`, `/exit`)
-  3. `play_pt.py` legacy compatibility wrapper (`CartridgePlayer` re-export + `--backend torch` default).
-  4. `compare.py` repaired imports and 3-way (`Base` vs `Cartridge v1` vs `Cartridge v2.0`) single-shot
+  3. `compare.py` 3-way (`Base` vs `Cartridge A (v2)` vs `Cartridge B (v2)`) single-shot
      and prompt-file comparison modes.
 """
 
@@ -42,11 +41,9 @@ from play import (
     CHAT_TEMPLATES,
     CartridgePlayer,
     Colors,
-    MLXCartridgePlayer,
     find_model_from_cache,
     infer_model_path_from_cartridge,
 )
-import play_pt
 
 HAS_MLX = (
     importlib.util.find_spec("mlx.core") is not None
@@ -331,24 +328,8 @@ def _build_torch_toy_qwen2(weights: Dict[str, np.ndarray]):
     return model
 
 
-def _populate_v1_and_v2_cartridges(root_dir: str, weights: Dict[str, np.ndarray]) -> tuple[str, str]:
-    v1_dir = os.path.join(root_dir, "cartridge_v1")
-    os.makedirs(v1_dir, exist_ok=True)
-    save_safetensors_numpy(
-        {"style_vector": weights["vec_style_v1"]},
-        os.path.join(v1_dir, "style_vector.safetensors"),
-    )
-    with open(os.path.join(v1_dir, "manifest.json"), "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "name": "LittlePrince_v1",
-                "base_model": "Qwen/Qwen3-8B",
-                "layers": {"style": [1], "concept": [0]},
-            },
-            f,
-        )
-
-    v2_dir = os.path.join(root_dir, "cartridge_v2")
+def _populate_v2_cartridges(root_dir: str, weights: Dict[str, np.ndarray]) -> tuple[str, str]:
+    v2_dir = os.path.join(root_dir, "cartridge_v2_a")
     os.makedirs(v2_dir, exist_ok=True)
     save_sae_slice_safetensors(
         os.path.join(v2_dir, "style_sae_slice.safetensors"),
@@ -373,7 +354,7 @@ def _populate_v1_and_v2_cartridges(root_dir: str, weights: Dict[str, np.ndarray]
         json.dump(
             {
                 "version": "2.0",
-                "name": "LittlePrince_v2",
+                "name": "LittlePrince_v2_A",
                 "base_model": "Qwen/Qwen3-8B",
                 "style": {
                     "type": "sae_soft_clamp",
@@ -397,7 +378,48 @@ def _populate_v1_and_v2_cartridges(root_dir: str, weights: Dict[str, np.ndarray]
             f,
         )
 
-    return v1_dir, v2_dir
+    v2_b_dir = os.path.join(root_dir, "cartridge_v2_b")
+    os.makedirs(v2_b_dir, exist_ok=True)
+    save_sae_slice_safetensors(
+        os.path.join(v2_b_dir, "style_L1_sae_slice.safetensors"),
+        {
+            "W_enc_slice": weights["W_enc_slice"],
+            "W_dec_slice": weights["W_dec_slice"],
+            "b_enc_slice": weights["b_enc_slice"],
+            "theta_slice": weights["theta_slice"],
+            "target_levels": weights["target_levels"],
+            "feature_indices": weights["feature_indices"],
+        },
+    )
+    save_safetensors_numpy(
+        {"玫瑰": weights["vec_rose"]},
+        os.path.join(v2_b_dir, "keyword_patch.safetensors"),
+    )
+    with open(os.path.join(v2_b_dir, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "version": "2.1",
+                "name": "LittlePrince_v2_B",
+                "base_model": "Qwen/Qwen3-8B",
+                "style": {
+                    "type": "sae_soft_clamp",
+                    "layers": [1],
+                    "files": {"1": "style_L1_sae_slice.safetensors"},
+                    "clamp_mode": "group_b_threshold_band",
+                    "default_alpha": 1.0,
+                    "max_delta_ratio": 0.25,
+                },
+                "concept": {
+                    "mode": "lexical_match_only",
+                    "layer": 1,
+                    "file": "keyword_patch.safetensors",
+                    "default_coeff": 0.0,
+                },
+            },
+            f,
+        )
+
+    return v2_dir, v2_b_dir
 
 
 class TestInstructDetectionAndCacheResolution(unittest.TestCase):
@@ -493,12 +515,29 @@ class TestCartridgePlayerDualBackend(unittest.TestCase):
         self.max_tokens = 5
 
     def _run_player_suite_for_backend(self, backend_name: str, model, forward_hidden_fn):
-        self.assertIs(MLXCartridgePlayer, CartridgePlayer)
+        self.assertFalse(hasattr(play, "MLXCartridgePlayer"))
         tokenizer = ToyPlayerTokenizer(chat_template=CHAT_TEMPLATES["chatml"])
         backend = create_backend(backend_name)
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            v1_dir, v2_dir = _populate_v1_and_v2_cartridges(tmpdir, self.weights)
+            v2_dir, v2_b_dir = _populate_v2_cartridges(tmpdir, self.weights)
+
+            # Verify legacy v1 manifest is explicitly rejected with ValueError
+            v1_bad_dir = os.path.join(tmpdir, "legacy_v1_rejected")
+            os.makedirs(v1_bad_dir, exist_ok=True)
+            save_safetensors_numpy(
+                {"style_vector": self.weights["vec_style_v1"]},
+                os.path.join(v1_bad_dir, "style_vector.safetensors"),
+            )
+            with open(os.path.join(v1_bad_dir, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "name": "LittlePrince_v1",
+                        "base_model": "Qwen/Qwen3-8B",
+                        "layers": {"style": [1], "concept": [0]},
+                    },
+                    f,
+                )
 
             # Verify mocked `backend.load_model_and_tokenizer` path works cleanly without HF network
             with patch.object(
@@ -517,21 +556,24 @@ class TestCartridgePlayerDualBackend(unittest.TestCase):
 
             self.assertTrue(player.is_instruct)
 
-            # 1. Test v1 (`repe_vector`) hooks=False vs hooks=True
-            player.load_cartridge(v1_dir)
-            self.assertEqual(player.cartridge.style_type, "repe_vector")
-            self.assertAlmostEqual(player.style_coeff, 0.5)
+            with self.assertRaises(ValueError):
+                player.load_cartridge(v1_bad_dir)
+
+            # 1. Test v2.1 cartridge (`group_b_threshold_band`) hooks=False vs hooks=True
+            player.load_cartridge(v2_b_dir)
+            self.assertEqual(player.cartridge.version, "2.1")
+            self.assertEqual(player.cartridge.style_type, "sae_soft_clamp")
+            self.assertAlmostEqual(player.style_coeff, 1.0)
 
             prompt = "请告诉我星辰的秘密"
-            out_v1_base = player.generate(prompt, hooks=False)
-            out_v1_steered = player.generate(prompt, hooks=True)
-            self.assertEqual(out_v1_base, "CCCCC")
-            self.assertEqual(out_v1_steered, "PPPPP")
-            self.assertNotEqual(out_v1_base, out_v1_steered)
+            out_v21_base = player.generate(prompt, hooks=False)
+            out_v21_steered = player.generate(prompt, hooks=True)
+            self.assertEqual(out_v21_base, "CCCCC")
+            self.assertEqual(out_v21_steered, "PPPPP")
+            self.assertNotEqual(out_v21_base, out_v21_steered)
 
             # 2. Test v2.0 (`sae_soft_clamp` + `lexical_match_only` + `logic_prompt`)
             player.load_cartridge(v2_dir)
-            self.assertTrue(player.is_v2_cartridge())
             self.assertFalse(player.step_mode, "v2.0 must default to smooth full output")
             self.assertEqual(player.cartridge.style_type, "sae_soft_clamp")
             self.assertAlmostEqual(player.style_coeff, 1.0)
@@ -646,7 +688,7 @@ class TestCartridgePlayerDualBackend(unittest.TestCase):
             self.assertTrue(player.step_mode)
 
     @unittest.skipUnless(HAS_MLX, "MLX / mlx_lm not installed")
-    def test_mlx_player_v1_and_v2(self):
+    def test_mlx_player_v2(self):
         import mlx.core as mx
 
         model = _build_mlx_toy_qwen2(self.weights)
@@ -674,7 +716,7 @@ class TestCartridgePlayerDualBackend(unittest.TestCase):
         self._run_player_suite_for_backend("mlx", model, forward_hidden_mlx)
 
     @unittest.skipUnless(HAS_TORCH, "PyTorch / transformers not installed")
-    def test_torch_player_v1_and_v2(self):
+    def test_torch_player_v2(self):
         import torch
 
         model = _build_torch_toy_qwen2(self.weights)
@@ -697,18 +739,9 @@ class TestCartridgePlayerDualBackend(unittest.TestCase):
         self._run_player_suite_for_backend("torch", model, forward_hidden_torch)
 
 
-class TestPlayPtAndCompareEntrypoints(unittest.TestCase):
-    def test_play_pt_exports_and_defaults_to_torch(self):
-        self.assertIs(play_pt.CartridgePlayer, play.CartridgePlayer)
-        self.assertIs(play_pt.Colors, Colors)
-        self.assertIs(play_pt.find_model_from_cache, find_model_from_cache)
-        self.assertEqual(play_pt.DEFAULT_BACKEND, "torch")
-
-        parsed = play_pt.build_arg_parser().parse_args(["--cartridge", "dummy_cart"])
-        self.assertEqual(parsed.backend, "torch")
-
+class TestCompareEntrypoint(unittest.TestCase):
     @unittest.skipUnless(HAS_TORCH or HAS_MLX, "Requires either torch or mlx backend")
-    def test_compare_single_shot_base_vs_v1_vs_v2(self):
+    def test_compare_single_shot_base_vs_v2_a_vs_v2_b(self):
         weights = _make_orthogonal_toy_weights()
         backend_name = "mlx" if HAS_MLX else "torch"
         model = (
@@ -720,7 +753,7 @@ class TestPlayPtAndCompareEntrypoints(unittest.TestCase):
         backend = create_backend(backend_name)
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            v1_dir, v2_dir = _populate_v1_and_v2_cartridges(tmpdir, weights)
+            v2_a_dir, v2_b_dir = _populate_v2_cartridges(tmpdir, weights)
             prompts_file = os.path.join(tmpdir, "eval_prompts.txt")
             with open(prompts_file, "w", encoding="utf-8") as f:
                 f.write("第一条测试提示词\n第二条测试提示词\n")
@@ -740,8 +773,8 @@ class TestPlayPtAndCompareEntrypoints(unittest.TestCase):
                 single_res = compare.compare_single_prompt(
                     player=player,
                     prompt="星光下的旅人",
-                    cartridge_a=v1_dir,
-                    cartridge_b=v2_dir,
+                    cartridge_a=v2_a_dir,
+                    cartridge_b=v2_b_dir,
                     max_tokens=5,
                     verbose=True,
                 )
@@ -774,9 +807,9 @@ class TestPlayPtAndCompareEntrypoints(unittest.TestCase):
                             "--model_path",
                             "Qwen/Qwen3-8B",
                             "--cartridge",
-                            v1_dir,
+                            v2_a_dir,
                             "--cartridge_b",
-                            v2_dir,
+                            v2_b_dir,
                             "--once",
                             "单次对比提问",
                             "--prompts",

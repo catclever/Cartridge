@@ -27,6 +27,17 @@ from safetensors import safe_open
 from safetensors.numpy import load_file as load_safetensors_numpy
 from safetensors.numpy import save_file as save_safetensors_numpy
 
+try:
+    from pipeline.libs.hf_resolver import (
+        default_hf_cache_roots,
+        iter_hf_repo_snapshot_dirs,
+    )
+except ImportError:
+    from .hf_resolver import (  # type: ignore
+        default_hf_cache_roots,
+        iter_hf_repo_snapshot_dirs,
+    )
+
 logger = logging.getLogger("sae_loader")
 
 _TOPK_PATH_PATTERN = re.compile(r"(?:L0_|topk[_-]?|k=)(\d+)", re.IGNORECASE)
@@ -84,6 +95,49 @@ def _parse_optional_bool(val: Any) -> Optional[bool]:
         if s in ("false", "0", "no", "off"):
             return False
     return None
+
+
+def _infer_default_apply_b_dec(path_or_repo: str, resolved_file: str) -> Optional[bool]:
+    """
+    Infer default `apply_b_dec_to_input` when omitted by checkpoint or companion metadata.
+
+    Official `Qwen-Scope` checkpoints (`Qwen/SAE-Res-*` / `models--Qwen--SAE-Res-*`)
+    encode raw residual activations directly (`apply_b_dec_to_input=False`), whereas
+    generic/Gemma-style checkpoints without metadata keep `apply_b_dec_to_input=True`.
+    """
+    for candidate in (path_or_repo or "", resolved_file or ""):
+        norm = str(candidate).replace("\\", "/").lower()
+        if "qwen/sae-res-" in norm or "models--qwen--sae-res-" in norm:
+            return False
+    return None
+
+
+def _has_explicit_apply_b_dec(
+    raw_dict: Any,
+    companion_config: Optional[Dict[str, Any]],
+) -> bool:
+    """Return True if `raw_dict` (top-level or nested cfg) or `companion_config` specifies `apply_b_dec_to_input`."""
+    if isinstance(raw_dict, dict):
+        if (
+            "apply_b_dec_to_input" in raw_dict
+            and _parse_optional_bool(raw_dict["apply_b_dec_to_input"]) is not None
+        ):
+            return True
+        for cfg_key in ("cfg", "config", "hyperparameters"):
+            cfg_obj = raw_dict.get(cfg_key)
+            if (
+                isinstance(cfg_obj, dict)
+                and "apply_b_dec_to_input" in cfg_obj
+                and _parse_optional_bool(cfg_obj["apply_b_dec_to_input"]) is not None
+            ):
+                return True
+    if (
+        isinstance(companion_config, dict)
+        and "apply_b_dec_to_input" in companion_config
+        and _parse_optional_bool(companion_config["apply_b_dec_to_input"]) is not None
+    ):
+        return True
+    return False
 
 
 def _parse_optional_int(val: Any) -> Optional[int]:
@@ -218,31 +272,7 @@ def _load_safetensors_any_dtype(path: str) -> Dict[str, np.ndarray]:
     return {k: _to_float32_numpy(v) for k, v in raw_mx.items()}
 
 
-def _default_hf_cache_roots() -> List[str]:
-    roots: List[str] = []
-    for env_key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
-        val = os.environ.get(env_key)
-        if val:
-            roots.append(os.path.expanduser(val))
-    hf_home = os.environ.get("HF_HOME")
-    if hf_home:
-        roots.append(os.path.join(os.path.expanduser(hf_home), "hub"))
-    roots.extend(
-        [
-            "/Users/kael/Library/XDG/data/ai-models/HF/hub",
-            "/Users/kael/Library/XDG/data/ai-models/HF",
-            "/Users/kael/workbench/HF/hub",
-            os.path.expanduser("~/.cache/huggingface/hub"),
-        ]
-    )
-    deduped: List[str] = []
-    seen = set()
-    for r in roots:
-        abs_r = os.path.abspath(r)
-        if abs_r not in seen:
-            seen.add(abs_r)
-            deduped.append(abs_r)
-    return deduped
+_default_hf_cache_roots = default_hf_cache_roots
 
 
 def _resolve_sae_file(
@@ -301,39 +331,19 @@ def _resolve_sae_file(
 
     # Check local HuggingFace Hub cache directories before hitting huggingface_hub network/cache APIs
     if cache_dir is None:
-        repo_norm = path_or_repo.strip().rstrip("/\\")
-        repo_hf_dir = f"models--{repo_norm.replace('/', '--')}" if "/" in repo_norm else None
-        repo_leaf = repo_norm.split("/")[-1]
-        for root in _default_hf_cache_roots():
-            if not os.path.isdir(root):
-                continue
-            search_dirs: List[str] = []
-            if repo_hf_dir:
-                hf_repo_path = os.path.join(root, repo_hf_dir)
-                snaps_dir = os.path.join(hf_repo_path, "snapshots")
-                if os.path.isdir(snaps_dir):
-                    for snap in sorted(os.listdir(snaps_dir)):
-                        if not snap.startswith("."):
-                            snap_path = os.path.join(snaps_dir, snap)
-                            if os.path.isdir(snap_path):
-                                search_dirs.append(snap_path)
-            leaf_dir = os.path.join(root, repo_leaf)
-            if os.path.isdir(leaf_dir):
-                search_dirs.append(leaf_dir)
-
-            for sdir in search_dirs:
-                for rel in candidate_names:
-                    full = os.path.join(sdir, rel)
-                    if os.path.isfile(full):
-                        return full
-                if layer is not None:
-                    pat = re.compile(rf"(?:^|/|_|layer|\.)0*{layer}(?:\D|$)", re.IGNORECASE)
-                    for dirpath, _, filenames in os.walk(sdir):
-                        for fn in sorted(filenames):
-                            if fn.endswith((".pt", ".safetensors", ".npz")):
-                                rel_p = os.path.relpath(os.path.join(dirpath, fn), sdir)
-                                if pat.search(rel_p):
-                                    return os.path.join(dirpath, fn)
+        for sdir in iter_hf_repo_snapshot_dirs(path_or_repo):
+            for rel in candidate_names:
+                full = os.path.join(sdir, rel)
+                if os.path.isfile(full):
+                    return full
+            if layer is not None:
+                pat = re.compile(rf"(?:^|/|_|layer|\.)0*{layer}(?:\D|$)", re.IGNORECASE)
+                for dirpath, _, filenames in os.walk(sdir):
+                    for fn in sorted(filenames):
+                        if fn.endswith((".pt", ".safetensors", ".npz")):
+                            rel_p = os.path.relpath(os.path.join(dirpath, fn), sdir)
+                            if pat.search(rel_p):
+                                return os.path.join(dirpath, fn)
 
     # Treat as HuggingFace Hub repo_id
     from huggingface_hub import hf_hub_download, list_repo_files
@@ -720,13 +730,19 @@ class PretrainedSAE:
         else:
             raise ValueError(f"Unsupported SAE file extension '{ext}' for {resolved_file}")
 
+        inferred_apply_b_dec = apply_b_dec_to_input
+        if inferred_apply_b_dec is None and not _has_explicit_apply_b_dec(
+            raw_dict, companion_config
+        ):
+            inferred_apply_b_dec = _infer_default_apply_b_dec(path_or_repo, resolved_file)
+
         return cls.from_dict(
             raw_dict=raw_dict,
             sae_type=sae_type,
             top_k=inferred_k,
             d_model=d_model,
             default_topk_if_unspecified=is_pt,
-            apply_b_dec_to_input=apply_b_dec_to_input,
+            apply_b_dec_to_input=inferred_apply_b_dec,
             source_path=resolved_file,
             companion_config=companion_config,
         )

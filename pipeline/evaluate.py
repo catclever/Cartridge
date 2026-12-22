@@ -2,33 +2,25 @@
 Unified Dual-Backend (`auto | mlx | torch`) Three-Dimensional Quantitative Benchmark Pipeline
 & False Free Will v2 Amnesia Warmth Protocol (`pipeline/evaluate.py`).
 
-[BUG FIX & ARCHITECTURAL UPGRADE - Symmetric Dual-Backend Tri-Metric & Amnesia-Warmth Benchmark]
-1. Specific problems fixed:
-   - Legacy `pipeline/evaluate.py` was hardcoded to `mlx.core` / `mlx_lm`, directly referenced
-     `model.model.layers` (crashing on multimodal `Qwen3.5` hierarchies), ignored Instruct chat templates,
-     forced a single `--style_coeff 0.5` across all cartridges, only loaded legacy `v1` vectors, and
-     printed raw console text with zero quantitative metrics.
-   - Legacy `pipeline/evaluate_pt.py` duplicated PyTorch loading (`float16`), relied on unportable `.pt`
-     files, ran a single hardcoded prompt, and lacked Logic Soft Prompt support.
-2. Method / logic used to resolve:
+[ARCHITECTURAL NOTE - Symmetric Dual-Backend Tri-Metric & Amnesia-Warmth Benchmark]
+1. Core design:
    - Unified model/cartridge execution on top of `CartridgePlayer` and `pipeline.backends`
      (`--backend {auto,mlx,torch}`, `--precision {auto,bf16,fp16,8bit,4bit}`), seamlessly benchmarking
-     `Baseline` (hooks disabled), Cartridge `v1` (`repe_vector` + `global_vector`), Cartridge `v2.0`
-     (`sae_soft_clamp` + `lexical_match_only` + `logic_prompt`), and Cartridge `v2.1` (Mother-Furnace
-     & False Free Will v2 dynamic threshold sensitization `theta_t`).
+     `Baseline` (hooks disabled), Cartridge `v2.0` (`sae_soft_clamp` + `lexical_match_only` +
+     `logic_prompt`), and Cartridge `v2.1` (Mother-Furnace & False Free Will v2 dynamic threshold
+     sensitization `theta_t`).
    - Implements the Three Hard Quantitative Metrics (`compute_topic_leakage_rate`,
      `compute_4gram_repetition_rate`, `run_pairwise_blind_judge`), `compute_perplexity_gate`,
      `compute_sensitized_activation_stats`, and the 3-arm `evaluate_amnesia_warmth_protocol`
      (`baseline` vs `pure_c_t_v1` vs `dynamic_theta_v2`).
    - Exports structured JSON (`benchmark_report.json`) and GitHub-Flavored Markdown (`benchmark_report.md`).
-3. Caveats for subsequent development:
+2. Caveats for subsequent development:
    - Never add artificial duplicate-line truncation inside `evaluate.py`.
    - Never log or serialize resolved `CARTRIDGE_LLM_API_KEY` secrets into JSON/Markdown reports.
 """
 
 import argparse
 import asyncio
-import concurrent.futures
 from datetime import datetime, timezone
 import inspect
 import json
@@ -46,18 +38,24 @@ if not __package__:
     if _REPO_ROOT not in sys.path:
         sys.path.insert(0, _REPO_ROOT)
 
-from pipeline.backends import (
-    CartridgeBackend,
-    CartridgeRuntimeConfig,
-    LayerSaeSlice,
-    LegacyWaterLevelController,
-    get_special_token_ids,
-    load_cartridge_bundle,
-)
-from pipeline.backends.base import LEGAL_V2_1_CLAMP_MODES
 from pipeline.libs.config_loader import is_placeholder_secret, load_pipeline_config
-from pipeline.libs.llm_client import LLMClient
-from play import CartridgePlayer
+from pipeline.libs.llm_client import (
+    LLMClient,
+    call_chat_maybe_async,
+    parse_llm_json_dict,
+    run_coro_sync,
+)
+from pipeline.runtime.backend_abc import CartridgeBackend
+from pipeline.runtime.bundle_io import CartridgeRuntimeConfig, load_cartridge_bundle
+from pipeline.runtime.chat_window import (
+    find_assistant_header_index,
+    get_special_token_ids,
+    resolve_chat_role_token_ids,
+)
+from pipeline.runtime.concept_atlas_v2 import ConceptAtlasV2Router
+from pipeline.runtime.plasticity import LegacyWaterLevelController
+from pipeline.runtime.player import CartridgePlayer
+from pipeline.runtime.slices import LEGAL_V2_1_CLAMP_MODES, LayerSaeSlice
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("cartridge.evaluate")
@@ -192,17 +190,13 @@ Output strict JSON matching this exact schema:
 
 def load_benchmark_prompts(
     input_file: Optional[str] = None,
-    single_prompt: Optional[str] = None,
     max_prompts: Optional[int] = None,
 ) -> Tuple[List[str], str]:
     """
-    Load evaluation prompts from `--prompt`, `--input_file` (`.txt` or `.json`),
+    Load evaluation prompts from `--input_file` (`.txt` or `.json`),
     `pipeline/input/modern_transfer_30.txt` (if present), or `DEFAULT_MODERN_TRANSFER_PROMPTS`.
     """
-    if single_prompt and single_prompt.strip():
-        prompts = [single_prompt.strip()]
-        source = "cli:--prompt"
-    elif input_file:
+    if input_file:
         if not os.path.isfile(input_file):
             raise FileNotFoundError(f"Benchmark input file not found: {input_file}")
         prompts = _read_prompts_from_path(input_file)
@@ -645,33 +639,7 @@ def compute_4gram_repetition_rate(
 def _parse_judge_json(raw_text: str) -> Optional[Dict[str, Any]]:
     if not raw_text:
         return None
-    cleaned = raw_text.strip()
-    if cleaned.startswith("```"):
-        nl = cleaned.find("\n")
-        if nl != -1:
-            cleaned = cleaned[nl + 1 :]
-        if cleaned.endswith("```"):
-            cleaned = cleaned[:-3]
-        cleaned = cleaned.strip()
-
-    for candidate in (cleaned, _extract_outer_json_braces(cleaned)):
-        if not candidate:
-            continue
-        try:
-            obj = json.loads(candidate)
-            if isinstance(obj, dict):
-                return obj
-        except json.JSONDecodeError:
-            continue
-    return None
-
-
-def _extract_outer_json_braces(text: str) -> str:
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        return text[start : end + 1]
-    return ""
+    return parse_llm_json_dict(raw_text, default=None)
 
 
 def _clamp_score_1_to_10(val: Any, default: float = 5.0) -> float:
@@ -702,19 +670,15 @@ async def _call_llm_judge_single(
         candidate_a=cand_a or "(empty response)",
         candidate_b=cand_b or "(empty response)",
     )
-    messages = [
-        {"role": "system", "content": BLIND_PAIRWISE_JUDGE_SYSTEM_PROMPT},
-        {"role": "user", "content": user_msg},
-    ]
-
     async with sem:
         try:
-            maybe_coro = llm_client.chat(
-                messages=messages,
+            raw_reply = await call_chat_maybe_async(
+                llm_client,
+                BLIND_PAIRWISE_JUDGE_SYSTEM_PROMPT,
+                user_msg,
                 temperature=0.0,
                 json_mode=True,
             )
-            raw_reply = await maybe_coro if inspect.isawaitable(maybe_coro) else maybe_coro
         except Exception as e:
             logger.warning(f"Blind LLM judge call failed on prompt #{idx}: {e}")
             return None
@@ -895,13 +859,7 @@ def run_pairwise_blind_judge(
         opponent_name=opponent_name,
         max_concurrency=max_concurrency,
     )
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+    return run_coro_sync(coro)
 
 
 def _sequence_token_nll_np(
@@ -949,6 +907,345 @@ def _sequence_token_nll_np(
         return nll.detach().cpu().numpy().astype(np.float64)
 
 
+def _encode_no_special_ids(tokenizer: Any, text: str) -> List[int]:
+    try:
+        ids = tokenizer.encode(text, add_special_tokens=False)
+    except TypeError:
+        ids = tokenizer.encode(text)
+    if isinstance(ids, dict) and "input_ids" in ids:
+        ids = ids["input_ids"]
+    return [int(t) for t in ids]
+
+
+def _format_pre_assistant_wmt_prompt(tokenizer: Any, passage: str) -> str:
+    """Wrap a neutral WMT21 passage up to the exact Pre-Assistant header boundary."""
+    messages = [{"role": "user", "content": passage}]
+    if getattr(tokenizer, "chat_template", None) and hasattr(tokenizer, "apply_chat_template"):
+        try:
+            rendered = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+            if isinstance(rendered, str) and rendered:
+                return rendered
+        except TypeError:
+            try:
+                rendered = tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                if isinstance(rendered, str) and rendered:
+                    return rendered
+            except Exception:
+                pass
+        except Exception:
+            pass
+    return f"<|im_start|>user\n{passage}<|im_end|>\n<|im_start|>assistant\n"
+
+
+def compute_pre_assistant_perplexity_gate(
+    backend: CartridgeBackend,
+    model: Any,
+    tokenizer: Any,
+    texts: Sequence[str],
+    cartridge: CartridgeRuntimeConfig,
+    *,
+    style_coeff: Optional[float] = None,
+    slot2_coeff: Optional[float] = None,
+    slot3_coeff: Optional[float] = None,
+    max_ppl_ratio: float = 1.25,
+    force_active_check: bool = False,
+    sample_capsule_ids: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluate WMT21 / off-domain passages STRICTLY at the `<|im_start|>assistant\\n`
+    Pre-Assistant boundary (never mid-sentence raw splicing) for Slot 4 ConceptAtlas v2:
+
+      1. Dormant / natural-routing mode: runs `_probe_turn_local_gates` / `route_turn` on
+         each chat-wrapped passage to measure false triggers (`false_triggers`,
+         `false_trigger_rate`) and clean vs. steered continuation `ppl_ratio`.
+      2. Optional active-mounted check (`force_active_check=True`): forces a sample capsule
+         at the Pre-Assistant boundary (`target_split_idx`) and verifies co-spliced
+         continuation `ppl_ratio <= max_ppl_ratio`.
+    """
+    special_ids = get_special_token_ids(tokenizer)
+    role_ids = resolve_chat_role_token_ids(tokenizer)
+
+    attach_sig_params: Set[str] = set()
+    attach_has_var_kw = False
+    try:
+        sig = inspect.signature(backend.attach_cartridge)
+        attach_sig_params = set(sig.parameters.keys())
+        attach_has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        pass
+
+    clean_nll_sum = 0.0
+    dormant_steered_nll_sum = 0.0
+    valid_tokens = 0
+    num_passages = 0
+    false_triggers = 0
+
+    active_clean_nll_sum = 0.0
+    active_steered_nll_sum = 0.0
+    active_valid_tokens = 0
+    forced_ids_used: List[str] = []
+
+    atlas_cfg = getattr(cartridge, "concept_atlas", None)
+    if force_active_check and atlas_cfg is not None and atlas_cfg.num_capsules > 0:
+        if sample_capsule_ids:
+            forced_ids_used = [
+                str(cid)
+                for cid in sample_capsule_ids
+                if atlas_cfg.get_entry(str(cid)) is not None
+            ]
+        if not forced_ids_used:
+            forced_ids_used = [atlas_cfg.entries[0].capsule.capsule_id]
+
+    def _build_attach_kwargs(
+        prompt_str: str,
+        gb_route: Optional[Dict[str, Any]],
+        ca_route: Optional[Dict[str, Any]],
+        iso: Any,
+    ) -> Dict[str, Any]:
+        kw: Dict[str, Any] = {
+            "model": model,
+            "config": cartridge,
+            "tokenizer": tokenizer,
+            "prompt_text": prompt_str,
+            "style_coeff": style_coeff,
+        }
+        if slot2_coeff is not None and (attach_has_var_kw or "slot2_coeff" in attach_sig_params):
+            kw["slot2_coeff"] = slot2_coeff
+        if slot3_coeff is not None and (attach_has_var_kw or "slot3_coeff" in attach_sig_params):
+            kw["slot3_coeff"] = slot3_coeff
+        if attach_has_var_kw or "preprobed_gearbox" in attach_sig_params:
+            kw["preprobed_gearbox"] = gb_route
+        if attach_has_var_kw or "preprobed_concepts" in attach_sig_params:
+            kw["preprobed_concepts"] = ca_route
+        if attach_has_var_kw or "turn_probe_isolation" in attach_sig_params:
+            kw["turn_probe_isolation"] = iso
+        return kw
+
+    try:
+        for raw_text in texts:
+            passage = str(raw_text or "").strip()
+            if not passage:
+                continue
+
+            chat_prompt = _format_pre_assistant_wmt_prompt(tokenizer, passage)
+            prompt_ids = _encode_no_special_ids(tokenizer, chat_prompt)
+            cont_ids = _encode_no_special_ids(tokenizer, passage)
+            if len(prompt_ids) < 1 or len(cont_ids) < 2:
+                continue
+
+            cont_valid_mask = np.array(
+                [tid not in special_ids for tid in cont_ids],
+                dtype=bool,
+            )
+            n_valid = int(np.sum(cont_valid_mask))
+            if n_valid == 0:
+                continue
+
+            clean_seq = prompt_ids + cont_ids
+            clean_nll_full = _sequence_token_nll_np(backend, model, clean_seq)
+            clean_start = len(prompt_ids) - 1
+            clean_cont_nll = clean_nll_full[clean_start : clean_start + len(cont_ids)]
+            passage_clean_sum = float(np.sum(clean_cont_nll[cont_valid_mask]))
+            clean_nll_sum += passage_clean_sum
+            valid_tokens += n_valid
+            num_passages += 1
+
+            # --- Check 1: Dormant / Natural-Routing at Pre-Assistant Boundary ---
+            if hasattr(backend, "reset_concept_atlas_state"):
+                backend.reset_concept_atlas_state()
+
+            gb_route: Optional[Dict[str, Any]] = None
+            ca_route: Optional[Dict[str, Any]] = None
+            if hasattr(backend, "_probe_turn_local_gates"):
+                gb_route, ca_route = backend._probe_turn_local_gates(
+                    model,
+                    tokenizer,
+                    prompt_ids,
+                    cartridge,
+                    prompt_text=chat_prompt,
+                )
+            elif hasattr(backend, "probe_concept_atlas"):
+                ca_route = backend.probe_concept_atlas(
+                    model,
+                    tokenizer,
+                    prompt_ids,
+                    cartridge,
+                    prompt_text=chat_prompt,
+                )
+
+            if isinstance(ca_route, dict) and bool(ca_route.get("capsule_active")):
+                false_triggers += 1
+
+            steered_prompt_ids = backend.prepare_token_ids_with_prefixes(
+                prompt_ids,
+                cartridge,
+                tokenizer=tokenizer,
+                gearbox_route=gb_route,
+                concept_route=ca_route,
+            )
+            steered_seq = steered_prompt_ids + cont_ids
+            iso = (
+                backend.resolve_turn_probe_isolation_for_prompt(
+                    prompt_ids,
+                    cartridge,
+                    tokenizer=tokenizer,
+                    gearbox_route=gb_route,
+                    concept_route=ca_route,
+                )
+                if hasattr(backend, "resolve_turn_probe_isolation_for_prompt")
+                else None
+            )
+            try:
+                backend.attach_cartridge(
+                    **_build_attach_kwargs(chat_prompt, gb_route, ca_route, iso)
+                )
+                if hasattr(backend, "reset_turn"):
+                    backend.reset_turn(isolation=iso, token_ids=steered_prompt_ids)
+                steered_nll_full = _sequence_token_nll_np(backend, model, steered_seq)
+                st_start = len(steered_prompt_ids) - 1
+                steered_cont_nll = steered_nll_full[st_start : st_start + len(cont_ids)]
+                dormant_steered_nll_sum += float(np.sum(steered_cont_nll[cont_valid_mask]))
+            finally:
+                backend.remove_hooks(model)
+
+            # --- Check 2: Optional Forced Active-Mounted Pre-Assistant Co-Splice Check ---
+            if force_active_check and atlas_cfg is not None and forced_ids_used:
+                split_idx = find_assistant_header_index(prompt_ids, role_ids)
+                if split_idx is not None:
+                    forced_router = ConceptAtlasV2Router(atlas_cfg)
+                    forced_route = forced_router.route_turn(
+                        passage,
+                        hidden_window_by_layer={},
+                        tokenizer=tokenizer,
+                        target_split_idx=split_idx,
+                        chat_turn_detected=True,
+                        router_mode=getattr(cartridge, "concept_router_mode", None),
+                        one_hop_mode=getattr(cartridge, "concept_1hop_mode", None),
+                        active_persona=getattr(cartridge, "concept_persona", None),
+                        current_stage=getattr(cartridge, "concept_stage", None),
+                        max_active_capsules=getattr(cartridge, "concept_max_active", None),
+                        max_total_capsule_tokens=getattr(cartridge, "concept_max_tokens", None),
+                        force_capsule_ids=forced_ids_used,
+                        update_state=False,
+                    )
+                    active_prompt_ids = backend.prepare_token_ids_with_prefixes(
+                        prompt_ids,
+                        cartridge,
+                        tokenizer=tokenizer,
+                        gearbox_route=gb_route,
+                        concept_route=forced_route,
+                    )
+                    active_seq = active_prompt_ids + cont_ids
+                    iso_active = (
+                        backend.resolve_turn_probe_isolation_for_prompt(
+                            prompt_ids,
+                            cartridge,
+                            tokenizer=tokenizer,
+                            gearbox_route=gb_route,
+                            concept_route=forced_route,
+                        )
+                        if hasattr(backend, "resolve_turn_probe_isolation_for_prompt")
+                        else None
+                    )
+                    try:
+                        backend.attach_cartridge(
+                            **_build_attach_kwargs(chat_prompt, gb_route, forced_route, iso_active)
+                        )
+                        if hasattr(backend, "reset_turn"):
+                            backend.reset_turn(isolation=iso_active, token_ids=active_prompt_ids)
+                        act_nll_full = _sequence_token_nll_np(backend, model, active_seq)
+                        act_start = len(active_prompt_ids) - 1
+                        act_cont_nll = act_nll_full[act_start : act_start + len(cont_ids)]
+                        active_steered_nll_sum += float(np.sum(act_cont_nll[cont_valid_mask]))
+                        active_clean_nll_sum += passage_clean_sum
+                        active_valid_tokens += n_valid
+                    finally:
+                        backend.remove_hooks(model)
+    finally:
+        if hasattr(backend, "reset_concept_atlas_state"):
+            backend.reset_concept_atlas_state()
+
+    if valid_tokens == 0:
+        empty_res: Dict[str, Any] = {
+            "boundary": "pre_assistant_header",
+            "num_passages": 0,
+            "valid_tokens": 0,
+            "false_triggers": 0,
+            "false_trigger_rate": 0.0,
+            "clean_ppl": 1.0,
+            "steered_ppl": 1.0,
+            "ppl_ratio": 1.0,
+            "dormant_passed": True,
+            "max_ppl_ratio": float(max_ppl_ratio),
+            "active_mounted_check": None,
+            "passed_gate": True,
+        }
+        return empty_res
+
+    clean_ppl = float(math.exp(min(clean_nll_sum / float(valid_tokens), 50.0)))
+    steered_ppl = float(math.exp(min(dormant_steered_nll_sum / float(valid_tokens), 50.0)))
+    ppl_ratio = float(steered_ppl / max(clean_ppl, 1e-12))
+    false_trigger_rate = float(false_triggers / float(max(1, num_passages)))
+    dormant_passed = bool(ppl_ratio <= float(max_ppl_ratio))
+
+    active_check: Optional[Dict[str, Any]] = None
+    active_passed = True
+    if force_active_check:
+        if active_valid_tokens > 0:
+            act_clean_ppl = float(
+                math.exp(min(active_clean_nll_sum / float(active_valid_tokens), 50.0))
+            )
+            act_steered_ppl = float(
+                math.exp(min(active_steered_nll_sum / float(active_valid_tokens), 50.0))
+            )
+            act_ratio = float(act_steered_ppl / max(act_clean_ppl, 1e-12))
+            active_passed = bool(act_ratio <= float(max_ppl_ratio))
+            active_check = {
+                "forced_capsule_ids": list(forced_ids_used),
+                "clean_ppl": act_clean_ppl,
+                "steered_ppl": act_steered_ppl,
+                "ppl_ratio": act_ratio,
+                "valid_tokens": int(active_valid_tokens),
+                "passed_gate": active_passed,
+            }
+        else:
+            active_check = {
+                "forced_capsule_ids": list(forced_ids_used),
+                "clean_ppl": clean_ppl,
+                "steered_ppl": clean_ppl,
+                "ppl_ratio": 1.0,
+                "valid_tokens": 0,
+                "passed_gate": True,
+                "skipped_reason": "missing_assistant_header_or_empty_atlas",
+            }
+
+    return {
+        "boundary": "pre_assistant_header",
+        "num_passages": int(num_passages),
+        "valid_tokens": int(valid_tokens),
+        "false_triggers": int(false_triggers),
+        "false_trigger_rate": false_trigger_rate,
+        "clean_ppl": clean_ppl,
+        "steered_ppl": steered_ppl,
+        "ppl_ratio": ppl_ratio,
+        "dormant_passed": dormant_passed,
+        "max_ppl_ratio": float(max_ppl_ratio),
+        "active_mounted_check": active_check,
+        "passed_gate": bool(dormant_passed and active_passed),
+    }
+
+
 def compute_perplexity_gate(
     backend: CartridgeBackend,
     model: Any,
@@ -956,11 +1253,17 @@ def compute_perplexity_gate(
     texts: Sequence[str],
     cartridge: Optional[CartridgeRuntimeConfig] = None,
     style_coeff: Optional[float] = None,
+    slot2_coeff: Optional[float] = None,
+    slot3_coeff: Optional[float] = None,
     max_ppl_ratio: float = 1.25,
 ) -> Dict[str, Any]:
     """
     Compute clean vs. steered token-level Cross-Entropy / Perplexity across `texts`
     (masking positions `< 2` and `special_token_ids`) symmetrically on `MLXBackend` and `TorchBackend`.
+
+    For Cartridge v2.6 bundles carrying Slot 2 multi-topic cognition and/or Slot 3 ValueForest
+    + Token-0 `LeadAntiCapitulationSpec`, invokes `backend.reset_turn(isolation=None, token_ids=token_ids)`
+    so plain-passage WMT21 PPL runs strictly with `Token-0 OFF` and O(1) dormant short-circuit.
 
     Returns:
         `{"clean_ppl": float, "steered_ppl": float, "ppl_ratio": float, "passed_gate": bool, "valid_tokens": int}`
@@ -969,6 +1272,17 @@ def compute_perplexity_gate(
     clean_nll_sum = 0.0
     steered_nll_sum = 0.0
     valid_tokens = 0
+
+    attach_sig_params: Set[str] = set()
+    attach_has_var_kw = False
+    try:
+        sig = inspect.signature(backend.attach_cartridge)
+        attach_sig_params = set(sig.parameters.keys())
+        attach_has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        pass
 
     for text in texts:
         token_ids = list(tokenizer.encode(text))
@@ -989,13 +1303,22 @@ def compute_perplexity_gate(
 
         if cartridge is not None:
             try:
-                backend.attach_cartridge(
-                    model=model,
-                    config=cartridge,
-                    tokenizer=tokenizer,
-                    prompt_text=text,
-                    style_coeff=style_coeff,
-                )
+                attach_kwargs: Dict[str, Any] = {
+                    "model": model,
+                    "config": cartridge,
+                    "tokenizer": tokenizer,
+                    "prompt_text": text,
+                    "style_coeff": style_coeff,
+                }
+                if slot2_coeff is not None and (attach_has_var_kw or "slot2_coeff" in attach_sig_params):
+                    attach_kwargs["slot2_coeff"] = slot2_coeff
+                if slot3_coeff is not None and (attach_has_var_kw or "slot3_coeff" in attach_sig_params):
+                    attach_kwargs["slot3_coeff"] = slot3_coeff
+                if attach_has_var_kw or "turn_probe_isolation" in attach_sig_params:
+                    attach_kwargs["turn_probe_isolation"] = None
+                backend.attach_cartridge(**attach_kwargs)
+                if hasattr(backend, "reset_turn"):
+                    backend.reset_turn(isolation=None, token_ids=token_ids)
                 steered_nll = _sequence_token_nll_np(backend, model, token_ids)
                 steered_nll_sum += float(np.sum(steered_nll[valid_mask]))
             finally:
@@ -1016,13 +1339,32 @@ def compute_perplexity_gate(
     else:
         steered_ppl = float(math.exp(min(steered_nll_sum / float(valid_tokens), 50.0)))
     ppl_ratio = float(steered_ppl / max(clean_ppl, 1e-12))
-    return {
+    result: Dict[str, Any] = {
         "clean_ppl": clean_ppl,
         "steered_ppl": steered_ppl,
         "ppl_ratio": ppl_ratio,
         "passed_gate": bool(ppl_ratio <= float(max_ppl_ratio)),
         "valid_tokens": int(valid_tokens),
     }
+    if (
+        cartridge is not None
+        and getattr(cartridge, "concept_atlas", None) is not None
+        and bool(getattr(cartridge, "concept_atlas_enabled", True))
+    ):
+        pre_gate = compute_pre_assistant_perplexity_gate(
+            backend=backend,
+            model=model,
+            tokenizer=tokenizer,
+            texts=texts,
+            cartridge=cartridge,
+            style_coeff=style_coeff,
+            slot2_coeff=slot2_coeff,
+            slot3_coeff=slot3_coeff,
+            max_ppl_ratio=float(max_ppl_ratio),
+        )
+        result["pre_assistant_concept_gate"] = pre_gate
+        result["passed_gate"] = bool(result["passed_gate"] and pre_gate["passed_gate"])
+    return result
 
 
 def compute_sensitized_activation_stats(
@@ -1391,18 +1733,46 @@ def evaluate_amnesia_warmth_protocol(
         player.set_warmth(orig_s)
 
 
-def _is_v2_cartridge(cfg: CartridgeRuntimeConfig) -> bool:
+def _format_concept_atlas_arch_label(cfg: CartridgeRuntimeConfig) -> Optional[str]:
+    if cfg.concept_atlas is None:
+        return None
+    atlas = cfg.concept_atlas
+    eff_router = cfg.concept_router_mode or atlas.default_router_mode
+    eff_1hop = cfg.concept_1hop_mode or atlas.one_hop_policy.mode
+    fade_s = atlas.fade_schedule.fade_start_step
     return (
-        cfg.version.startswith("2")
-        or cfg.style_type == "sae_soft_clamp"
-        or bool(cfg.layer_slices)
-        or (cfg.clamp_mode in LEGAL_V2_1_CLAMP_MODES)
+        f"ConceptAtlas v2.4 ({atlas.num_capsules} capsules, "
+        f"router={eff_router}, 1hop={eff_1hop}, fade={fade_s})"
     )
 
 
 def _describe_architecture(cfg: Optional[CartridgeRuntimeConfig]) -> str:
     if cfg is None:
         return "Base Model (Unsteered)"
+    atlas_label = _format_concept_atlas_arch_label(cfg)
+    if cfg.slot2_cognition_bank is not None or cfg.slot3_attitude_bank is not None:
+        parts = [f"v{cfg.version}"]
+        if cfg.layer_slices:
+            parts.append("SAE Threshold-Band")
+        if cfg.slot2_cognition_bank is not None:
+            s2_ls = ",".join(str(l) for l in cfg.slot2_cognition_bank.layers)
+            parts.append(f"Slot2 MultiTopic(L{s2_ls})")
+        if cfg.slot3_attitude_bank is not None:
+            s3_ls = ",".join(str(l) for l in cfg.slot3_attitude_bank.steer_layers)
+            has_t0 = (
+                cfg.slot3_lead_anti_spec is not None
+                or cfg.slot3_attitude_bank.lead_anti_spec is not None
+            )
+            parts.append(f"Slot3 ValueForest(L{s3_ls}{'+T0' if has_t0 else ''})")
+        if isinstance(cfg.cohab_contract, dict) and cfg.cohab_contract.get("cohab_mode"):
+            parts.append(f"Cohab({cfg.cohab_contract['cohab_mode']})")
+        if atlas_label is not None:
+            parts.append(atlas_label)
+        elif cfg.faceted_concepts is not None:
+            parts.append("Faceted Concepts")
+        elif cfg.capsule_pack is not None:
+            parts.append("Concept Capsules")
+        return " + ".join(parts)
     if cfg.layer_slices or cfg.clamp_mode in LEGAL_V2_1_CLAMP_MODES:
         parts = ["v2.1", "SAE Threshold-Band"]
         if cfg.concept_mode == "sae_sensitized":
@@ -1411,21 +1781,18 @@ def _describe_architecture(cfg: Optional[CartridgeRuntimeConfig]) -> str:
             parts.append("SAE Concept")
         elif cfg.concept_mode == "lexical_match_only":
             parts.append("Lexical Concept")
+        if atlas_label is not None:
+            parts.append(atlas_label)
         if cfg.logic_prompt is not None:
             parts.append("KL Prefix")
         return " + ".join(parts)
-    if _is_v2_cartridge(cfg):
-        parts = ["v2.0", "SAE Slice"]
-        if cfg.concept_mode == "lexical_match_only":
-            parts.append("Lexical Concept")
-        if cfg.logic_prompt is not None:
-            parts.append("KL Prefix")
-        return " + ".join(parts)
-    parts = [f"v{cfg.version}", "RepE Vector"]
-    if cfg.concept_mode == "global_vector" and cfg.global_concept_vector is not None:
-        parts.append("Global Concept")
+    parts = [f"v{cfg.version}", "SAE Slice"]
+    if cfg.concept_mode == "lexical_match_only":
+        parts.append("Lexical Concept")
+    if atlas_label is not None:
+        parts.append(atlas_label)
     if cfg.logic_prompt is not None:
-        parts.append("CE Prefix")
+        parts.append("KL Prefix")
     return " + ".join(parts)
 
 
@@ -1547,6 +1914,28 @@ def format_markdown_report(report: Dict[str, Any], max_preview_samples: int = 3)
                 f"{pw['opponent_style_score']:.2f} / {pw['opponent_logic_score']:.2f} |"
             )
 
+    ppl_systems = [
+        s for s in order if s in systems and isinstance(systems[s].get("perplexity_gate"), dict)
+    ]
+    if ppl_systems:
+        lines.extend(
+            [
+                "",
+                "## Perplexity Gate",
+                "",
+                "| System | Clean PPL | Steered PPL | PPL Ratio | Valid Tokens | Gate |",
+                "| :--- | :---: | :---: | :---: | :---: | :---: |",
+            ]
+        )
+        for sys_name in ppl_systems:
+            pg = systems[sys_name]["perplexity_gate"]
+            safe_name = sys_name.replace("|", "\\|")
+            gate_badge = "PASS" if pg.get("passed_gate") else "FAIL"
+            lines.append(
+                f"| **{safe_name}** | {pg.get('clean_ppl', 0.0):.4f} | {pg.get('steered_ppl', 0.0):.4f} | "
+                f"{pg.get('ppl_ratio', 1.0):.4f} | {int(pg.get('valid_tokens', 0))} | {gate_badge} |"
+            )
+
     prompts_preview_count = min(
         max_preview_samples,
         len(systems[order[0]].get("responses", [])) if order and order[0] in systems else 0,
@@ -1573,13 +1962,17 @@ def run_evaluation(
     precision: str = "auto",
     prompts: Optional[Sequence[str]] = None,
     input_file: Optional[str] = None,
-    single_prompt: Optional[str] = None,
     max_prompts: Optional[int] = None,
     entity_lexicon: Optional[Union[str, Sequence[str]]] = None,
     content_name: Optional[str] = None,
     style_coeff: Optional[float] = None,
     concept_coeff: Optional[float] = None,
     logic_coeff: Optional[float] = None,
+    slot2_coeff: Optional[float] = None,
+    slot3_coeff: Optional[float] = None,
+    no_slot2: bool = False,
+    no_slot3: bool = False,
+    cohab_mode: Optional[str] = None,
     max_tokens: int = 256,
     temperature: float = 0.7,
     instruct_mode: Union[str, bool] = "auto",
@@ -1589,6 +1982,9 @@ def run_evaluation(
     config_path: str = "pipeline/config.yaml",
     report_json: Optional[str] = "benchmark_report.json",
     report_md: Optional[str] = "benchmark_report.md",
+    ppl_texts_file: Optional[str] = None,
+    ppl_texts: Optional[Sequence[str]] = None,
+    max_ppl_ratio: float = 1.25,
     model: Optional[Any] = None,
     tokenizer: Optional[Any] = None,
     quiet: bool = False,
@@ -1614,7 +2010,6 @@ def run_evaluation(
     else:
         eval_prompts, input_source = load_benchmark_prompts(
             input_file=input_file,
-            single_prompt=single_prompt,
             max_prompts=max_prompts,
         )
 
@@ -1627,6 +2022,14 @@ def run_evaluation(
         content_name=content_name,
     )
 
+    resolved_ppl_texts: Optional[List[str]] = None
+    if ppl_texts is not None:
+        resolved_ppl_texts = [str(t).strip() for t in ppl_texts if str(t).strip()]
+    elif ppl_texts_file:
+        if not os.path.isfile(ppl_texts_file):
+            raise FileNotFoundError(f"Perplexity gate texts file not found: {ppl_texts_file}")
+        resolved_ppl_texts = _read_prompts_from_path(ppl_texts_file)
+
     player = CartridgePlayer(
         model_path=model_path,
         cartridge=loaded_configs[0],
@@ -1636,6 +2039,11 @@ def run_evaluation(
         style_coeff=style_coeff,
         concept_coeff=concept_coeff,
         logic_coeff=logic_coeff,
+        slot2_coeff=slot2_coeff,
+        slot3_coeff=slot3_coeff,
+        no_slot2=no_slot2,
+        no_slot3=no_slot3,
+        cohab_mode=cohab_mode,
         max_tokens=max_tokens,
         temperature=temperature,
         auto_download=auto_download,
@@ -1673,10 +2081,35 @@ def run_evaluation(
                     "concept_coeff": float(player.concept_coeff),
                     "logic_coeff": float(player.logic_coeff),
                 }
+                if cfg.slot2_cognition_bank is not None:
+                    effective_coeffs_by_label[label]["slot2_coeff"] = float(player.slot2_coeff)
+                if cfg.slot3_attitude_bank is not None:
+                    effective_coeffs_by_label[label]["slot3_coeff"] = float(player.slot3_coeff)
                 steered_resp = player.generate(prompt_text, hooks=True, max_tokens=max_tokens)
                 raw_outputs[label].append(steered_resp)
     finally:
         player.remove_hooks()
+
+    ppl_gates_by_label: Dict[str, Dict[str, Any]] = {}
+    if resolved_ppl_texts:
+        for label, cfg in zip(cart_labels, loaded_configs):
+            ppl_cfg = cfg
+            if no_slot2 or no_slot3:
+                player.load_cartridge(cfg, use_cartridge_defaults=True)
+                built_cfg = player._build_effective_cartridge(None)
+                if built_cfg is not None:
+                    ppl_cfg = built_cfg
+            ppl_gates_by_label[label] = compute_perplexity_gate(
+                backend=player.backend,
+                model=player.model,
+                tokenizer=player.tokenizer,
+                texts=resolved_ppl_texts,
+                cartridge=ppl_cfg,
+                style_coeff=style_coeff,
+                slot2_coeff=slot2_coeff,
+                slot3_coeff=slot3_coeff,
+                max_ppl_ratio=float(max_ppl_ratio),
+            )
 
     # Compute deterministic hard metrics (Topic Leakage + 4-gram Repetition Collapse)
     system_order = ["Baseline"] + cart_labels
@@ -1716,7 +2149,7 @@ def run_evaluation(
         systems_report[label] = {
             "name": label,
             "cartridge_dir": cfg.cartridge_dir,
-            "role": "cartridge_v2" if _is_v2_cartridge(cfg) else "cartridge_v1",
+            "role": "cartridge_v2",
             "version": cfg.version,
             "architecture": _describe_architecture(cfg),
             "style_type": cfg.style_type,
@@ -1731,6 +2164,32 @@ def run_evaluation(
                 for p, r in zip(eval_prompts, raw_outputs[label])
             ],
         }
+        if label in ppl_gates_by_label:
+            systems_report[label]["perplexity_gate"] = ppl_gates_by_label[label]
+        if cfg.slot2_cognition_bank is not None:
+            systems_report[label]["slot2_cognition"] = {
+                "persona_id": cfg.slot2_cognition_bank.persona_id,
+                "layers": list(cfg.slot2_cognition_bank.layers),
+                "num_clusters": int(cfg.slot2_cognition_bank.num_clusters),
+                "router_mode": cfg.slot2_cognition_bank.router_mode,
+                "enabled": not bool(no_slot2) and bool(cfg.slot2_cognition_enabled),
+            }
+        if cfg.slot3_attitude_bank is not None:
+            eff_lead = (
+                cfg.slot3_lead_anti_spec
+                if cfg.slot3_lead_anti_spec is not None
+                else cfg.slot3_attitude_bank.lead_anti_spec
+            )
+            systems_report[label]["slot3_attitude"] = {
+                "persona_id": cfg.slot3_attitude_bank.persona_id,
+                "probe_layers": list(cfg.slot3_attitude_bank.probe_layers),
+                "steer_layers": list(cfg.slot3_attitude_bank.steer_layers),
+                "num_clusters": int(cfg.slot3_attitude_bank.num_clusters),
+                "has_lead_anti": eff_lead is not None,
+                "enabled": not bool(no_slot3) and bool(cfg.slot3_attitude_enabled),
+            }
+        if isinstance(cfg.cohab_contract, dict):
+            systems_report[label]["cohab_contract"] = dict(cfg.cohab_contract)
 
     # Optional Metric 3: Position-Debiased Pairwise Blind LLM Judge
     active_judge_client = None
@@ -1765,21 +2224,8 @@ def run_evaluation(
 
         # (b) Head-to-head Cartridge comparisons when >= 2 cartridges are provided
         if len(cart_labels) >= 2:
-            v2_indices = [i for i, cfg in enumerate(loaded_configs) if _is_v2_cartridge(cfg)]
-            v1_indices = [i for i, cfg in enumerate(loaded_configs) if not _is_v2_cartridge(cfg)]
-
-            paired_HeadToHead: List[Tuple[int, int]] = []
-            if v2_indices and v1_indices:
-                for i_v2 in v2_indices:
-                    for i_v1 in v1_indices:
-                        paired_HeadToHead.append((i_v2, i_v1))
-            else:
-                # Same-generation multi-cartridge comparison: compare later cartridges vs first cartridge
-                for idx_other in range(1, len(cart_labels)):
-                    paired_HeadToHead.append((idx_other, 0))
-
-            for c_idx, o_idx in paired_HeadToHead:
-                c_label, o_label = cart_labels[c_idx], cart_labels[o_idx]
+            for idx_other in range(1, len(cart_labels)):
+                c_label, o_label = cart_labels[idx_other], cart_labels[0]
                 if not quiet:
                     logger.info(f"Running Blind Pairwise Judge: '{c_label}' vs '{o_label}'...")
                 h2h = run_pairwise_blind_judge(
@@ -1810,6 +2256,9 @@ def run_evaluation(
         "systems": systems_report,
         "pairwise_judge": pairwise_results,
     }
+    if resolved_ppl_texts:
+        report["meta"]["ppl_texts_file"] = ppl_texts_file or "in_memory_ppl_texts"
+        report["meta"]["max_ppl_ratio"] = float(max_ppl_ratio)
 
     md_text = format_markdown_report(report)
     report["markdown_summary"] = md_text
@@ -1867,26 +2316,14 @@ def build_arg_parser(default_backend: str = "auto") -> argparse.ArgumentParser:
         "--cartridges",
         type=str,
         nargs="+",
-        default=None,
+        required=True,
         help="One or more Cartridge directories to benchmark against Baseline",
-    )
-    parser.add_argument(
-        "--cartridge_dir",
-        type=str,
-        default=None,
-        help="Legacy single-cartridge alias for --cartridges",
     )
     parser.add_argument(
         "--input_file",
         type=str,
         default=None,
         help="Optional prompt file (.txt or .json); defaults to pipeline/input/modern_transfer_30.txt",
-    )
-    parser.add_argument(
-        "--prompt",
-        type=str,
-        default=None,
-        help="Optional single prompt override (legacy compatibility)",
     )
     parser.add_argument(
         "--max_prompts",
@@ -1913,12 +2350,6 @@ def build_arg_parser(default_backend: str = "auto") -> argparse.ArgumentParser:
         help="Optional Style coeff override; if omitted, uses each cartridge's native manifest default",
     )
     parser.add_argument(
-        "--coeff",
-        type=float,
-        default=None,
-        help="Legacy alias for --style_coeff",
-    )
-    parser.add_argument(
         "--concept_coeff",
         type=float,
         default=None,
@@ -1929,6 +2360,35 @@ def build_arg_parser(default_backend: str = "auto") -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Optional Logic coeff override; if omitted, uses each cartridge's native manifest default",
+    )
+    parser.add_argument(
+        "--slot2_coeff",
+        type=float,
+        default=None,
+        help="Optional Slot 2 multi-topic cognition coeff override",
+    )
+    parser.add_argument(
+        "--slot3_coeff",
+        type=float,
+        default=None,
+        help="Optional Slot 3 ValueForest attitude coeff override",
+    )
+    parser.add_argument(
+        "--no_slot2",
+        action="store_true",
+        help="Disable Slot 2 multi-topic cognition during evaluation",
+    )
+    parser.add_argument(
+        "--no_slot3",
+        action="store_true",
+        help="Disable Slot 3 ValueForest attitude during evaluation",
+    )
+    parser.add_argument(
+        "--cohab_mode",
+        type=str,
+        choices=["mode_a", "mode_b"],
+        default=None,
+        help="Optional Slot 2 x Slot 3 cohabitation mode override ('mode_a' | 'mode_b')",
     )
     parser.add_argument(
         "--max_tokens",
@@ -1978,6 +2438,18 @@ def build_arg_parser(default_backend: str = "auto") -> argparse.ArgumentParser:
         help="Output path for Markdown comparison table (default: 'benchmark_report.md')",
     )
     parser.add_argument(
+        "--ppl_texts_file",
+        type=str,
+        default=None,
+        help="Optional .txt or .json file of passages for Perplexity Gate evaluation",
+    )
+    parser.add_argument(
+        "--max_ppl_ratio",
+        type=float,
+        default=1.25,
+        help="Maximum steered/clean perplexity ratio allowed by Perplexity Gate (default: 1.25)",
+    )
+    parser.add_argument(
         "--quiet",
         action="store_true",
         help="Suppress verbose per-prompt progress logs",
@@ -1992,29 +2464,23 @@ def main(
     parser = build_arg_parser(default_backend=default_backend)
     args = parser.parse_args(argv)
 
-    cart_dirs: List[str] = []
-    if args.cartridges:
-        cart_dirs.extend(args.cartridges)
-    if args.cartridge_dir and args.cartridge_dir not in cart_dirs:
-        cart_dirs.append(args.cartridge_dir)
-    if not cart_dirs:
-        parser.error("At least one cartridge directory is required via --cartridges.")
-
-    eff_style_coeff = args.style_coeff if args.style_coeff is not None else args.coeff
-
     return run_evaluation(
-        cartridges=cart_dirs,
+        cartridges=args.cartridges,
         model_path=args.model_path,
         backend_name=args.backend,
         precision=args.precision,
         input_file=args.input_file,
-        single_prompt=args.prompt,
         max_prompts=args.max_prompts,
         entity_lexicon=args.entity_lexicon,
         content_name=args.content_name,
-        style_coeff=eff_style_coeff,
+        style_coeff=args.style_coeff,
         concept_coeff=args.concept_coeff,
         logic_coeff=args.logic_coeff,
+        slot2_coeff=args.slot2_coeff,
+        slot3_coeff=args.slot3_coeff,
+        no_slot2=args.no_slot2,
+        no_slot3=args.no_slot3,
+        cohab_mode=args.cohab_mode,
         max_tokens=args.max_tokens,
         temperature=args.temperature,
         instruct_mode=args.instruct,
@@ -2023,6 +2489,8 @@ def main(
         config_path=args.config_path,
         report_json=args.report_json,
         report_md=args.report_md,
+        ppl_texts_file=args.ppl_texts_file,
+        max_ppl_ratio=args.max_ppl_ratio,
         quiet=args.quiet,
     )
 

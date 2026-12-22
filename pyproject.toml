@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lsa-cartridge"
-version = "2.0.0"
-description = "LSA-Cartridge v2: Symmetric Apple MLX & PyTorch/CUDA Dual-Backend Latent Space Cartridge Framework"
+version = "2.6.0"
+description = "LSA-Cartridge v2.6: Two-Engine Chassis x Four-Slot Apple MLX & PyTorch/CUDA Dual-Backend Cartridge Framework"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -18,6 +18,12 @@ dependencies = [
     "huggingface-hub",
 ]
 
+[project.scripts]
+cartridge-forge = "pipeline.forge:main"
+cartridge-play = "play:main"
+cartridge-eval = "pipeline.evaluate:main"
+cartridge-compare = "compare:main"
+
 [project.optional-dependencies]
 mlx = [
     "mlx",
@@ -28,6 +34,9 @@ cuda = [
     "accelerate",
     "bitsandbytes",
 ]
+
+[tool.setuptools]
+py-modules = ["play", "compare"]
 
 [tool.setuptools.packages.find]
 where = ["."]

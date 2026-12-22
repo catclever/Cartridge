@@ -21,12 +21,13 @@ Covers:
        monotonic KV cache length, zero NaN even in `fp16` and with `torch.bool` masks.
      - `gate_g == 0.0` bit-identical passthrough (`max_abs_diff == 0.0`).
      - Coexistence with 4-slot `LayerSaeSlice` + `logic_prompt` + Slot 5 `SynapticBridgeItem`
-       (zero hook collision, zero bridge contamination from `p_soft`, Alidade suppression).
+       (zero hook collision, zero bridge contamination from `p_soft`).
   6. Conditional `MLXBackend` vs `TorchBackend` vs NumPy `< 1e-5` parity test with real MLX
      `self_attn` + `offset` KVCache (skipped cleanly if Metal is unavailable in sandbox).
   7. `play.py` CLI parser, `CartridgePlayer` API, and `/gearbox` REPL commands.
 """
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -47,18 +48,30 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from pipeline.backends import (  # noqa: E402
+    CANONICAL_CLUTCH_OBJECTIVE,
     CANONICAL_GEARBOX_CLUTCH_NAME,
+    DELTA_CLUTCH_OBJECTIVE,
+    DIALOGUE_1P_CLUTCH_OBJECTIVE,
+    DIRECT_2P_CLUTCH_OBJECTIVE,
+    EMBODIED_CLUTCH_OBJECTIVE,
     GEARBOX_CLUTCH_FORMAT_ID,
     GEARBOX_FORMAT_IDS,
+    GEARBOX_PERSON_PRESETS,
     GEARBOX_STAGE1_FORMAT_ID,
-    AlidadeDialSlice,
+    LEGAL_CLUTCH_OBJECTIVES,
+    NARRATOR_3P_CLUTCH_OBJECTIVE,
     CartridgeRuntimeConfig,
+    GearboxDialSlice,
     GearboxFadeSchedule,
     GearboxGearEntry,
     GearboxRuntimeConfig,
     GearboxTrackConfig,
     LayerSaeSlice,
     SynapticBridgeItem,
+    TurnProbeIsolationSpec,
+    build_turn_probe_isolation_for_routes,
+    compose_cartridges,
+    compute_latest_user_probe_isolation,
     create_backend,
     detect_turn_language,
     export_composed_cartridge,
@@ -69,7 +82,15 @@ from pipeline.backends import (  # noqa: E402
     resolve_chat_role_token_ids,
     save_gearbox_v2_safetensors,
 )
-from play import CartridgePlayer, build_arg_parser  # noqa: E402
+from pipeline.libs.config_loader import load_pipeline_config  # noqa: E402
+from pipeline.miners.attitude.schema import AttitudeSceneReplyPack  # noqa: E402
+from pipeline.runtime.gearbox import _resolve_gearbox_safetensors_path  # noqa: E402
+import play as play_cli  # noqa: E402
+from play import (  # noqa: E402
+    CartridgePlayer,
+    _resolve_chassis_gearbox_preset_path,
+    build_arg_parser,
+)
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
 
@@ -584,7 +605,7 @@ def _make_synthetic_gearbox(
         w_enc_tech[0, 1] = 1.0
         w_enc_tech[1, 4] = 1.0
         b_dec = rng.normal(0.0, 0.05, size=(d_model,)).astype(np.float32) if apply_b_dec_dial else None
-        sp = AlidadeDialSlice(
+        sp = GearboxDialSlice(
             layer=dial_layer,
             factor_name="A",
             feature_indices=np.array([10 + l_idx * 10, 11 + l_idx * 10], dtype=np.int64),
@@ -595,7 +616,7 @@ def _make_synthetic_gearbox(
             apply_b_dec_to_input=apply_b_dec_dial,
             b_dec=b_dec,
         )
-        st = AlidadeDialSlice(
+        st = GearboxDialSlice(
             layer=dial_layer,
             factor_name="B",
             feature_indices=np.array([100 + l_idx * 10, 101 + l_idx * 10], dtype=np.int64),
@@ -681,7 +702,7 @@ class TestGearboxValidationAndSerialization(unittest.TestCase):
         # 3. Disjoint dial indices enforced
         cfg = _make_synthetic_gearbox()
         tr_en = cfg.tracks["en"]
-        bad_tech = AlidadeDialSlice(
+        bad_tech = GearboxDialSlice(
             layer=0,
             factor_name="B",
             feature_indices=np.array([int(tr_en.slice_prose_intent.feature_indices[0]), 999], dtype=np.int64),
@@ -704,7 +725,7 @@ class TestGearboxValidationAndSerialization(unittest.TestCase):
         # 4. apply_b_dec_to_input branching False vs True
         x = np.ones((2, 16), dtype=np.float32) * 0.5
         b_dec = np.full((16,), 0.2, dtype=np.float32)
-        sl_f = AlidadeDialSlice(
+        sl_f = GearboxDialSlice(
             layer=0,
             factor_name="A",
             feature_indices=np.array([1, 2], dtype=np.int64),
@@ -715,7 +736,7 @@ class TestGearboxValidationAndSerialization(unittest.TestCase):
             apply_b_dec_to_input=False,
             b_dec=b_dec,
         )
-        sl_t = AlidadeDialSlice(
+        sl_t = GearboxDialSlice(
             layer=0,
             factor_name="A",
             feature_indices=np.array([1, 2], dtype=np.int64),
@@ -883,6 +904,227 @@ class TestGearboxValidationAndSerialization(unittest.TestCase):
         role_no_asst = {"turn_start_ids": {tok.im_start_id}, "assistant_ids": set()}
         self.assertEqual(find_assistant_header_index(ids, role_no_asst), split_idx)
         self.assertIsNone(find_assistant_header_index([1, 20, 20], role_ids))
+
+    def test_real_delta_chassis_asset_null_fade_and_clutch_objective_roundtrip(self):
+        delta_st_path = os.path.join(_REPO_ROOT, "chassis", "qwen3_8b_gearbox_v2_delta.safetensors")
+        self.assertTrue(os.path.isfile(delta_st_path))
+
+        # 1. Real load of chassis/qwen3_8b_gearbox_v2_delta.safetensors preserves fade_start_step=None
+        gb_delta = load_gearbox_v2_safetensors(delta_st_path)
+        self.assertIsNone(gb_delta.fade_schedule.fade_start_step)
+        self.assertEqual(gb_delta.clutch_objective, DELTA_CLUTCH_OBJECTIVE)
+        self.assertEqual(gb_delta.clutch_objective, "pure_format_delta")
+        self.assertEqual(gb_delta.langs, ["en", "fr", "ja", "zh"])
+        self.assertEqual(gb_delta.d_model, 4096)
+        for lang in ("en", "fr", "ja", "zh"):
+            self.assertEqual(gb_delta.resolve_gear(lang).k_soft, 16)
+
+        # 2. Directory auto-resolution prefers qwen3_8b_gearbox_v2_delta.safetensors over v2
+        chassis_dir = os.path.join(_REPO_ROOT, "chassis")
+        resolved_dir_asset = _resolve_gearbox_safetensors_path(chassis_dir)
+        self.assertEqual(os.path.basename(resolved_dir_asset), "qwen3_8b_gearbox_v2_delta.safetensors")
+
+        # 3. Embedded metadata fallback WITHOUT _config.json also preserves fade_start_step=None & pure_format_delta
+        with tempfile.TemporaryDirectory() as tmpdir:
+            copied_delta = os.path.join(tmpdir, "copied_alias.safetensors")
+            shutil.copyfile(delta_st_path, copied_delta)
+            gb_meta_only = load_gearbox_v2_safetensors(copied_delta)
+            self.assertIsNone(gb_meta_only.fade_schedule.fade_start_step)
+            self.assertEqual(gb_meta_only.clutch_objective, DELTA_CLUTCH_OBJECTIVE)
+            self.assertEqual(gb_meta_only.d_model, 4096)
+
+            # 4. Synthetic round-trip save/load preserves explicit fade_start_step=None & clutch_objective
+            syn_delta = _make_synthetic_gearbox(
+                langs=("en", "zh"),
+                fade_start_step=None,
+            )
+            syn_delta_custom = GearboxRuntimeConfig(
+                gearbox_id="custom_unhinted_id",
+                format_id=GEARBOX_CLUTCH_FORMAT_ID,
+                model_repo="Qwen/Qwen3-8B",
+                tracks=syn_delta.tracks,
+                fade_schedule=GearboxFadeSchedule(fade_start_step=None),
+                require_chat_turn=True,
+                clutch_objective=DELTA_CLUTCH_OBJECTIVE,
+            )
+            st_out, cfg_out = save_gearbox_v2_safetensors(
+                os.path.join(tmpdir, "unhinted_name.safetensors"), syn_delta_custom
+            )
+            with open(cfg_out, "r", encoding="utf-8") as f:
+                saved_json = json.load(f)
+            self.assertIsNone(saved_json["fade_schedule"]["fade_start_step"])
+            self.assertEqual(saved_json["clutch_objective"], DELTA_CLUTCH_OBJECTIVE)
+
+            reloaded_json = load_gearbox_v2_safetensors(st_out)
+            self.assertIsNone(reloaded_json.fade_schedule.fade_start_step)
+            self.assertEqual(reloaded_json.clutch_objective, DELTA_CLUTCH_OBJECTIVE)
+
+            os.remove(cfg_out)
+            reloaded_meta = load_gearbox_v2_safetensors(st_out)
+            self.assertIsNone(reloaded_meta.fade_schedule.fade_start_step)
+            self.assertEqual(reloaded_meta.clutch_objective, DELTA_CLUTCH_OBJECTIVE)
+
+            # 5. Legacy gearbox without "delta" defaults to content_anchored_kl, and invalid objective raises
+            gb_legacy_loaded = load_gearbox_v2_safetensors(
+                os.path.join(chassis_dir, "qwen3_8b_gearbox_v2.safetensors")
+            )
+            self.assertEqual(gb_legacy_loaded.clutch_objective, CANONICAL_CLUTCH_OBJECTIVE)
+            self.assertEqual(gb_legacy_loaded.fade_schedule.fade_start_step, 64)
+
+            with self.assertRaises(ValueError):
+                GearboxRuntimeConfig(
+                    gearbox_id="bad_obj",
+                    tracks=syn_delta.tracks,
+                    clutch_objective="unsupported_objective",
+                )
+
+    def test_turn_probe_isolation_spec_and_co_splice_guardrails(self):
+        # 1. Validation & to_dict/from_dict round-trip
+        spec = TurnProbeIsolationSpec(
+            user_probe_span=(2, 10),
+            splice_span=(12, 52),
+            expected_prefill_tokens=55,
+            gearbox_tokens=16,
+            capsule_tokens=24,
+            forbid_pre_user_soft_tokens=True,
+        )
+        d = spec.to_dict()
+        self.assertEqual(TurnProbeIsolationSpec.from_dict(d), spec)
+        self.assertEqual(spec.co_splice_order, ("gearbox_p_prose_optional", "concept_v2_capsules"))
+
+        with self.assertRaises(ValueError):
+            TurnProbeIsolationSpec(user_probe_span=(2, 5), splice_span=(5, 5), expected_prefill_tokens=5, gearbox_tokens=-1)
+        with self.assertRaises(ValueError):
+            TurnProbeIsolationSpec(user_probe_span=(2, 5), splice_span=(5, 5), expected_prefill_tokens=5, capsule_tokens=-1)
+        with self.assertRaises(ValueError):
+            TurnProbeIsolationSpec(user_probe_span=(5, 2), splice_span=(5, 5), expected_prefill_tokens=5)
+        with self.assertRaises(ValueError):
+            TurnProbeIsolationSpec(user_probe_span=(2, 8), splice_span=(6, 10), expected_prefill_tokens=12)
+        with self.assertRaises(ValueError):
+            TurnProbeIsolationSpec(user_probe_span=(2, 5), splice_span=(5, 12), expected_prefill_tokens=10)
+
+        tok = ToyMultilingualChatTokenizer()
+        role_ids = resolve_chat_role_token_ids(tok)
+
+        # 2. Multi-turn chat isolation: excludes history, <|im_start|>user\n, and <|im_end|>
+        msgs = [
+            {"role": "user", "content": "Prior tech turn TTTT"},
+            {"role": "assistant", "content": "Prior reply AAAA"},
+            {"role": "user", "content": "Latest prose turn"},
+        ]
+        chat_str = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        raw_ids = tok.encode(chat_str, add_special_tokens=False)
+        split_idx = find_assistant_header_index(raw_ids, role_ids)
+        self.assertIsNotNone(split_idx)
+
+        gb_route = {"clutch_active": True, "k_soft": 16, "target_split_idx": split_idx}
+        cap_route = {
+            "capsule_active": True,
+            "k_cap": 24,
+            "capsule_token_ids": [120] * 24,
+            "target_split_idx": split_idx,
+        }
+        iso_joint = build_turn_probe_isolation_for_routes(
+            raw_ids,
+            role_ids,
+            gearbox_route=gb_route,
+            concept_route=cap_route,
+            forbid_pre_user_soft_tokens=True,
+        )
+        u0, u1 = iso_joint.user_probe_span
+        s0, s1 = iso_joint.splice_span
+        self.assertEqual((s0, s1), (split_idx, split_idx + 40))
+        self.assertEqual(iso_joint.gearbox_tokens, 16)
+        self.assertEqual(iso_joint.capsule_tokens, 24)
+        self.assertEqual(iso_joint.expected_prefill_tokens, len(raw_ids) + 40)
+        self.assertTrue(iso_joint.forbid_pre_user_soft_tokens)
+        latest_decoded = tok.decode(raw_ids[u0:u1], skip_special_tokens=False)
+        self.assertIn("Latest prose turn", latest_decoded)
+        self.assertNotIn("Prior tech turn", latest_decoded)
+        self.assertNotIn("Prior reply", latest_decoded)
+        self.assertNotIn("<|im_start|>", latest_decoded)
+        self.assertNotIn("<|im_end|>", latest_decoded)
+
+        # 3. Single-turn attention sink skip [0, 1] & raw non-chat fallback
+        single_str = tok.apply_chat_template(
+            [{"role": "user", "content": "Hello world"}], tokenize=False, add_generation_prompt=True
+        )
+        single_ids = tok.encode(single_str, add_special_tokens=False)
+        single_split = find_assistant_header_index(single_ids, role_ids)
+        iso_single = compute_latest_user_probe_isolation(
+            single_ids,
+            role_ids,
+            split_idx=single_split,
+            skip_prefix_positions=2,
+        )
+        self.assertGreaterEqual(iso_single.user_probe_span[0], 2)
+        self.assertLessEqual(iso_single.user_probe_span[1], single_split)
+        self.assertNotIn("<|im_end|>", tok.decode(single_ids[iso_single.user_probe_span[0] : iso_single.user_probe_span[1]], skip_special_tokens=False))
+
+        raw_non_chat = [1, 100, 101, 102, 103, 104]
+        iso_raw = compute_latest_user_probe_isolation(
+            raw_non_chat,
+            role_ids,
+            split_idx=None,
+            skip_prefix_positions=2,
+        )
+        self.assertEqual(iso_raw.user_probe_span, (2, 6))
+        self.assertEqual(iso_raw.splice_span, (6, 6))
+        self.assertEqual(iso_raw.expected_prefill_tokens, 6)
+
+        # 4. Pre-user logic_prompt guardrails + legacy shift + compose_cartridges OR preservation
+        with self.assertRaises(ValueError):
+            build_turn_probe_isolation_for_routes(
+                raw_ids,
+                role_ids,
+                gearbox_route=gb_route,
+                num_pre_user_soft_tokens=3,
+                forbid_pre_user_soft_tokens=True,
+            )
+
+        iso_legacy = build_turn_probe_isolation_for_routes(
+            raw_ids,
+            role_ids,
+            gearbox_route=gb_route,
+            concept_route=cap_route,
+            num_pre_user_soft_tokens=3,
+            forbid_pre_user_soft_tokens=False,
+        )
+        self.assertEqual(iso_legacy.user_probe_span, (u0 + 3, u1 + 3))
+        self.assertEqual(iso_legacy.splice_span, (s0 + 3, s1 + 3))
+        self.assertEqual(iso_legacy.expected_prefill_tokens, iso_joint.expected_prefill_tokens + 3)
+
+        base_rt = CartridgeRuntimeConfig(name="Base", version="2.3", forbid_pre_user_soft_tokens=False)
+        strict_donor = CartridgeRuntimeConfig(name="Strict", version="2.3", forbid_pre_user_soft_tokens=True)
+        composed_strict = compose_cartridges(base_rt, style_from=strict_donor)
+        self.assertTrue(composed_strict.forbid_pre_user_soft_tokens)
+        self.assertTrue(composed_strict.manifest.get("forbid_pre_user_soft_tokens"))
+
+        backend_abc_host = create_backend("torch" if HAS_TORCH else "mlx")
+        logic_arr = np.ones((3, 16), dtype=np.float32)
+        rt_forbid = CartridgeRuntimeConfig(
+            logic_prompt=logic_arr,
+            logic_coeff=1.0,
+            forbid_pre_user_soft_tokens=True,
+        )
+        with self.assertRaises(ValueError):
+            backend_abc_host.prepare_token_ids_with_prefixes(raw_ids, rt_forbid, tokenizer=tok)
+        with self.assertRaises(ValueError):
+            backend_abc_host.compute_turn_probe_isolation(raw_ids, rt_forbid, tokenizer=tok)
+
+        rt_allow = CartridgeRuntimeConfig(
+            logic_prompt=logic_arr,
+            logic_coeff=1.0,
+            forbid_pre_user_soft_tokens=False,
+        )
+        full_allow = backend_abc_host.prepare_token_ids_with_prefixes(
+            raw_ids, rt_allow, tokenizer=tok, gearbox_route=gb_route, concept_route=cap_route
+        )
+        iso_allow = backend_abc_host.compute_turn_probe_isolation(
+            raw_ids, rt_allow, tokenizer=tok, gearbox_route=gb_route, concept_route=cap_route
+        )
+        self.assertEqual(iso_allow.expected_prefill_tokens, len(full_allow))
+        self.assertEqual(iso_allow.splice_span, (split_idx + 3, split_idx + 43))
 
 
 @unittest.skipUnless(HAS_TORCH, "PyTorch required")
@@ -1223,7 +1465,113 @@ class TestGearboxTorchRuntimeAndParity(unittest.TestCase):
             # Verify p_soft did NOT trigger the bridge
             b_tel = backend.get_last_bridge_telemetry()
             self.assertFalse(b_tel["b_coex"]["triggered"])
-            self.assertFalse(backend._active_state.alidade_active)
+        finally:
+            backend.remove_hooks(model)
+
+    def test_torch_zero_attn_hook_fastpath_and_forbid_pre_user_guard(self):
+        import torch
+
+        emb, layers_w = _build_attn_toy_weights(d_model=16, num_layers=3, seed=404)
+        model = _make_torch_attn_toy(emb, layers_w)
+        tok = ToyMultilingualChatTokenizer()
+        gb_base = _make_synthetic_gearbox(d_model=16, dial_layer=0, k_soft=4, fade_start_step=None)
+        gb_delta = GearboxRuntimeConfig(
+            gearbox_id="delta_fastpath",
+            format_id=GEARBOX_CLUTCH_FORMAT_ID,
+            model_repo="Qwen/Qwen3-8B",
+            tracks=gb_base.tracks,
+            fade_schedule=GearboxFadeSchedule(fade_start_step=None),
+            clutch_objective=DELTA_CLUTCH_OBJECTIVE,
+        )
+        backend = create_backend("torch", precision="fp32", device_map="cpu")
+
+        # 1. forbid_pre_user_soft_tokens=True rejects pre-user logic_prompt in attach_cartridge
+        rt_bad = CartridgeRuntimeConfig(
+            gearbox=gb_delta,
+            gearbox_enabled=True,
+            logic_prompt=np.ones((2, 16), dtype=np.float32),
+            logic_coeff=1.0,
+            forbid_pre_user_soft_tokens=True,
+        )
+        with self.assertRaisesRegex(ValueError, "forbid_pre_user_soft_tokens"):
+            backend.attach_cartridge(model, rt_bad, tokenizer=tok)
+
+        # 2. fade_start_step=None skips ALL self_attn hook registration while keeping splice & non_spec_mask intact
+        rt_fast = CartridgeRuntimeConfig(
+            gearbox=gb_delta,
+            gearbox_enabled=True,
+            forbid_pre_user_soft_tokens=True,
+        )
+        prompt = tok.apply_chat_template(
+            [{"role": "user", "content": "Please write a gentle prose reflection."}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        raw_ids = tok.encode(prompt, add_special_tokens=False)
+        route = backend.probe_gearbox_gate(model, tok, raw_ids, rt_fast, prompt_text=prompt)
+        self.assertTrue(route["clutch_active"])
+        self.assertEqual(route["clutch_objective"], DELTA_CLUTCH_OBJECTIVE)
+        self.assertFalse(route["attn_fade_hooks_installed"])
+        self.assertIsNotNone(route["turn_probe_isolation"])
+        self.assertEqual(
+            route["turn_probe_isolation"]["expected_prefill_tokens"],
+            len(raw_ids) + 4,
+        )
+
+        decode_toks = [20, 22, 20, 22]
+        try:
+            backend.attach_cartridge(model, rt_fast, tokenizer=tok, preprobed_gearbox=route)
+            for layer in model.model.layers:
+                self.assertEqual(len(layer.self_attn._forward_pre_hooks), 0)
+                self.assertEqual(len(layer.self_attn._forward_hooks), 0)
+
+            tel_attached = backend.get_last_gearbox_telemetry()
+            self.assertFalse(tel_attached["attn_fade_hooks_installed"])
+            self.assertEqual(tel_attached["clutch_objective"], DELTA_CLUTCH_OBJECTIVE)
+
+            full_ids = backend.prepare_token_ids_with_prefixes(
+                raw_ids, rt_fast, tokenizer=tok, gearbox_route=route
+            )
+            cache = model.new_cache()
+            with torch.no_grad():
+                logits_p = model(torch.tensor([full_ids], dtype=torch.long), past_key_value=cache).numpy()
+                c_mask = backend._active_state.current_clamp_mask.numpy()
+                ns_mask = backend._active_state.current_non_spec_mask.numpy()
+                split_idx = route["target_split_idx"]
+                np.testing.assert_array_equal(c_mask[0, split_idx : split_idx + 4, 0], np.zeros((4,), dtype=np.float32))
+                np.testing.assert_array_equal(ns_mask[0, split_idx : split_idx + 4, 0], np.zeros((4,), dtype=np.float32))
+                dec_pt = [
+                    model(torch.tensor([[dt]], dtype=torch.long), past_key_value=cache).numpy()
+                    for dt in decode_toks
+                ]
+        finally:
+            backend.remove_hooks(model)
+
+        prefill_np, dec_np, _ = _numpy_attn_kv_forward(
+            emb,
+            layers_w,
+            full_ids,
+            p_soft=gb_delta.resolve_gear("en").p_soft,
+            split_idx=route["target_split_idx"],
+            decode_tokens=decode_toks,
+            fade_schedule=GearboxFadeSchedule(fade_start_step=None),
+        )
+        np.testing.assert_allclose(logits_p, prefill_np, atol=1e-5, rtol=1e-5)
+        for pt_d, np_d in zip(dec_pt, dec_np):
+            np.testing.assert_allclose(pt_d, np_d, atol=1e-5, rtol=1e-5)
+
+        # 3. Overriding with fade_start_step=2 installs self_attn fade hooks as expected
+        rt_fade = CartridgeRuntimeConfig(
+            gearbox=gb_delta,
+            gearbox_enabled=True,
+            gearbox_fade_schedule_override=GearboxFadeSchedule(fade_start_step=2),
+        )
+        try:
+            backend.attach_cartridge(model, rt_fade, tokenizer=tok, preprobed_gearbox=route)
+            for layer in model.model.layers:
+                self.assertEqual(len(layer.self_attn._forward_pre_hooks), 1)
+            self.assertEqual(len(model.model.layers[-1].self_attn._forward_hooks), 1)
+            self.assertTrue(backend.get_last_gearbox_telemetry()["attn_fade_hooks_installed"])
         finally:
             backend.remove_hooks(model)
 
@@ -1294,6 +1642,106 @@ class TestGearboxMLXParity(unittest.TestCase):
         finally:
             mlx_be.remove_hooks(mlx_model)
             pt_be.remove_hooks(pt_model)
+
+    def test_mlx_zero_attn_hook_fastpath_and_fade_override(self):
+        import mlx.core as mx
+        import torch
+
+        emb, layers_w = _build_attn_toy_weights(d_model=16, num_layers=3, seed=505)
+        mlx_model = _make_mlx_attn_toy(emb, layers_w)
+        pt_model = _make_torch_attn_toy(emb, layers_w)
+        tok = ToyMultilingualChatTokenizer()
+        gb_base = _make_synthetic_gearbox(d_model=16, dial_layer=0, k_soft=4, fade_start_step=None)
+        gb_delta = GearboxRuntimeConfig(
+            gearbox_id="mlx_delta_fastpath",
+            format_id=GEARBOX_CLUTCH_FORMAT_ID,
+            model_repo="Qwen/Qwen3-8B",
+            tracks=gb_base.tracks,
+            fade_schedule=GearboxFadeSchedule(fade_start_step=None),
+            clutch_objective=DELTA_CLUTCH_OBJECTIVE,
+        )
+
+        mlx_be = create_backend("mlx", precision="8bit")
+        pt_be = create_backend("torch", precision="fp32", device_map="cpu")
+
+        # 1. forbid_pre_user_soft_tokens=True rejects pre-user logic_prompt on MLX
+        rt_bad = CartridgeRuntimeConfig(
+            gearbox=gb_delta,
+            gearbox_enabled=True,
+            logic_prompt=np.ones((2, 16), dtype=np.float32),
+            logic_coeff=1.0,
+            forbid_pre_user_soft_tokens=True,
+        )
+        with self.assertRaisesRegex(ValueError, "forbid_pre_user_soft_tokens"):
+            mlx_be.attach_cartridge(mlx_model, rt_bad, tokenizer=tok)
+
+        # 2. fade_start_step=None skips ALL self_attn class monkey-patching on MLX
+        rt_fast = CartridgeRuntimeConfig(
+            gearbox=gb_delta,
+            gearbox_enabled=True,
+            forbid_pre_user_soft_tokens=True,
+        )
+        prompt = tok.apply_chat_template(
+            [{"role": "user", "content": "Write a calm prose piece."}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        raw_ids = tok.encode(prompt, add_special_tokens=False)
+        r_mlx = mlx_be.probe_gearbox_gate(mlx_model, tok, raw_ids, rt_fast, prompt_text=prompt)
+        r_pt = pt_be.probe_gearbox_gate(pt_model, tok, raw_ids, rt_fast, prompt_text=prompt)
+        self.assertTrue(r_mlx["clutch_active"])
+        self.assertEqual(r_mlx["clutch_objective"], DELTA_CLUTCH_OBJECTIVE)
+        full_ids = mlx_be.prepare_token_ids_with_prefixes(raw_ids, rt_fast, tokenizer=tok, gearbox_route=r_mlx)
+        split_idx = r_mlx["target_split_idx"]
+        decode_toks = [20, 22, 20]
+
+        try:
+            mlx_be.attach_cartridge(mlx_model, rt_fast, tokenizer=tok, preprobed_gearbox=r_mlx)
+            pt_be.attach_cartridge(pt_model, rt_fast, tokenizer=tok, preprobed_gearbox=r_pt)
+
+            for layer in mlx_model.model.layers:
+                self.assertFalse(hasattr(type(layer.self_attn), "_original_call"))
+                self.assertIsNone(getattr(layer.self_attn, "_gearbox_state", None))
+            self.assertFalse(mlx_be.get_last_gearbox_telemetry()["attn_fade_hooks_installed"])
+
+            mlx_cache = mlx_model.new_cache()
+            pt_cache = pt_model.new_cache()
+            out_mlx_p = mlx_model(mx.array([full_ids], dtype=mx.int32), cache=mlx_cache)
+            mx.eval(out_mlx_p)
+            c_mask = np.array(mlx_be._active_state.current_clamp_mask, dtype=np.float32)
+            ns_mask = np.array(mlx_be._active_state.current_non_spec_mask, dtype=np.float32)
+            np.testing.assert_array_equal(c_mask[0, split_idx : split_idx + 4, 0], np.zeros((4,), dtype=np.float32))
+            np.testing.assert_array_equal(ns_mask[0, split_idx : split_idx + 4, 0], np.zeros((4,), dtype=np.float32))
+            with torch.no_grad():
+                out_pt_p = pt_model(
+                    torch.tensor([full_ids], dtype=torch.long), past_key_value=pt_cache
+                ).numpy()
+            np.testing.assert_allclose(np.array(out_mlx_p, dtype=np.float32), out_pt_p, atol=1e-5)
+
+            for dt in decode_toks:
+                out_mlx_d = mlx_model(mx.array([[dt]], dtype=mx.int32), cache=mlx_cache)
+                mx.eval(out_mlx_d)
+                with torch.no_grad():
+                    out_pt_d = pt_model(
+                        torch.tensor([[dt]], dtype=torch.long), past_key_value=pt_cache
+                    ).numpy()
+                np.testing.assert_allclose(np.array(out_mlx_d, dtype=np.float32), out_pt_d, atol=1e-5)
+        finally:
+            mlx_be.remove_hooks(mlx_model)
+            pt_be.remove_hooks(pt_model)
+
+        # 3. Overriding fade_start_step=2 DOES install self_attn hooks on MLX
+        rt_fade = CartridgeRuntimeConfig(
+            gearbox=gb_delta,
+            gearbox_enabled=True,
+            gearbox_fade_schedule_override=GearboxFadeSchedule(fade_start_step=2),
+        )
+        try:
+            mlx_be.attach_cartridge(mlx_model, rt_fade, tokenizer=tok, preprobed_gearbox=r_mlx)
+            self.assertTrue(any(hasattr(type(l.self_attn), "_original_call") for l in mlx_model.model.layers))
+            self.assertTrue(mlx_be.get_last_gearbox_telemetry()["attn_fade_hooks_installed"])
+        finally:
+            mlx_be.remove_hooks(mlx_model)
 
 
 @unittest.skipUnless(HAS_TORCH, "PyTorch required")
@@ -1396,6 +1844,400 @@ class TestGearboxPlayCLIAndREPL(unittest.TestCase):
 
             player.unmount_gearbox()
             self.assertIn("No Cartridge currently loaded", player.format_cartridge_info())
+
+            # Reset REPL overrides before mounting standalone delta gearbox
+            player.set_gearbox_lang(None)
+            player.reset_gearbox_fade_start()
+            gb_delta_base = _make_synthetic_gearbox(langs=("en", "zh"), fade_start_step=None)
+            gb_delta = GearboxRuntimeConfig(
+                gearbox_id="qwen3_8b_gearbox_v2_delta",
+                format_id=GEARBOX_CLUTCH_FORMAT_ID,
+                model_repo="Qwen/Qwen3-8B",
+                tracks=gb_delta_base.tracks,
+                fade_schedule=GearboxFadeSchedule(fade_start_step=None),
+                clutch_objective=DELTA_CLUTCH_OBJECTIVE,
+            )
+            player.mount_gearbox(gb_delta)
+            info_str = player.format_cartridge_info()
+            self.assertIn("objective=pure_format_delta", info_str)
+
+            # Verify /gearbox stats displays objective=pure_format_delta
+            buf_delta = io.StringIO()
+            with redirect_stdout(buf_delta):
+                player._print_gearbox_status()
+            self.assertIn("objective=pure_format_delta", buf_delta.getvalue())
+
+            # Multi-turn generation checks turn_probe_isolation + zero fade hooks
+            msgs_delta = [
+                {"role": "user", "content": "TTTT"},
+                {"role": "assistant", "content": "TTTT"},
+                {"role": "user", "content": "Please write a calm prose essay."},
+            ]
+            rendered_delta = player._format_instruct_messages(msgs_delta)
+            raw_delta_ids = tok.encode(rendered_delta, add_special_tokens=False)
+            _ = player.generate("Please write a calm prose essay.", messages=msgs_delta)
+            tel_delta = player.get_last_gearbox_telemetry()
+            self.assertEqual(tel_delta["clutch_objective"], DELTA_CLUTCH_OBJECTIVE)
+            self.assertFalse(tel_delta["attn_fade_hooks_installed"])
+            self.assertIsNotNone(tel_delta["turn_probe_isolation"])
+            iso_tel = TurnProbeIsolationSpec.from_dict(tel_delta["turn_probe_isolation"])
+            self.assertEqual(
+                iso_tel.expected_prefill_tokens,
+                len(raw_delta_ids) + gb_delta.resolve_gear("en").k_soft,
+            )
+            self.assertEqual(iso_tel.gearbox_tokens, gb_delta.resolve_gear("en").k_soft)
+            self.assertIn(
+                "Please write a calm prose essay.",
+                tok.decode(raw_delta_ids[iso_tel.user_probe_span[0] : iso_tel.user_probe_span[1]], skip_special_tokens=False),
+            )
+
+            # Legacy v2.0 logic_prompt + Gearbox shifts turn_probe_isolation expected_prefill_tokens
+            logic_rt = CartridgeRuntimeConfig(
+                name="LegacyLogicWithGb",
+                version="2.0",
+                logic_prompt=np.ones((2, 16), dtype=np.float32),
+                logic_coeff=1.0,
+                forbid_pre_user_soft_tokens=False,
+            )
+            player.load_cartridge(logic_rt)
+            _ = player.generate("Please write a calm prose essay.", messages=msgs_delta)
+            tel_logic = player.get_last_gearbox_telemetry()
+            iso_logic = TurnProbeIsolationSpec.from_dict(tel_logic["turn_probe_isolation"])
+            self.assertEqual(
+                iso_logic.expected_prefill_tokens,
+                len(raw_delta_ids) + gb_delta.resolve_gear("en").k_soft + 2,
+            )
+
+
+class TestGearboxPersonPresetsRegistry(unittest.TestCase):
+    EXPECTED_PRESET_OBJECTIVES = {
+        "0p_format": DELTA_CLUTCH_OBJECTIVE,
+        "1p_embodied": EMBODIED_CLUTCH_OBJECTIVE,
+        "3p_narrator": NARRATOR_3P_CLUTCH_OBJECTIVE,
+        "2p_direct": DIRECT_2P_CLUTCH_OBJECTIVE,
+    }
+
+    def test_production_presets_manifest_checksums_and_loading(self):
+        manifest_path = os.path.join(_REPO_ROOT, "chassis", "presets", "presets_manifest.json")
+        self.assertTrue(os.path.isfile(manifest_path))
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+
+        self.assertEqual(manifest.get("preset_order"), list(GEARBOX_PERSON_PRESETS))
+        presets_sec = manifest.get("presets")
+        self.assertIsInstance(presets_sec, dict)
+        self.assertEqual(set(presets_sec.keys()), set(self.EXPECTED_PRESET_OBJECTIVES.keys()))
+
+        for preset_id, expected_obj in self.EXPECTED_PRESET_OBJECTIVES.items():
+            entry = presets_sec[preset_id]
+            artifacts = entry["artifacts"]
+            st_path = os.path.join(_REPO_ROOT, artifacts["safetensors_path"])
+            cfg_path = os.path.join(_REPO_ROOT, artifacts["config_json_path"])
+            self.assertTrue(os.path.isfile(st_path), f"Missing preset safetensors: {st_path}")
+            self.assertTrue(os.path.isfile(cfg_path), f"Missing preset config: {cfg_path}")
+
+            self.assertEqual(os.path.getsize(st_path), int(artifacts["size_bytes"]))
+            h = hashlib.sha256()
+            with open(st_path, "rb") as sf:
+                for chunk in iter(lambda: sf.read(65536), b""):
+                    h.update(chunk)
+            self.assertEqual(h.hexdigest(), artifacts["sha256"])
+
+            gb = load_gearbox_v2_safetensors(st_path)
+            self.assertEqual(gb.format_id, GEARBOX_CLUTCH_FORMAT_ID)
+            self.assertIsNone(gb.fade_schedule.fade_start_step)
+            self.assertEqual(gb.langs, ["en", "fr", "ja", "zh"])
+            self.assertEqual(gb.d_model, 4096)
+            self.assertEqual(gb.clutch_objective, expected_obj)
+            for lang in ("en", "fr", "ja", "zh"):
+                self.assertEqual(gb.available_gears(lang), [CANONICAL_GEARBOX_CLUTCH_NAME])
+                g_entry = gb.resolve_gear(lang)
+                self.assertEqual(g_entry.gear_name, CANONICAL_GEARBOX_CLUTCH_NAME)
+                self.assertEqual(g_entry.k_soft, 16)
+                self.assertEqual(g_entry.d_model, 4096)
+
+    def test_legal_clutch_objectives_roundtrip_and_reject_invalid(self):
+        self.assertIn(EMBODIED_CLUTCH_OBJECTIVE, LEGAL_CLUTCH_OBJECTIVES)
+        self.assertIn(DIALOGUE_1P_CLUTCH_OBJECTIVE, LEGAL_CLUTCH_OBJECTIVES)
+        self.assertIn(NARRATOR_3P_CLUTCH_OBJECTIVE, LEGAL_CLUTCH_OBJECTIVES)
+        self.assertIn(DIRECT_2P_CLUTCH_OBJECTIVE, LEGAL_CLUTCH_OBJECTIVES)
+
+        base_gb = _make_synthetic_gearbox(langs=("en", "zh"), fade_start_step=None)
+        with self.assertRaises(ValueError):
+            GearboxRuntimeConfig(
+                gearbox_id="bad_obj",
+                format_id=GEARBOX_CLUTCH_FORMAT_ID,
+                tracks=base_gb.tracks,
+                clutch_objective="unsupported_objective",
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for obj in (
+                EMBODIED_CLUTCH_OBJECTIVE,
+                DIALOGUE_1P_CLUTCH_OBJECTIVE,
+                NARRATOR_3P_CLUTCH_OBJECTIVE,
+                DIRECT_2P_CLUTCH_OBJECTIVE,
+            ):
+                gb_obj = GearboxRuntimeConfig(
+                    gearbox_id=f"gb_{obj}",
+                    format_id=GEARBOX_CLUTCH_FORMAT_ID,
+                    tracks=base_gb.tracks,
+                    fade_schedule=GearboxFadeSchedule(fade_start_step=None),
+                    clutch_objective=obj,
+                )
+                out_st, _ = save_gearbox_v2_safetensors(
+                    os.path.join(tmpdir, f"{obj}.safetensors"), gb_obj
+                )
+                reloaded = load_gearbox_v2_safetensors(out_st)
+                self.assertEqual(reloaded.clutch_objective, obj)
+                self.assertIsNone(reloaded.fade_schedule.fade_start_step)
+
+    def test_config_yaml_registry_and_resolution_errors(self):
+        cfg_path = os.path.join(_REPO_ROOT, "pipeline", "config.yaml")
+        cfg = load_pipeline_config(cfg_path)
+        chassis = cfg["chassis"]
+        self.assertEqual(
+            chassis["default_gearbox_by_model"]["qwen3-8b"],
+            "chassis/qwen3_8b_gearbox_v2_delta.safetensors",
+        )
+        presets_qwen = chassis["gearbox_presets_by_model"]["qwen3-8b"]
+        self.assertEqual(set(presets_qwen.keys()), set(GEARBOX_PERSON_PRESETS))
+
+        for preset_id in GEARBOX_PERSON_PRESETS:
+            for model_hint in ("Qwen/Qwen3-8B", "Qwen/Qwen3-8B-8bit", "qwen3-8b"):
+                resolved = _resolve_chassis_gearbox_preset_path(
+                    model_hint, preset_id, config_path=cfg_path
+                )
+                self.assertTrue(os.path.isfile(resolved))
+                self.assertTrue(resolved.endswith(f"qwen3_8b_clutch_{preset_id}.safetensors"))
+
+        with self.assertRaisesRegex(ValueError, "Unknown Gearbox preset"):
+            _resolve_chassis_gearbox_preset_path("Qwen/Qwen3-8B", "9p_unknown", config_path=cfg_path)
+        with self.assertRaisesRegex(ValueError, "No Gearbox person presets registered"):
+            _resolve_chassis_gearbox_preset_path("meta-llama/Llama-3-8B", "0p_format", config_path=cfg_path)
+        with self.assertRaises(FileNotFoundError):
+            _resolve_chassis_gearbox_preset_path(
+                "Qwen/Qwen3-8B", "0p_format", config_path="/tmp/nonexistent_cfg_031.yaml"
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_cfg = os.path.join(tmpdir, "bad_presets.yaml")
+            with open(bad_cfg, "w", encoding="utf-8") as f:
+                f.write(
+                    "chassis:\n"
+                    "  gearbox_presets_by_model:\n"
+                    "    qwen3-8b:\n"
+                    f"      0p_format: \"{os.path.join(tmpdir, 'missing.safetensors')}\"\n"
+                )
+            with self.assertRaises(FileNotFoundError):
+                _resolve_chassis_gearbox_preset_path("Qwen/Qwen3-8B", "0p_format", config_path=bad_cfg)
+
+
+@unittest.skipUnless(HAS_TORCH, "PyTorch required")
+class TestGearboxPersonPresetsPlayerAndREPL(unittest.TestCase):
+    def _write_synthetic_preset_config(self, tmpdir: str):
+        preset_specs = {
+            "0p_format": DELTA_CLUTCH_OBJECTIVE,
+            "1p_embodied": EMBODIED_CLUTCH_OBJECTIVE,
+            "3p_narrator": NARRATOR_3P_CLUTCH_OBJECTIVE,
+            "2p_direct": DIRECT_2P_CLUTCH_OBJECTIVE,
+        }
+        base_gb = _make_synthetic_gearbox(
+            d_model=16, langs=("en", "fr", "ja", "zh"), fade_start_step=None
+        )
+        preset_paths = {}
+        for idx, (pid, obj) in enumerate(preset_specs.items()):
+            gb_p = GearboxRuntimeConfig(
+                gearbox_id=f"toy_preset_{pid}",
+                format_id=GEARBOX_CLUTCH_FORMAT_ID,
+                model_repo="Qwen/Qwen3-8B",
+                tracks=base_gb.tracks,
+                fade_schedule=GearboxFadeSchedule(fade_start_step=None),
+                clutch_objective=obj,
+            )
+            # Differentiate p_soft slightly per preset to confirm hot-swap replaces weights
+            for lang in gb_p.langs:
+                gb_p.tracks[lang].gears[CANONICAL_GEARBOX_CLUTCH_NAME].p_soft = (
+                    gb_p.tracks[lang].gears[CANONICAL_GEARBOX_CLUTCH_NAME].p_soft + (idx + 1) * 0.01
+                )
+            st_path, _ = save_gearbox_v2_safetensors(
+                os.path.join(tmpdir, f"qwen3_8b_clutch_{pid}.safetensors"), gb_p
+            )
+            preset_paths[pid] = st_path
+
+        cfg_path = os.path.join(tmpdir, "config_presets.yaml")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            f.write(
+                "forge:\n"
+                "  default_model: \"Qwen/Qwen3-8B\"\n"
+                "chassis:\n"
+                "  default_gearbox_by_model:\n"
+                f"    qwen3-8b: \"{preset_paths['0p_format']}\"\n"
+                "  gearbox_presets_by_model:\n"
+                "    qwen3-8b:\n"
+                f"      0p_format: \"{preset_paths['0p_format']}\"\n"
+                f"      1p_embodied: \"{preset_paths['1p_embodied']}\"\n"
+                f"      3p_narrator: \"{preset_paths['3p_narrator']}\"\n"
+                f"      2p_direct: \"{preset_paths['2p_direct']}\"\n"
+            )
+        return cfg_path, preset_paths
+
+    def test_cli_mutual_exclusion_and_standalone_preset_arg(self):
+        parser = build_arg_parser()
+        args = parser.parse_args(["--gearbox_preset", "1p_embodied"])
+        self.assertEqual(args.gearbox_preset, "1p_embodied")
+
+        with redirect_stdout(io.StringIO()):
+            with patch("sys.stderr", new=io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parser.parse_args(["--gearbox_preset", "invalid_preset"])
+                with self.assertRaises(SystemExit):
+                    play_cli.main(
+                        ["--gearbox", "/tmp/a.safetensors", "--gearbox_preset", "0p_format"]
+                    )
+
+        with patch.object(play_cli, "CartridgePlayer") as mock_player_cls:
+            mock_player_cls.return_value.chat_loop.return_value = None
+            play_cli.main(["--gearbox_preset", "1p_embodied"])
+            mock_player_cls.assert_called_once()
+            _, call_kwargs = mock_player_cls.call_args
+            self.assertEqual(call_kwargs["gearbox_preset"], "1p_embodied")
+            self.assertIsNone(call_kwargs["gearbox_path"])
+
+    def test_player_standalone_preset_valuetree_warning_and_repl_hotswap(self):
+        emb, layers_w = _build_attn_toy_weights(d_model=16, num_layers=3)
+        model = _make_torch_attn_toy(emb, layers_w)
+        tok = ToyMultilingualChatTokenizer()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path, preset_paths = self._write_synthetic_preset_config(tmpdir)
+
+            # Mutual exclusion in CartridgePlayer
+            with self.assertRaisesRegex(ValueError, "gearbox_preset"):
+                CartridgePlayer(
+                    model=model,
+                    tokenizer=tok,
+                    backend="torch",
+                    precision="fp32",
+                    gearbox_path=preset_paths["0p_format"],
+                    gearbox_preset="1p_embodied",
+                    config_path=cfg_path,
+                    quiet=True,
+                )
+
+            # Standalone CartridgePlayer(..., gearbox_preset="1p_embodied") without model_path or cartridge
+            player = CartridgePlayer(
+                model=model,
+                tokenizer=tok,
+                backend="torch",
+                precision="fp32",
+                instruct_mode="true",
+                gearbox_preset="1p_embodied",
+                config_path=cfg_path,
+                max_tokens=4,
+                temperature=0.0,
+                quiet=True,
+            )
+            self.assertEqual(player.gearbox_preset, "1p_embodied")
+            self.assertEqual(player._gearbox_cfg.clutch_objective, EMBODIED_CLUTCH_OBJECTIVE)
+            self.assertEqual(player.model_path, "Qwen/Qwen3-8B")
+            _ = player.generate("Please tell me a story about the sea.")
+            tel = player.get_last_gearbox_telemetry()
+            self.assertEqual(tel["clutch_objective"], EMBODIED_CLUTCH_OBJECTIVE)
+            self.assertEqual(tel["gear_name"], CANONICAL_GEARBOX_CLUTCH_NAME)
+
+            # ValueTree ab7 non-intrusive warning when 1p_* preset coexists with ValueTree ab7 Slot 3
+            vt_cart_meta = CartridgeRuntimeConfig(
+                name="VTAb7Card",
+                version="2.6",
+                base_model="Qwen/Qwen3-8B",
+                attitude_meta={"enabled": True, "steering_mode": "ValueTree_ab7"},
+                manifest={"attitude": {"enabled": True, "steering_mode": "ValueTree_ab7"}},
+            )
+            buf_warn = io.StringIO()
+            with redirect_stdout(buf_warn):
+                player_vt = CartridgePlayer(
+                    model=model,
+                    tokenizer=tok,
+                    backend="torch",
+                    precision="fp32",
+                    instruct_mode="true",
+                    cartridge=vt_cart_meta,
+                    gearbox_preset="1p_embodied",
+                    config_path=cfg_path,
+                    max_tokens=4,
+                    temperature=0.0,
+                    quiet=True,
+                )
+            warn_txt = buf_warn.getvalue()
+            self.assertIn("0p_format", warn_txt)
+            self.assertIn("ab7", warn_txt.lower())
+
+            # Switching to 0p_format produces NO ValueTree ab7 warning
+            buf_no_warn = io.StringIO()
+            with redirect_stdout(buf_no_warn):
+                player_vt.select_gearbox_preset("0p_format")
+            self.assertEqual(buf_no_warn.getvalue().strip(), "")
+            self.assertEqual(player_vt.gearbox_preset, "0p_format")
+
+            # Compiled attitude_pack also triggers warning on select_gearbox_preset("1p_embodied")
+            vt_cart_compiled = CartridgeRuntimeConfig(
+                name="VTCompiledCard",
+                version="2.6",
+                base_model="Qwen/Qwen3-8B",
+                attitude_pack=AttitudeSceneReplyPack(
+                    pack_id="vt_ab7_pack",
+                    book_title="TestBook",
+                    compiled=True,
+                ),
+                attitude_pack_enabled=True,
+            )
+            player_vt.load_cartridge(vt_cart_compiled)
+            buf_warn2 = io.StringIO()
+            with redirect_stdout(buf_warn2):
+                player_vt.select_gearbox_preset("1p_embodied")
+            self.assertIn("0p_format", buf_warn2.getvalue())
+
+            # REPL hot-swap via /gearbox preset <name>, /gearbox_preset <name>, /gearbox preset
+            reset_calls = []
+            orig_reset = player.backend.reset_gearbox_state
+
+            def _tracked_reset():
+                reset_calls.append(1)
+                return orig_reset()
+
+            buf_repl = io.StringIO()
+            with patch.object(player.backend, "reset_gearbox_state", side_effect=_tracked_reset):
+                with patch(
+                    "builtins.input",
+                    side_effect=[
+                        "/gearbox preset",
+                        "/gearbox preset 3p_narrator",
+                        "/gearbox_preset 2p_direct",
+                        "/gearbox stats",
+                        "/exit",
+                    ],
+                ):
+                    with redirect_stdout(buf_repl):
+                        player.chat_loop()
+
+            repl_out = buf_repl.getvalue()
+            self.assertIn("Available Gearbox presets", repl_out)
+            self.assertIn("Switched Gearbox v2 preset to '3p_narrator'", repl_out)
+            self.assertIn("Switched Gearbox v2 preset to '2p_direct'", repl_out)
+            self.assertIn("preset=2p_direct", repl_out)
+            self.assertEqual(player.gearbox_preset, "2p_direct")
+            self.assertEqual(player._gearbox_cfg.clutch_objective, DIRECT_2P_CLUTCH_OBJECTIVE)
+            self.assertEqual(player._gearbox_cfg.available_gears(), [CANONICAL_GEARBOX_CLUTCH_NAME])
+            self.assertEqual(len(reset_calls), 2)
+
+            # Custom mount_gearbox and unmount_gearbox clear gearbox_preset
+            player.mount_gearbox(preset_paths["0p_format"])
+            self.assertIsNone(player.gearbox_preset)
+            player.select_gearbox_preset("1p_embodied")
+            self.assertEqual(player.gearbox_preset, "1p_embodied")
+            player.unmount_gearbox()
+            self.assertIsNone(player.gearbox_preset)
 
 
 if __name__ == "__main__":

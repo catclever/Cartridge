@@ -1247,7 +1247,7 @@ class TestGroup7ManifestCompositionAndPlayerCLI(unittest.TestCase):
                     instruct_mode=False,
                     quiet=True,
                 )
-                self.assertTrue(player.is_v2_cartridge())
+                self.assertTrue(player.cartridge.version.startswith("2"))
                 self.assertEqual([b.bridge_id for b in player.cartridge.bridges], ["rose_care", "tea_ritual"])
                 info = player.format_cartridge_info()
                 self.assertIn("Synaptic Bridges", info)
