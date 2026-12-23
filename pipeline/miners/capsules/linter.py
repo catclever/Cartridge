@@ -290,6 +290,7 @@ class CapsuleDataLinter:
         strict: bool = False,
         expected_refs: Optional[Mapping[str, Sequence[str]]] = None,
         soft_cap_as_warning: bool = False,
+        compound_as_warning: bool = False,
     ) -> CapsuleLintReport:
         if not isinstance(pack, ConceptCapsulePack):
             raise TypeError(f"Expected ConceptCapsulePack, got {type(pack).__name__}.")
@@ -301,6 +302,7 @@ class CapsuleDataLinter:
             strict=strict,
             expected_refs=expected_refs,
             soft_cap_as_warning=soft_cap_as_warning,
+            compound_as_warning=compound_as_warning,
         )
 
     def lint_raw_records(
@@ -312,6 +314,7 @@ class CapsuleDataLinter:
         expected_refs: Optional[Mapping[str, Sequence[str]]] = None,
         overview_children: Optional[Mapping[str, Sequence[str]]] = None,
         soft_cap_as_warning: bool = False,
+        compound_as_warning: bool = False,
     ) -> CapsuleLintReport:
         return self._lint_items(
             specs=None,
@@ -321,6 +324,7 @@ class CapsuleDataLinter:
             strict=strict,
             expected_refs=expected_refs,
             soft_cap_as_warning=soft_cap_as_warning,
+            compound_as_warning=compound_as_warning,
         )
 
     def _lint_items(
@@ -333,6 +337,7 @@ class CapsuleDataLinter:
         strict: bool,
         expected_refs: Optional[Mapping[str, Sequence[str]]],
         soft_cap_as_warning: bool,
+        compound_as_warning: bool = False,
     ) -> CapsuleLintReport:
         errors: List[CapsuleLintIssue] = []
         warnings: List[CapsuleLintIssue] = []
@@ -690,6 +695,77 @@ class CapsuleDataLinter:
         for it in items:
             if it["title"]:
                 items_by_title_lower.setdefault(it["title"].lower(), []).append(it)
+
+        # Task #038: Multi-entity ultra-long compound sentence advisory
+        # (preserves semicolons inside sentences so semicolon-stitched mega-sentences are flagged).
+        eligible_canonical_titles: List[str] = sorted(
+            {
+                it["title"]
+                for it in items
+                if len(it["title"]) >= 2 and it["title"].lower() not in GENERIC_FRAGMENT_TITLES
+            }
+        )
+        for src in items:
+            src_id = src["capsule_id"]
+            src_title = src["title"]
+            gran = src["granularity"]
+            entity_thr = 5 if gran == "overview" else 3
+            sents = [s.strip() for s in re.split(r"[。！？!?]+", src["text"]) if s.strip()]
+            worst: Optional[Tuple[Tuple[int, int, int], Dict[str, Any]]] = None
+            for s_idx, sent in enumerate(sents):
+                sent_len = len(sent)
+                clauses = [cl.strip() for cl in re.split(r"[；;，,]+", sent) if cl.strip()]
+                has_semi = ("；" in sent) or (";" in sent)
+                mentioned_entities = [
+                    t
+                    for t in eligible_canonical_titles
+                    if t != src_title and _contains_term(sent, t)
+                ]
+                cjk_chars = len(_CJK_IDEOGRAPH_RE.findall(sent))
+                is_multi_ent_compound = len(mentioned_entities) >= entity_thr and (
+                    sent_len >= 65 or has_semi or len(clauses) >= 5
+                )
+                is_cjk_runon = (
+                    cjk_chars >= 0.5 * float(max(1, sent_len))
+                    and sent_len >= 95
+                    and len(clauses) >= 4
+                )
+                if is_multi_ent_compound or is_cjk_runon:
+                    rank = (len(mentioned_entities), sent_len, len(clauses))
+                    if worst is None or rank > worst[0]:
+                        worst = (
+                            rank,
+                            {
+                                "sentence_index": s_idx,
+                                "sentence_chars": sent_len,
+                                "clause_count": len(clauses),
+                                "has_semicolon": has_semi,
+                                "mentioned_entities": mentioned_entities,
+                            },
+                        )
+            if worst is not None:
+                info = worst[1]
+                sev = "warning" if compound_as_warning else "advisory"
+                issue = CapsuleLintIssue(
+                    code="COMPOUND_MULTI_ENTITY_SENTENCE_ADVISORY",
+                    severity=sev,
+                    capsule_id=src_id,
+                    message=(
+                        f"Sentence {info['sentence_index']} is an ultra-long compound sentence "
+                        f"({info['sentence_chars']} chars, {info['clause_count']} clauses, "
+                        f"semicolon={info['has_semicolon']}, "
+                        f"{len(info['mentioned_entities'])} other entities); split into "
+                        "concise single-event short sentences to sharpen retrieval & focus."
+                    ),
+                    sentence_index=info["sentence_index"],
+                    sentence_chars=info["sentence_chars"],
+                    clause_count=info["clause_count"],
+                    has_semicolon=info["has_semicolon"],
+                    mentioned_entities=info["mentioned_entities"],
+                )
+                advisories.append(issue)
+                if compound_as_warning:
+                    warnings.append(issue)
 
         one_hop_edges: List[Dict[str, Any]] = []
         dangling_references: List[Dict[str, Any]] = []
@@ -1081,6 +1157,7 @@ def lint_capsule_pack(
     strict: bool = False,
     expected_refs: Optional[Mapping[str, Sequence[str]]] = None,
     soft_cap_as_warning: bool = False,
+    compound_as_warning: bool = False,
 ) -> CapsuleLintReport:
     """Convenience wrapper around `CapsuleDataLinter().lint_pack(...)`."""
     return CapsuleDataLinter().lint_pack(
@@ -1089,6 +1166,7 @@ def lint_capsule_pack(
         strict=strict,
         expected_refs=expected_refs,
         soft_cap_as_warning=soft_cap_as_warning,
+        compound_as_warning=compound_as_warning,
     )
 
 
@@ -1100,6 +1178,7 @@ def lint_raw_capsule_records(
     expected_refs: Optional[Mapping[str, Sequence[str]]] = None,
     overview_children: Optional[Mapping[str, Sequence[str]]] = None,
     soft_cap_as_warning: bool = False,
+    compound_as_warning: bool = False,
 ) -> CapsuleLintReport:
     """Convenience wrapper around `CapsuleDataLinter().lint_raw_records(...)`."""
     return CapsuleDataLinter().lint_raw_records(
@@ -1109,6 +1188,7 @@ def lint_raw_capsule_records(
         expected_refs=expected_refs,
         overview_children=overview_children,
         soft_cap_as_warning=soft_cap_as_warning,
+        compound_as_warning=compound_as_warning,
     )
 
 

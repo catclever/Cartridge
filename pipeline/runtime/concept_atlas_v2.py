@@ -557,6 +557,13 @@ class AutoTermIndex:
     """
     Zero-alias, zero-blacklist full-text inverted index & `< 0.1ms` 1-hop mention scanner
     powered by `_AhoCorasickMatcher` (O(|text| + matches) single-pass lookup).
+
+    Task #038 enhancements:
+      - Automatic 2–3 char CJK subword expansion from unpunctuated 4–6 char compound titles
+        (gated by low corpus DF; strictly separated from `exact_title_to_capsules` and
+        `capsule_title_terms` so 1-hop scanning & `discover_overview_subsumed_children` remain clean).
+      - Corpus DF/IDF statistics (`total_docs`, `df_by_term`, `idf_by_term`, `low_df_terms`)
+        with `idf_excess(term)` and greedy non-overlapping character-span specificity bonus.
     """
 
     def __init__(
@@ -565,6 +572,10 @@ class AutoTermIndex:
         exact_title_to_capsules: Mapping[str, Sequence[str]],
         capsule_title_terms: Mapping[str, FrozenSet[str]],
         canonical_title_to_capsules: Optional[Mapping[str, Sequence[str]]] = None,
+        *,
+        capsule_subword_terms: Optional[Mapping[str, FrozenSet[str]]] = None,
+        total_docs: Optional[int] = None,
+        df_by_term: Optional[Mapping[str, int]] = None,
     ) -> None:
         self.term_to_capsules: Dict[str, Tuple[str, ...]] = {
             str(k): tuple(sorted(set(str(cid) for cid in v)))
@@ -579,6 +590,11 @@ class AutoTermIndex:
         self.capsule_title_terms: Dict[str, FrozenSet[str]] = {
             str(cid): frozenset(ts) for cid, ts in capsule_title_terms.items()
         }
+        self.capsule_subword_terms: Dict[str, FrozenSet[str]] = (
+            {str(cid): frozenset(ts) for cid, ts in capsule_subword_terms.items() if ts}
+            if capsule_subword_terms is not None
+            else {}
+        )
         self.canonical_title_to_capsules: Dict[str, Tuple[str, ...]] = (
             {
                 str(k): tuple(sorted(set(str(cid) for cid in v)))
@@ -588,6 +604,42 @@ class AutoTermIndex:
             if canonical_title_to_capsules is not None
             else {}
         )
+
+        # Derive corpus DF/IDF metadata (fully backward-compatible when omitted)
+        if total_docs is not None:
+            self.total_docs: int = max(0, int(total_docs))
+        else:
+            seen_docs: Set[str] = set(self.capsule_title_terms.keys())
+            for cids in self.term_to_capsules.values():
+                seen_docs.update(cids)
+            self.total_docs = len(seen_docs)
+
+        computed_df: Dict[str, int] = {
+            t: len(cids) for t, cids in self.term_to_capsules.items()
+        }
+        if df_by_term is not None:
+            for k, v in df_by_term.items():
+                ks = str(k).strip()
+                if ks:
+                    computed_df[ks] = max(0, int(v))
+        self.df_by_term: Dict[str, int] = computed_df
+
+        n_docs = float(max(1, self.total_docs))
+        self.idf_by_term: Dict[str, float] = {
+            t: math.log((n_docs + 1.0) / (float(df) + 1.0)) + 1.0
+            for t, df in self.df_by_term.items()
+        }
+        if self.total_docs >= 6:
+            self.low_df_terms: FrozenSet[str] = frozenset(
+                t
+                for t, df in self.df_by_term.items()
+                if (float(df) / float(self.total_docs)) < 0.30
+            )
+        else:
+            # Small synthetic packs (<6 docs): keep MMR new-term exemption active while
+            # `idf_excess()` still strictly returns 0.0.
+            self.low_df_terms = frozenset(self.term_to_capsules.keys())
+
         self._query_ac = _AhoCorasickMatcher(self.term_to_capsules.keys())
         self._hop_ac = _AhoCorasickMatcher(self.exact_title_to_capsules.keys())
         # Filter eligible canonical titles for Fix #2b exact-title priority boost
@@ -598,6 +650,36 @@ class AutoTermIndex:
             and ((_is_latin_term(t) and len(t) >= 4) or (not _is_latin_term(t) and len(t) >= 3))
         ]
         self._canonical_title_ac = _AhoCorasickMatcher(boost_titles)
+
+    def get_query_title_terms(self, capsule_id: str) -> FrozenSet[str]:
+        """Return direct title terms union admitted low-DF compound-title subwords for query matching."""
+        cid = str(capsule_id)
+        direct = self.capsule_title_terms.get(cid, frozenset())
+        subs = self.capsule_subword_terms.get(cid, frozenset())
+        if not subs:
+            return direct
+        if not direct:
+            return subs
+        return direct | subs
+
+    def idf_excess(self, term: str) -> float:
+        """
+        Normalized specificity excess in `[0.0, 1.0]` for `term`.
+        Returns `0.0` when `total_docs < 6`, `df / total_docs >= 0.30`, or dynamic range `<= 0.15`.
+        """
+        n = self.total_docs
+        if n < 6:
+            return 0.0
+        df = self.df_by_term.get(term)
+        if df is None or df <= 0 or (float(df) / float(n)) >= 0.30:
+            return 0.0
+        idf_floor = math.log((n + 1.0) / (0.30 * n + 1.0)) + 1.0
+        idf_max = math.log((n + 1.0) / 2.0) + 1.0
+        denom = idf_max - idf_floor
+        if denom <= 0.15:
+            return 0.0
+        idf_val = self.idf_by_term.get(term, math.log((n + 1.0) / (float(df) + 1.0)) + 1.0)
+        return max(0.0, min(1.0, (idf_val - idf_floor) / denom))
 
     @staticmethod
     def _extract_title_terms(title: str) -> List[str]:
@@ -636,20 +718,59 @@ class AutoTermIndex:
                 out.append(t)
         return out
 
+    @staticmethod
+    def _extract_title_subwords(title: str) -> List[str]:
+        """
+        Extract 2–3 char contiguous CJK subwords from unpunctuated 4–6 char compound segments
+        inside stripped capsule titles (e.g. `小羊嘴套` -> `小羊`, `嘴套`; `羊嘴套皮带` -> `皮带`).
+        """
+        cleaned = _TITLE_PREFIX_STRIP_RE.sub("", str(title or "").strip()).strip()
+        if not cleaned:
+            return []
+        out: List[str] = []
+        seen: Set[str] = set()
+        for view_seg in _TITLE_VIEW_SPLIT_RE.split(cleaned):
+            for seg in _TITLE_DELIM_RE.split(view_seg.strip()):
+                sg_strip = _TITLE_SUFFIX_STRIP_RE.sub("", seg.strip()).strip()
+                if not sg_strip:
+                    continue
+                for sub_m in re.finditer(r"[\u4e00-\u9fff]{4,6}", sg_strip):
+                    span = sub_m.group(0)
+                    span_len = len(span)
+                    for k in (2, 3):
+                        for i in range(span_len - k + 1):
+                            sub = span[i : i + k]
+                            if (
+                                sub not in seen
+                                and sub not in _GENERIC_TERM_STOPWORDS
+                                and not any(ch in _CJK_FUNC_CHARS for ch in sub)
+                            ):
+                                seen.add(sub)
+                                out.append(sub)
+        return out
+
     @classmethod
     def build_from_capsules(cls, capsules: Sequence[AtomicCapsuleSpec]) -> "AutoTermIndex":
         title_terms_by_cap: Dict[str, Set[str]] = {}
+        cand_subwords_by_cap: Dict[str, List[str]] = {}
+        subword_title_owners: Dict[str, Set[str]] = {}
         exact_title_map: Dict[str, Set[str]] = {}
         canonical_title_to_caps: Dict[str, Set[str]] = {}
         all_terms: Set[str] = set()
 
-        # Pass 1: Extract title terms & crisp canonical exact-title targets for 1-hop scanning
+        # Pass 1: Extract title terms, compound-title subword candidates & crisp canonical 1-hop targets
         split_exact_map: Dict[str, Set[str]] = {}
         canonical_titles: Dict[str, str] = {}
         for cap in capsules:
             t_terms = cls._extract_title_terms(cap.title)
             title_terms_by_cap[cap.capsule_id] = set(t_terms)
             all_terms.update(t_terms)
+
+            sub_cands = cls._extract_title_subwords(cap.title)
+            if sub_cands:
+                cand_subwords_by_cap[cap.capsule_id] = sub_cands
+                for sw in sub_cands:
+                    subword_title_owners.setdefault(sw, set()).add(cap.capsule_id)
 
             cleaned_title = _clean_canonical_title(cap.title)
             if len(cleaned_title) >= 2:
@@ -717,22 +838,61 @@ class AutoTermIndex:
             if len(cids) >= 2 or (term in cued_body_terms and len(term) <= 3):
                 all_terms.add(term)
 
+        # Gate ONLY auto-expanded subword-only terms by title-DF (direct title/body terms are never dropped)
+        n_caps = len(capsules)
+        subword_df_cap = max(4, min(64, int(0.18 * n_caps)))
+        subword_only_terms: Set[str] = {
+            sw
+            for sw, owners in subword_title_owners.items()
+            if sw not in all_terms and len(owners) <= subword_df_cap
+        }
+
         # Pass 3: Equal-footed full-text pooling across BOTH title AND body via Aho-Corasick O(N*L)
         term_to_caps: Dict[str, Set[str]] = {}
-        if all_terms:
-            build_ac = _AhoCorasickMatcher(sorted(all_terms))
+        pooled_vocab = all_terms | subword_only_terms
+        if pooled_vocab:
+            build_ac = _AhoCorasickMatcher(sorted(pooled_vocab))
             for cap in capsules:
                 full_txt = f"{cap.title}\n{cap.text}"
                 for hit in build_ac.find_matches(full_txt):
                     term_to_caps.setdefault(hit, set()).add(cap.capsule_id)
 
+        # Drop high-corpus-DF subword-only expansions (e.g. "独一无", "沙漠" >= 30%) so generic
+        # fragments never clutter term_to_capsules; direct title/body terms remain untouched.
+        if n_caps >= 6 and subword_only_terms:
+            for sw in subword_only_terms:
+                cids = term_to_caps.get(sw)
+                if cids is not None and (float(len(cids)) / float(n_caps)) >= 0.30:
+                    del term_to_caps[sw]
+
+        # Build capsule_subword_terms strictly from admitted low-DF subwords (separate from
+        # `capsule_title_terms` and `exact_title_to_capsules`).
+        admitted_subwords_by_cap: Dict[str, FrozenSet[str]] = {}
+        for cid, sw_list in cand_subwords_by_cap.items():
+            kept_sw = frozenset(
+                sw
+                for sw in sw_list
+                if sw in term_to_caps
+                and (
+                    n_caps < 6
+                    or (float(len(term_to_caps[sw])) / float(n_caps)) < 0.30
+                )
+            )
+            if kept_sw:
+                admitted_subwords_by_cap[cid] = kept_sw
+
+        final_term_map = {k: sorted(v) for k, v in term_to_caps.items()}
+        final_df_map = {k: len(v) for k, v in final_term_map.items()}
         return cls(
-            term_to_capsules={k: sorted(v) for k, v in term_to_caps.items()},
+            term_to_capsules=final_term_map,
             exact_title_to_capsules={k: sorted(v) for k, v in exact_title_map.items()},
             capsule_title_terms={k: frozenset(v) for k, v in title_terms_by_cap.items()},
             canonical_title_to_capsules={
                 k: sorted(v) for k, v in canonical_title_to_caps.items()
             },
+            capsule_subword_terms=admitted_subwords_by_cap,
+            total_docs=n_caps,
+            df_by_term=final_df_map,
         )
 
     def lookup_query_candidates(self, query_text: str) -> Tuple[List[str], List[str]]:
@@ -747,6 +907,102 @@ class AutoTermIndex:
         for term in matched_terms:
             cand_ids.update(self.term_to_capsules.get(term, ()))
         return matched_terms, sorted(cand_ids)
+
+    def compute_idf_specificity_bonus(
+        self,
+        query_text: str,
+        matched_terms: Sequence[str],
+        candidate_ids: Optional[Sequence[str]] = None,
+    ) -> Dict[str, float]:
+        """
+        Compute bounded per-capsule IDF specificity bonus in `(0.0, 0.15]` using greedy
+        non-overlapping character-span cover over `query_text` sorted by `(-idf, -len)` so
+        overlapping matches (e.g. `羊嘴套皮带`, `嘴套`, `皮带`) never double-count.
+        Weights:
+          - Title / admitted compound-title subword hit: `0.08 * idf_excess`
+          - Body-only hit: `0.05 * idf_excess`
+          - Total bonus per capsule capped at `0.15`.
+        """
+        q = str(query_text or "")
+        if not q or not matched_terms or self.total_docs < 6:
+            return {}
+        q_low = q.lower()
+        q_len = len(q_low)
+
+        cand_filter: Optional[Set[str]] = set(candidate_ids) if candidate_ids is not None else None
+        # Collect active low-DF terms with their character-span bitmasks
+        term_entries: List[Tuple[float, int, str, float, List[int]]] = []
+        seen_terms: Set[str] = set()
+        for raw_t in matched_terms:
+            term = str(raw_t or "")
+            if not term or term in seen_terms:
+                continue
+            seen_terms.add(term)
+            exc = self.idf_excess(term)
+            if exc <= 0.0:
+                continue
+            t_low = term.lower()
+            t_len = len(t_low)
+            is_lat = _is_latin_term(term)
+            span_masks: List[int] = []
+            start = 0
+            while start <= q_len - t_len:
+                pos = q_low.find(t_low, start)
+                if pos < 0:
+                    break
+                end = pos + t_len
+                if is_lat:
+                    left_ok = pos == 0 or not _is_ascii_word_char(q_low[pos - 1])
+                    right_ok = end == q_len or not _is_ascii_word_char(q_low[end])
+                    if not (left_ok and right_ok):
+                        start = pos + 1
+                        continue
+                # Bitmask covering character range [pos, end)
+                span_masks.append(((1 << t_len) - 1) << pos)
+                start = pos + t_len
+            if span_masks:
+                idf_val = float(self.idf_by_term.get(term, 0.0))
+                term_entries.append((idf_val, t_len, term, exc, span_masks))
+
+        if not term_entries:
+            return {}
+
+        # Sort by (-idf, -len) so the most specific, longest term claims overlapping spans first
+        term_entries.sort(key=lambda row: (-row[0], -row[1], row[2]))
+
+        used_masks: Dict[str, int] = {}
+        bonuses: Dict[str, float] = {}
+        cap_title_map = self.capsule_title_terms
+        cap_sub_map = self.capsule_subword_terms
+
+        for _idf_val, _t_len, term, exc, span_masks in term_entries:
+            owners = self.term_to_capsules.get(term, ())
+            if not owners:
+                continue
+            for cid in owners:
+                if cand_filter is not None and cid not in cand_filter:
+                    continue
+                cur_bonus = bonuses.get(cid, 0.0)
+                if cur_bonus >= 0.15:
+                    continue
+                u_mask = used_masks.get(cid, 0)
+                picked_mask = 0
+                for s_mask in span_masks:
+                    if (u_mask & s_mask) == 0:
+                        picked_mask = s_mask
+                        break
+                if picked_mask == 0:
+                    continue
+                used_masks[cid] = u_mask | picked_mask
+                is_title_hit = (term in cap_title_map.get(cid, ())) or (
+                    term in cap_sub_map.get(cid, ())
+                )
+                w = 0.08 if is_title_hit else 0.05
+                new_bonus = min(0.15, cur_bonus + w * exc)
+                if new_bonus > 0.0:
+                    bonuses[cid] = new_bonus
+
+        return bonuses
 
     def match_exact_canonical_titles(self, query_text: str) -> Dict[str, str]:
         """Return `{capsule_id: matched_canonical_title}` for Fix #2b exact canonical title boosts."""
@@ -948,6 +1204,7 @@ class ScoredCapsuleCandidate:
     subsumed_child_ids: Tuple[str, ...]
     content_ngrams: FrozenSet[str]
     title_terms: FrozenSet[str]
+    extra_query_terms: FrozenSet[str] = field(default_factory=frozenset)
 
 
 class DynamicCapsuleAbsorber:
@@ -1001,6 +1258,7 @@ class DynamicCapsuleAbsorber:
         max_active_override: Optional[int] = None,
         max_tokens_override: Optional[int] = None,
         user_text: str = "",
+        low_df_terms: Optional[FrozenSet[str]] = None,
     ) -> Dict[str, Any]:
         raw_mode = str(mode_override or self.policy.mode).strip()
         mode = _ABSORPTION_MODE_UPSTREAM_ALIASES.get(raw_mode, raw_mode)
@@ -1020,6 +1278,7 @@ class DynamicCapsuleAbsorber:
                 "absorbed_duplicate_ids": [],
                 "absorbed_child_ids": [],
                 "suppressed_overview_ids": [],
+                "mmr_coverage_exempt_ids": [],
                 "total_tokens": 0,
             }
 
@@ -1049,6 +1308,7 @@ class DynamicCapsuleAbsorber:
                 "absorbed_duplicate_ids": [],
                 "absorbed_child_ids": [],
                 "suppressed_overview_ids": [],
+                "mmr_coverage_exempt_ids": [],
                 "total_tokens": int(used_tok),
             }
 
@@ -1074,6 +1334,7 @@ class DynamicCapsuleAbsorber:
                 subsumed_child_ids=c.subsumed_child_ids,
                 content_ngrams=c.content_ngrams,
                 title_terms=c.title_terms,
+                extra_query_terms=c.extra_query_terms,
             )
             for c in visible
         }
@@ -1154,6 +1415,13 @@ class DynamicCapsuleAbsorber:
                         )
                     if should_override:
                         s_cand.score = max(float(s_cand.score), float(o_cand.score))
+                        # Propagate overridden objective card's query-term coverage onto subjective twin
+                        # so Stage 3b still grants low-DF coverage exemption when titles differ.
+                        s_cand.extra_query_terms = (
+                            s_cand.extra_query_terms
+                            | o_cand.title_terms
+                            | o_cand.extra_query_terms
+                        )
                         overridden_obj.append(cid)
                         del working[cid]
 
@@ -1245,18 +1513,38 @@ class DynamicCapsuleAbsorber:
 
         dedup_survivors: List[ScoredCapsuleCandidate] = []
         kept_indices: List[int] = []
+        stage3a_match_cache: Dict[str, bool] = {}
+
+        def _stage3a_elig_terms(c: ScoredCapsuleCandidate) -> Set[str]:
+            if not query_str:
+                return set()
+            out_t: Set[str] = set()
+            for t in c.title_terms | c.extra_query_terms:
+                if (
+                    len(t) >= 2
+                    and t not in _GENERIC_TERM_STOPWORDS
+                    and (low_df_terms is None or t in low_df_terms)
+                ):
+                    hit = stage3a_match_cache.get(t)
+                    if hit is None:
+                        hit = _match_term_in_text(t, query_str)
+                        stage3a_match_cache[t] = hit
+                    if hit:
+                        out_t.add(t)
+            return out_t
+
         for i_cand, cand in enumerate(ordered_all):
             dup_found = False
             cand_prec = int(SOURCE_PACK_PRECEDENCE.get(cand.capsule.source_pack, 0))
             w_cand = cand.content_ngrams
             len_cand = max(1, len(w_cand))
+            cand_elig_terms = _stage3a_elig_terms(cand) if query_str else set()
             for k_pos, kept in enumerate(dedup_survivors):
                 kept_prec = int(SOURCE_PACK_PRECEDENCE.get(kept.capsule.source_pack, 0))
-                eff_thr = (
-                    dup_thr
-                    if (cand.capsule.source_pack == "community_addon" and cand_prec < kept_prec)
-                    else same_tier_dup_thr
+                is_comm_lower = (
+                    cand.capsule.source_pack == "community_addon" and cand_prec < kept_prec
                 )
+                eff_thr = dup_thr if is_comm_lower else same_tier_dup_thr
                 cos = float(cos_mat[i_cand, kept_indices[k_pos]])
                 # Upper-bound short-circuit: even with 100% n-gram coverage, max redundancy is beta*cos + (1-beta)
                 if beta * cos + one_minus_beta < eff_thr:
@@ -1273,6 +1561,15 @@ class DynamicCapsuleAbsorber:
                     else:
                         max_r = beta * cos
                 if max_r >= eff_thr:
+                    # Preserve non-community candidates introducing a new low-DF query term so
+                    # Stage 3b can evaluate them under its coverage exemption.
+                    if (not is_comm_lower) and cand_elig_terms:
+                        kept_elig = _stage3a_elig_terms(kept)
+                        if any(
+                            not any(t == kt or t in kt for kt in kept_elig)
+                            for t in cand_elig_terms
+                        ):
+                            continue
                     kept.score = max(float(kept.score), float(cand.score))
                     absorbed_dups.append(cand.capsule.capsule_id)
                     dup_found = True
@@ -1290,6 +1587,7 @@ class DynamicCapsuleAbsorber:
             dup_threshold=dup_thr,
             mode=mode,
             user_text=query_str,
+            low_df_terms=low_df_terms,
         )
         res["overridden_objective_ids"] = sorted(set(overridden_obj))
         res["absorbed_duplicate_ids"] = sorted(set(absorbed_dups + res["absorbed_duplicate_ids"]))
@@ -1307,6 +1605,7 @@ class DynamicCapsuleAbsorber:
         dup_threshold: float,
         mode: str,
         user_text: str = "",
+        low_df_terms: Optional[FrozenSet[str]] = None,
     ) -> Dict[str, Any]:
         if not pool:
             return {
@@ -1316,6 +1615,7 @@ class DynamicCapsuleAbsorber:
                 "absorbed_duplicate_ids": [],
                 "absorbed_child_ids": [],
                 "suppressed_overview_ids": [],
+                "mmr_coverage_exempt_ids": [],
                 "total_tokens": 0,
             }
         # Fix #2a: Score is strictly primary; SOURCE_PACK_PRECEDENCE breaks exact ties ONLY.
@@ -1331,33 +1631,45 @@ class DynamicCapsuleAbsorber:
         selected: List[ScoredCapsuleCandidate] = [remaining.pop(0)]
         used_tok = int(selected[0].token_count)
         absorbed_dups: List[str] = []
+        mmr_coverage_exempt_ids: List[str] = []
         lam = float(self.policy.mmr_lambda)
         min_rel = float(self.policy.min_relative_score_ratio)
         query_str = str(user_text or "").strip()
         use_anti_padding = (mode == "hybrid_mmr_granularity_perspective") and bool(query_str)
+        match_cache: Dict[str, bool] = {}
+
+        def _is_elig_query_term(t: str) -> bool:
+            if (
+                len(t) < 2
+                or t in _GENERIC_TERM_STOPWORDS
+                or (low_df_terms is not None and t not in low_df_terms)
+            ):
+                return False
+            hit = match_cache.get(t)
+            if hit is None:
+                hit = _match_term_in_text(t, query_str)
+                match_cache[t] = hit
+            return hit
 
         while remaining and len(selected) < max_k:
             best_idx: Optional[int] = None
             best_mmr = -1e9
+            best_was_exempt = False
             to_drop: List[int] = []
             covered_user_terms: Set[str] = set()
             if use_anti_padding:
                 for sel in selected:
-                    for t in sel.title_terms:
-                        if (
-                            len(t) >= 2
-                            and t not in _GENERIC_TERM_STOPWORDS
-                            and _match_term_in_text(t, query_str)
-                        ):
+                    for t in sel.title_terms | sel.extra_query_terms:
+                        if _is_elig_query_term(t):
                             covered_user_terms.add(t)
             for idx, cand in enumerate(remaining):
+                introduces_new_user_term = False
                 if use_anti_padding:
+                    cand_terms = cand.title_terms | cand.extra_query_terms
                     introduces_new_user_term = any(
-                        len(t) >= 2
-                        and t not in _GENERIC_TERM_STOPWORDS
-                        and t not in covered_user_terms
-                        and _match_term_in_text(t, query_str)
-                        for t in cand.title_terms
+                        _is_elig_query_term(t)
+                        and not any(t == c or t in c for c in covered_user_terms)
+                        for t in cand_terms
                     )
                     if introduces_new_user_term:
                         if float(cand.score) < top_score * min_rel:
@@ -1381,25 +1693,29 @@ class DynamicCapsuleAbsorber:
                     int(SOURCE_PACK_PRECEDENCE.get(sel.capsule.source_pack, 0))
                     for sel in selected
                 )
-                eff_drop_thr = (
-                    dup_threshold
-                    if (cand.capsule.source_pack == "community_addon" and cand_prec < max_sel_prec)
-                    else max(dup_threshold + 0.26, 0.78)
+                is_comm_lower_dup = (
+                    cand.capsule.source_pack == "community_addon" and cand_prec < max_sel_prec
                 )
-                if max_red >= eff_drop_thr:
+                eff_drop_thr = dup_threshold if is_comm_lower_dup else max(dup_threshold + 0.26, 0.78)
+                coverage_exempt = use_anti_padding and introduces_new_user_term and (not is_comm_lower_dup)
+                if max_red >= eff_drop_thr and not coverage_exempt:
                     to_drop.append(idx)
                     absorbed_dups.append(cand.capsule.capsule_id)
                     continue
+                eff_red = 0.0 if coverage_exempt else max_red
                 norm_rel = float(cand.score) / top_score
-                mmr_val = lam * norm_rel - (1.0 - lam) * max_red
+                mmr_val = lam * norm_rel - (1.0 - lam) * eff_red
                 if mmr_val > best_mmr:
                     best_mmr = mmr_val
                     best_idx = idx
+                    best_was_exempt = coverage_exempt
             if best_idx is None:
                 for d_i in reversed(to_drop):
                     remaining.pop(d_i)
                 break
             chosen = remaining[best_idx]
+            if best_was_exempt:
+                mmr_coverage_exempt_ids.append(chosen.capsule.capsule_id)
             drop_set = set(to_drop) | {best_idx}
             remaining = [c for i, c in enumerate(remaining) if i not in drop_set]
             selected.append(chosen)
@@ -1412,6 +1728,7 @@ class DynamicCapsuleAbsorber:
             "absorbed_duplicate_ids": sorted(set(absorbed_dups)),
             "absorbed_child_ids": [],
             "suppressed_overview_ids": [],
+            "mmr_coverage_exempt_ids": sorted(set(mmr_coverage_exempt_ids)),
             "total_tokens": int(used_tok),
         }
 
@@ -1488,6 +1805,7 @@ class OneHopEntityFollower:
         remaining_slots: Optional[int] = None,
         remaining_token_budget: Optional[int] = None,
         exclude_terms: Optional[Sequence[str]] = None,
+        exclude_capsule_ids: Optional[Sequence[str]] = None,
         user_text: str = "",
     ) -> Dict[str, Any]:
         mode = str(mode_override or self.policy.mode).strip()
@@ -1531,11 +1849,12 @@ class OneHopEntityFollower:
             }
 
         # Deduplicate 1-hop targets and enforce stage/visibility/perspective override
+        excluded_cids = {str(c) for c in (exclude_capsule_ids or ())}
         cand_ids: List[str] = []
         seen_cids: Set[str] = set()
         for _term, targets in filtered_mentions:
             for cid in targets:
-                if cid in seen_cids or cid in primary_ids:
+                if cid in seen_cids or cid in primary_ids or cid in excluded_cids:
                     continue
                 cap = capsule_lookup.get(cid)
                 if cap is None or cap.source_pack == "community_addon":
@@ -1547,13 +1866,19 @@ class OneHopEntityFollower:
                 seen_cids.add(cid)
                 cand_ids.append(cid)
 
-        # If a subjective twin exists in the candidate pool, drop its objective counterpart
+        # If a subjective twin exists in `primary_capsules` OR the 1-hop candidate pool,
+        # drop its objective counterpart so 1-hop never leaks a Stage-1-overridden secret!
         subj_topics = {
+            cap.perspective_topic_key
+            for cap in primary_capsules
+            if cap.is_subjective_for(active_persona) and cap.perspective_topic_key
+        }
+        subj_topics.update(
             capsule_lookup[cid].perspective_topic_key
             for cid in cand_ids
             if capsule_lookup[cid].is_subjective_for(active_persona)
             and capsule_lookup[cid].perspective_topic_key
-        }
+        )
         cand_ids = [
             cid
             for cid in cand_ids
@@ -2772,6 +3097,8 @@ def default_concept_atlas_telemetry(enabled: bool = False) -> Dict[str, Any]:
         "pool_ids": [],
         "co_pulled_ids": [],
         "title_exact_boosted_ids": [],
+        "idf_boosted_ids": [],
+        "mmr_coverage_exempt_ids": [],
         "overridden_objective_ids": [],
         "suppressed_overview_ids": [],
         "absorbed_child_ids": [],
@@ -3166,10 +3493,13 @@ class ConceptAtlasV2Router:
         exact_title_hits: Mapping[str, str],
         max_k: int = 3,
         active_persona: Optional[str] = None,
-    ) -> Tuple[List[ScoredCapsuleCandidate], List[str]]:
+        query_text: str = "",
+        matched_terms: Sequence[str] = (),
+    ) -> Tuple[List[ScoredCapsuleCandidate], List[str], List[str]]:
         """
         Build `ScoredCapsuleCandidate` entries applying Fix #2b (bounded exact canonical `title`
-        match priority boost after the world/deadzone gate passes) and O(M log M) shortlist
+        match priority boost after the world/deadzone gate passes), Task #038 bounded IDF
+        specificity bonus (non-overlapping character-span cover), and O(M log M) shortlist
         pruning so `DynamicCapsuleAbsorber` stays strictly sub-millisecond even when a broad
         entity matches thousands of capsules in a 5k-capsule atlas.
         """
@@ -3177,13 +3507,22 @@ class ConceptAtlasV2Router:
         # 1. Problem fixed: When a common world term matches 2,000+ capsules in `pool_ids`, passing
         #    all 2,000 candidates into `DynamicCapsuleAbsorber` triggered O(|pool|^2) pairwise
         #    redundancy checks (~15s/turn instead of < 10ms/turn).
-        # 2. Method used: Apply exact-title boosts in O(|pool|), then shortlist the top
-        #    `max(48, max_k * 12)` scored candidates PLUS all exact-title hits, co-pulled
-        #    subjective twins, and linked overview/child capsules before 3-stage absorption.
-        # 3. Caveat: Never prunes exact-title matches or same-topic subjective override pairs.
+        # 2. Method used: Apply exact-title boosts and bounded IDF bonuses in O(|pool|), then
+        #    shortlist the top `max(48, max_k * 12)` scored candidates PLUS all exact-title hits,
+        #    high-IDF boosted hits, co-pulled subjective twins, and linked overview/child capsules
+        #    before 3-stage absorption.
+        # 3. Caveat: Never prunes exact-title matches, IDF-boosted hits, or same-topic subjective twins.
         assert self.config.auto_index is not None
+        idf_bonuses = (
+            self.config.auto_index.compute_idf_specificity_bonus(
+                query_text, matched_terms, candidate_ids
+            )
+            if query_text and matched_terms
+            else {}
+        )
         ranked_rows: List[Tuple[float, int, str, bool]] = []
         boosted_ids: List[str] = []
+        idf_boosted_ids: List[str] = []
         for cid in candidate_ids:
             idx = self.config.get_index(cid)
             if idx is None:
@@ -3196,6 +3535,10 @@ class ConceptAtlasV2Router:
                 boost = 0.08 if len(matched_title) <= 4 else 0.12
                 score += boost
                 boosted_ids.append(cid)
+            idf_bonus = float(idf_bonuses.get(cid, 0.0))
+            if idf_bonus > 0.0:
+                score += idf_bonus
+                idf_boosted_ids.append(cid)
             prec = int(SOURCE_PACK_PRECEDENCE.get(entry.capsule.source_pack, 0))
             ranked_rows.append((score, prec, cid, is_boosted))
 
@@ -3204,6 +3547,12 @@ class ConceptAtlasV2Router:
             ranked_rows.sort(key=lambda r: (-r[0], -r[1], r[2]))
             keep_cids: Set[str] = {r[2] for r in ranked_rows[:shortlist_cap]}
             keep_cids.update(boosted_ids)
+            if idf_boosted_ids:
+                top_idf_keep = sorted(
+                    idf_boosted_ids,
+                    key=lambda cid: (-float(idf_bonuses.get(cid, 0.0)), cid),
+                )[:shortlist_cap]
+                keep_cids.update(top_idf_keep)
             # Preserve subjective override twins & overview/child links for retained candidates
             pool_lookup = {r[2] for r in ranked_rows}
             retained_ptks: Set[str] = set()
@@ -3246,9 +3595,12 @@ class ConceptAtlasV2Router:
                     title_terms=self.config.auto_index.capsule_title_terms.get(
                         cid, frozenset()
                     ),
+                    extra_query_terms=self.config.auto_index.capsule_subword_terms.get(
+                        cid, frozenset()
+                    ),
                 )
             )
-        return scored, sorted(set(boosted_ids))
+        return scored, sorted(set(boosted_ids)), sorted(set(idf_boosted_ids))
 
     def _clip_primary_to_budget(
         self,
@@ -3327,6 +3679,7 @@ class ConceptAtlasV2Router:
         pool_ids: List[str] = []
         co_pulled_ids: List[str] = []
         title_exact_boosted_ids: List[str] = []
+        idf_boosted_ids: List[str] = []
         sem_scores: Dict[str, float] = {}
         sim_deadzone = 0.35
 
@@ -3421,13 +3774,18 @@ class ConceptAtlasV2Router:
                         world_ok = False
 
                     if world_ok:
-                        # Stage 3: Fix #2b Exact Title Boost + Three-Stage DynamicCapsuleAbsorber
-                        scored_cands, title_exact_boosted_ids = self._build_scored_candidates(
-                            pool_ids,
-                            sem_scores,
-                            exact_title_hits=exact_title_hits,
-                            max_k=eff_max_k,
-                            active_persona=active_persona,
+                        # Stage 3: Fix #2b Exact Title Boost + Task #038 IDF Specificity Bonus
+                        # + Three-Stage DynamicCapsuleAbsorber with low-DF MMR coverage exemption
+                        scored_cands, title_exact_boosted_ids, idf_boosted_ids = (
+                            self._build_scored_candidates(
+                                pool_ids,
+                                sem_scores,
+                                exact_title_hits=exact_title_hits,
+                                max_k=eff_max_k,
+                                active_persona=active_persona,
+                                query_text=user_txt,
+                                matched_terms=matched_terms,
+                            )
                         )
                         abs_audit = self.absorber.select(
                             scored_cands,
@@ -3436,6 +3794,7 @@ class ConceptAtlasV2Router:
                             max_active_override=eff_max_k,
                             max_tokens_override=eff_max_tok,
                             user_text=user_txt,
+                            low_df_terms=self.config.auto_index.low_df_terms,
                         )
                         primary_ids = list(abs_audit["selected_ids"])
                     else:
@@ -3494,12 +3853,16 @@ class ConceptAtlasV2Router:
                                         use_dual_world=use_dual_world,
                                     )
                                 )
-                            scored_cands, title_exact_boosted_ids = self._build_scored_candidates(
-                                top_global_ids,
-                                sem_scores,
-                                exact_title_hits=exact_title_hits,
-                                max_k=eff_max_k,
-                                active_persona=active_persona,
+                            scored_cands, title_exact_boosted_ids, idf_boosted_ids = (
+                                self._build_scored_candidates(
+                                    top_global_ids,
+                                    sem_scores,
+                                    exact_title_hits=exact_title_hits,
+                                    max_k=eff_max_k,
+                                    active_persona=active_persona,
+                                    query_text=user_txt,
+                                    matched_terms=matched_terms,
+                                )
                             )
                             abs_audit = self.absorber.select(
                                 scored_cands,
@@ -3508,6 +3871,7 @@ class ConceptAtlasV2Router:
                                 max_active_override=eff_max_k,
                                 max_tokens_override=eff_max_tok,
                                 user_text=user_txt,
+                                low_df_terms=self.config.auto_index.low_df_terms,
                             )
                             primary_ids = list(abs_audit["selected_ids"])
                         else:
@@ -3573,6 +3937,11 @@ class ConceptAtlasV2Router:
                             )
                         )
 
+                overridden_for_hop = (
+                    abs_audit.get("overridden_objective_ids") or ()
+                    if isinstance(abs_audit, Mapping)
+                    else ()
+                )
                 hop_audit = self.follower.follow(
                     primary_caps,
                     self.config.auto_index,
@@ -3585,6 +3954,7 @@ class ConceptAtlasV2Router:
                     remaining_slots=remaining_slots,
                     remaining_token_budget=remaining_tokens,
                     exclude_terms=matched_terms,
+                    exclude_capsule_ids=overridden_for_hop,
                     user_text=user_txt,
                 )
                 followed_ids = list(hop_audit["followed_ids"])
@@ -3665,6 +4035,11 @@ class ConceptAtlasV2Router:
             if isinstance(abs_audit, Mapping)
             else []
         )
+        mmr_coverage_exempt_ids = (
+            list(abs_audit.get("mmr_coverage_exempt_ids") or ())
+            if isinstance(abs_audit, Mapping)
+            else []
+        )
 
         tel = default_concept_atlas_telemetry(enabled=True)
         tel.update(
@@ -3682,6 +4057,8 @@ class ConceptAtlasV2Router:
                 "pool_ids": list(pool_ids),
                 "co_pulled_ids": list(co_pulled_ids),
                 "title_exact_boosted_ids": list(title_exact_boosted_ids),
+                "idf_boosted_ids": list(idf_boosted_ids),
+                "mmr_coverage_exempt_ids": mmr_coverage_exempt_ids,
                 "overridden_objective_ids": overridden_obj_ids,
                 "suppressed_overview_ids": suppressed_ov_ids,
                 "absorbed_child_ids": absorbed_ch_ids,
@@ -3721,6 +4098,8 @@ class ConceptAtlasV2Router:
             "pool_ids": list(pool_ids),
             "co_pulled_ids": list(co_pulled_ids),
             "title_exact_boosted_ids": list(title_exact_boosted_ids),
+            "idf_boosted_ids": list(idf_boosted_ids),
+            "mmr_coverage_exempt_ids": mmr_coverage_exempt_ids,
             "overridden_objective_ids": overridden_obj_ids,
             "suppressed_overview_ids": suppressed_ov_ids,
             "absorbed_child_ids": absorbed_ch_ids,
@@ -3766,6 +4145,8 @@ class ConceptAtlasV2Router:
             "matched_terms": list(matched_terms),
             "co_pulled_ids": list(co_pulled_ids),
             "title_exact_boosted_ids": list(title_exact_boosted_ids),
+            "idf_boosted_ids": list(idf_boosted_ids),
+            "mmr_coverage_exempt_ids": mmr_coverage_exempt_ids,
             "absorption_audit": abs_audit,
             "one_hop_audit": hop_audit,
             "focus_audit": focus_audit,
@@ -3822,6 +4203,8 @@ def _make_concept_atlas_short_route(
         "final_capsule_ids": [],
         "co_pulled_ids": [],
         "title_exact_boosted_ids": [],
+        "idf_boosted_ids": [],
+        "mmr_coverage_exempt_ids": [],
         "afterglow_impulses": {},
         "explain": {"short_circuit_reason": str(short_circuit_reason)},
         "telemetry": tel,
