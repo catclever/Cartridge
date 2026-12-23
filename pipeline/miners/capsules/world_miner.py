@@ -727,7 +727,17 @@ async def _mine_capsules_async(
     repair_fixed_count = 0
     if auto_repair:
         issues_by_id: Dict[str, List[Dict[str, Any]]] = {}
-        for issue in list(pre_lint_report.errors) + list(pre_lint_report.warnings):
+        repair_candidates = (
+            list(pre_lint_report.errors)
+            + list(pre_lint_report.warnings)
+            + [
+                adv
+                for adv in getattr(pre_lint_report, "advisories", ())
+                if adv.get("code") == "COMPOUND_MULTI_ENTITY_SENTENCE_ADVISORY"
+                and adv.get("severity") != "warning"
+            ]
+        )
+        for issue in repair_candidates:
             cid = issue.get("capsule_id")
             if cid and issue.get("code") in _REPAIRABLE_ISSUE_CODES:
                 issues_by_id.setdefault(cid, []).append(dict(issue))

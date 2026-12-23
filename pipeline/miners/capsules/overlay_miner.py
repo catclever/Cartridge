@@ -584,7 +584,17 @@ async def mine_persona_overlay_async(
     if auto_repair and overlay_records:
         ov_rec_by_id = {r["capsule_id"]: r for r in overlay_records}
         ov_issues_by_id: Dict[str, List[Dict[str, Any]]] = {}
-        for issue in list(pre_merged_lint.errors) + list(pre_merged_lint.warnings):
+        ov_repair_candidates = (
+            list(pre_merged_lint.errors)
+            + list(pre_merged_lint.warnings)
+            + [
+                adv
+                for adv in getattr(pre_merged_lint, "advisories", ())
+                if adv.get("code") == "COMPOUND_MULTI_ENTITY_SENTENCE_ADVISORY"
+                and adv.get("severity") != "warning"
+            ]
+        )
+        for issue in ov_repair_candidates:
             cid = issue.get("capsule_id")
             if cid in ov_rec_by_id and issue.get("code") in _REPAIRABLE_ISSUE_CODES:
                 ov_issues_by_id.setdefault(cid, []).append(dict(issue))

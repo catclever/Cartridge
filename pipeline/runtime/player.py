@@ -1741,6 +1741,7 @@ class CartridgePlayer:
         pool_ids = list(_pick("pool_ids", []))
         co_pulled_ids = list(_pick("co_pulled_ids", []))
         title_boosted_ids = list(_pick("title_exact_boosted_ids", []))
+        idf_boosted_ids = list(_pick("idf_boosted_ids", []))
         overridden_obj = list(
             _pick("overridden_objective_ids", abs_audit.get("overridden_objective_ids", []))
         )
@@ -1752,6 +1753,9 @@ class CartridgePlayer:
         )
         absorbed_dup = list(
             _pick("absorbed_duplicate_ids", abs_audit.get("absorbed_duplicate_ids", []))
+        )
+        mmr_coverage_exempt_ids = list(
+            _pick("mmr_coverage_exempt_ids", abs_audit.get("mmr_coverage_exempt_ids", []))
         )
         primary_ids = list(_pick("selected_primary_ids", []))
         followed_1hop = list(_pick("followed_1hop_ids", []))
@@ -1770,12 +1774,17 @@ class CartridgePlayer:
             f"[ConceptAtlas v2.4 Provenance | router={router_mode} | 1hop={one_hop_mode}]",
             f"  - Gate       : world_prob={world_prob:.4f} | sim_deadzone={sim_deadzone:.4f} | latency_ms={latency_ms:.3f}",
             f"  - Retrieval  : matched_terms={matched_terms} | pool_ids={pool_ids}",
-            f"  - Boost/Pull : co_pulled_ids={co_pulled_ids} | title_exact_boosted_ids={title_boosted_ids}",
+            (
+                f"  - Boost/Pull : co_pulled_ids={co_pulled_ids} | "
+                f"title_exact_boosted_ids={title_boosted_ids} | "
+                f"idf_boosted_ids={idf_boosted_ids}"
+            ),
             (
                 f"  - Absorption : overridden_objective_ids={overridden_obj} | "
                 f"suppressed_overview_ids={suppressed_ov} | "
                 f"absorbed_child_ids={absorbed_child} | "
-                f"absorbed_duplicate_ids={absorbed_dup}"
+                f"absorbed_duplicate_ids={absorbed_dup} | "
+                f"mmr_coverage_exempt_ids={mmr_coverage_exempt_ids}"
             ),
             f"  - Selection  : primary_ids={primary_ids} | followed_1hop_ids={followed_1hop} | final_ids={final_ids}",
             f"  - Focus/Tok  : focus_slots={focus_slots} (action={focus_action}) | tokens={cap_tokens}/{max_tokens}",

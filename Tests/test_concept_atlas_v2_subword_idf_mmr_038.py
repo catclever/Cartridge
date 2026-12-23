@@ -25,9 +25,29 @@ if _REPO_ROOT not in sys.path:
 
 from pipeline.miners.capsules.linter import (  # noqa: E402
     CapsuleDataLinter,
+    lint_capsule_pack,
     lint_raw_capsule_records,
 )
-from pipeline.miners.capsules.schema import AtomicCapsuleSpec  # noqa: E402
+from pipeline.miners.capsules.overlay_miner import mine_persona_overlay  # noqa: E402
+from pipeline.miners.capsules.prompts import (  # noqa: E402
+    _EXTRACT_USER_EN,
+    _EXTRACT_USER_ZH,
+    _OVERLAY_USER_EN,
+    _OVERLAY_USER_ZH,
+    _REPAIR_USER_EN,
+    _REPAIR_USER_ZH,
+    _SVO_USER_EN,
+    _SVO_USER_ZH,
+    _SYNTH_USER_EN,
+    _SYNTH_USER_ZH,
+)
+from pipeline.miners.capsules.schema import (  # noqa: E402
+    AtomicCapsuleSpec,
+    ConceptCapsulePack,
+    merge_capsule_packs,
+)
+from pipeline.miners.capsules.stage_splitter import _REPAIRABLE_ISSUE_CODES  # noqa: E402
+from pipeline.miners.capsules.world_miner import mine_capsules_from_book  # noqa: E402
 from pipeline.runtime.concept_atlas_v2 import (  # noqa: E402
     AutoTermIndex,
     CompiledCapsuleMeta,
@@ -574,6 +594,278 @@ class TestLinterCompoundMultiEntityAdvisory(unittest.TestCase):
         # Clean 2-sentence subjective override MUST NOT be flagged
         self.assertNotIn("ov_小王子_muzzle_strap_confidence_s4", flagged)
         self.assertTrue(rep.passed)
+
+
+class TestMinerCompoundAdvisoryAutoRepairAndPrompts(unittest.TestCase):
+    """Task #039: Verify Single-Event Short Sentence prompts & miner auto_repair on compound advisories."""
+
+    def test_prompts_and_repairable_codes_include_single_event_and_compound_advisory(self) -> None:
+        self.assertIn("COMPOUND_MULTI_ENTITY_SENTENCE_ADVISORY", _REPAIRABLE_ISSUE_CODES)
+
+        for tmpl in (_EXTRACT_USER_ZH, _OVERLAY_USER_ZH, _SYNTH_USER_ZH, _SVO_USER_ZH):
+            self.assertIn("单句单事", tmpl)
+            self.assertIn("分号", tmpl)
+
+        for tmpl in (_EXTRACT_USER_EN, _OVERLAY_USER_EN, _SYNTH_USER_EN, _SVO_USER_EN):
+            self.assertIn("Single-Event Short Sentence", tmpl)
+            self.assertIn("semicolon", tmpl.lower())
+
+        self.assertIn("COMPOUND_MULTI_ENTITY_SENTENCE_ADVISORY", _REPAIR_USER_ZH)
+        self.assertIn("单句单事", _REPAIR_USER_ZH)
+        self.assertIn("COMPOUND_MULTI_ENTITY_SENTENCE_ADVISORY", _REPAIR_USER_EN)
+        self.assertIn("single-event short sentences", _REPAIR_USER_EN.lower())
+
+    def test_world_miner_auto_repair_triggers_on_compound_advisory(self) -> None:
+        book_text = (
+            "== STAGE 1: 暴风雨前夜 ==\n"
+            "西海岸矗立着星辰灯塔，守灯人持有青铜罗盘与银色怀表。"
+            "在暴雨夜航行期间，老船长带着这些信物穿过暗礁航道抵达旧港并核对航标。"
+        )
+
+        class _WorldCompoundMockLLM:
+            def __init__(self) -> None:
+                self.repair_diagnostics: List[str] = []
+
+            async def chat(self, messages: Sequence[Dict[str, str]], **kwargs: Any) -> str:
+                user_msg = messages[-1]["content"]
+                if "[PASS_TYPE]: CHUNK_EXTRACTION" in user_msg:
+                    return json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "topic_key": "starlight_lighthouse",
+                                    "canonical_title": "星辰灯塔",
+                                    "granularity": "detail",
+                                    "salience": "core",
+                                    "prose_summary": "星辰灯塔矗立在西海岸高耸的玄武岩峭壁上。守灯人每晚都会准时点亮主灯，为深夜归航的商船指引安全航道。",
+                                    "linked_titles": [],
+                                    "supersedes_topic": None,
+                                    "afterglow_impulse": {"warmth": 0.4},
+                                },
+                                {
+                                    "topic_key": "bronze_compass",
+                                    "canonical_title": "青铜罗盘",
+                                    "granularity": "detail",
+                                    "salience": "core",
+                                    "prose_summary": "青铜罗盘是旧海商留给后人的精密航海器物。无论风暴多么猛烈，它的指针在黑夜里依然能稳定指向正北方向。",
+                                    "linked_titles": [],
+                                    "supersedes_topic": None,
+                                    "afterglow_impulse": {},
+                                },
+                                {
+                                    "topic_key": "silver_pocket_watch",
+                                    "canonical_title": "银色怀表",
+                                    "granularity": "detail",
+                                    "salience": "core",
+                                    "prose_summary": "银色怀表精致的表盖上镌刻着旧港商会的古老徽记。只要将发条彻底上满，这枚怀表便能持续准确走时整整三天三夜。",
+                                    "linked_titles": [],
+                                    "supersedes_topic": None,
+                                    "afterglow_impulse": {},
+                                },
+                                {
+                                    "topic_key": "storm_night_voyage",
+                                    "canonical_title": "暴雨夜航行",
+                                    "granularity": "detail",
+                                    "salience": "core",
+                                    "prose_summary": (
+                                        "暴雨夜里老船长带着星辰灯塔旧图、青铜罗盘与银色怀表冒雨穿过险峻的暗礁航道；"
+                                        "抵达旧港码头后他迅速将全部信物妥善封存进铁盒，并叮嘱学徒明日清晨立刻核对航标。"
+                                    ),
+                                    "linked_titles": ["星辰灯塔", "青铜罗盘", "银色怀表"],
+                                    "supersedes_topic": None,
+                                    "afterglow_impulse": {"vigilance": 0.6},
+                                },
+                            ]
+                        },
+                        ensure_ascii=False,
+                    )
+                if "[PASS_TYPE]: STAGE_SYNTHESIS" in user_msg:
+                    return "{}"
+                if "[PASS_TYPE]: LINT_REPAIR_PASS" in user_msg:
+                    seg = (
+                        user_msg.split("待修复胶囊及诊断：\n", 1)[1]
+                        .split("\n\n严格输出 JSON：", 1)[0]
+                        .strip()
+                    )
+                    repaired = []
+                    for item in json.loads(seg):
+                        for diag in item.get("diagnostics") or ():
+                            self.repair_diagnostics.append(diag.get("code", ""))
+                        repaired.append(
+                            {
+                                "capsule_id": item["capsule_id"],
+                                "title": item["title"],
+                                "text": (
+                                    "暴雨夜里老船长对照星辰灯塔旧图确认航向。他依托青铜罗盘稳稳穿过险峻的暗礁航道。"
+                                    "船只靠岸后他收好银色怀表，并叮嘱学徒明晨核对旧港航标。"
+                                ),
+                            }
+                        )
+                    return json.dumps({"capsules": repaired}, ensure_ascii=False)
+                return "{}"
+
+        # 1. With auto_repair=True, COMPOUND_MULTI_ENTITY_SENTENCE_ADVISORY triggers repair and clears
+        mock_repair = _WorldCompoundMockLLM()
+        pack, report = mine_capsules_from_book(
+            book_text,
+            mock_repair,
+            world_id="mist_harbor",
+            language="zh",
+            auto_repair=True,
+            strict_lint=True,
+        )
+        self.assertIn("COMPOUND_MULTI_ENTITY_SENTENCE_ADVISORY", mock_repair.repair_diagnostics)
+        self.assertTrue(report["repair_attempted"])
+        self.assertEqual(report["repair_fixed_count"], 1)
+        self.assertTrue(report["linter_report"]["passed"])
+        final_adv_codes = [
+            a["code"] for a in report["linter_report"].get("advisories", ())
+        ]
+        self.assertNotIn("COMPOUND_MULTI_ENTITY_SENTENCE_ADVISORY", final_adv_codes)
+        voyage_cap = next(c for c in pack.capsules if c.title == "暴雨夜航行")
+        self.assertNotIn("；", voyage_cap.text)
+
+        # 2. With auto_repair=False, advisory remains non-blocking even with strict_lint=True
+        mock_no_repair = _WorldCompoundMockLLM()
+        _, no_rep_report = mine_capsules_from_book(
+            book_text,
+            mock_no_repair,
+            world_id="mist_harbor",
+            language="zh",
+            auto_repair=False,
+            strict_lint=True,
+        )
+        self.assertFalse(no_rep_report["repair_attempted"])
+        self.assertEqual(mock_no_repair.repair_diagnostics, [])
+        self.assertTrue(no_rep_report["linter_report"]["passed"])
+        self.assertIn(
+            "COMPOUND_MULTI_ENTITY_SENTENCE_ADVISORY",
+            [a["code"] for a in no_rep_report["linter_report"].get("advisories", ())],
+        )
+
+    def test_overlay_miner_auto_repair_triggers_on_compound_advisory(self) -> None:
+        wb_pack = ConceptCapsulePack(
+            pack_id="harbor_wb",
+            world_id="mist_harbor",
+            capsules=[
+                AtomicCapsuleSpec(
+                    capsule_id="ent_lighthouse",
+                    title="星辰灯塔",
+                    text="星辰灯塔矗立在西海岸高耸的玄武岩峭壁上。守灯人每晚都会准时点亮主灯，为深夜归航的商船指引安全航道。",
+                    source_pack="world_base",
+                    granularity="detail",
+                    min_stage=1,
+                    max_stage=2,
+                    perspective="objective",
+                ),
+                AtomicCapsuleSpec(
+                    capsule_id="ent_compass",
+                    title="青铜罗盘",
+                    text="青铜罗盘是旧海商留给后人的精密航海器物。无论风暴多么猛烈，它的指针在黑夜里依然能稳定指向正北方向。",
+                    source_pack="world_base",
+                    granularity="detail",
+                    min_stage=1,
+                    max_stage=2,
+                    perspective="objective",
+                ),
+                AtomicCapsuleSpec(
+                    capsule_id="ent_watch",
+                    title="银色怀表",
+                    text="银色怀表精致的表盖上镌刻着旧港商会的古老徽记。只要将发条彻底上满，这枚怀表便能持续准确走时整整三天三夜。",
+                    source_pack="world_base",
+                    granularity="detail",
+                    min_stage=1,
+                    max_stage=2,
+                    perspective="objective",
+                ),
+                AtomicCapsuleSpec(
+                    capsule_id="ent_voyage",
+                    title="暴雨夜航行",
+                    text="暴雨夜里老船长暗中将旧港密信藏入夹层并驾船返航。他在甲板上看似镇定自若，实则早已计划交出商会控制权。",
+                    source_pack="world_base",
+                    granularity="detail",
+                    min_stage=1,
+                    max_stage=2,
+                    perspective="objective",
+                ),
+            ],
+            stage_labels={"1": "Stage 1", "2": "Stage 2"},
+            metadata={"language": "zh", "pack_role": "world_base"},
+        )
+
+        class _OverlayCompoundMockLLM:
+            def __init__(self) -> None:
+                self.repair_diagnostics: List[str] = []
+
+            async def chat(self, messages: Sequence[Dict[str, str]], **kwargs: Any) -> str:
+                user_msg = messages[-1]["content"]
+                if "[PASS_TYPE]: PERSONA_OVERLAY_PASS" in user_msg:
+                    return json.dumps(
+                        {
+                            "overrides": [
+                                {
+                                    "target_capsule_id": "ent_voyage",
+                                    "perspective_topic_key": "voyage_surface_duty",
+                                    "subjective_title": "暴雨夜航行中的例行巡检",
+                                    "subjective_text": (
+                                        "学徒深信老船长在暴雨夜航行时只是带着星辰灯塔旧图、青铜罗盘与银色怀表穿过暗礁；"
+                                        "靠港后船长照常清理甲板并认真清点木箱货单，准备明日清晨按照惯例核对码头灯号。"
+                                    ),
+                                    "min_stage": 1,
+                                    "max_stage": 1,
+                                    "afterglow_impulse": {"warmth": 0.5},
+                                    "reason": "Apprentice only sees routine navigation at stage 1",
+                                }
+                            ]
+                        },
+                        ensure_ascii=False,
+                    )
+                if "[PASS_TYPE]: LINT_REPAIR_PASS" in user_msg:
+                    seg = (
+                        user_msg.split("待修复胶囊及诊断：\n", 1)[1]
+                        .split("\n\n严格输出 JSON：", 1)[0]
+                        .strip()
+                    )
+                    repaired = []
+                    for item in json.loads(seg):
+                        for diag in item.get("diagnostics") or ():
+                            self.repair_diagnostics.append(diag.get("code", ""))
+                        repaired.append(
+                            {
+                                "capsule_id": item["capsule_id"],
+                                "title": item["title"],
+                                "text": (
+                                    "学徒看见老船长在暴雨夜航行中对照星辰灯塔旧图确认航线。"
+                                    "船长稳稳握着青铜罗盘带领船员穿过暗礁。靠港后他收起银色怀表并吩咐明晨例行核对灯号。"
+                                ),
+                            }
+                        )
+                    return json.dumps({"capsules": repaired}, ensure_ascii=False)
+                return "{}"
+
+        mock_ov = _OverlayCompoundMockLLM()
+        ov_pack, linked_wb, ov_report = mine_persona_overlay(
+            wb_pack,
+            "apprentice",
+            mock_ov,
+            language="zh",
+            auto_repair=True,
+            strict_lint=True,
+        )
+        self.assertIn("COMPOUND_MULTI_ENTITY_SENTENCE_ADVISORY", mock_ov.repair_diagnostics)
+        self.assertTrue(ov_report["repair_attempted"])
+        self.assertEqual(ov_report["repair_fixed_count"], 1)
+        self.assertTrue(ov_report["merged_linter_report"]["passed"])
+        merged_adv_codes = [
+            a["code"] for a in ov_report["merged_linter_report"].get("advisories", ())
+        ]
+        self.assertNotIn("COMPOUND_MULTI_ENTITY_SENTENCE_ADVISORY", merged_adv_codes)
+        self.assertEqual(len(ov_pack.capsules), 1)
+        self.assertNotIn("；", ov_pack.capsules[0].text)
+
+        merged_linked = merge_capsule_packs([linked_wb, ov_pack])
+        rep_strict = lint_capsule_pack(merged_linked, strict=True)
+        self.assertTrue(rep_strict.passed, msg=f"Merged pack failed strict lint: {rep_strict.to_dict()}")
 
 
 if __name__ == "__main__":

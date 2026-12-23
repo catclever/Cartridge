@@ -686,10 +686,12 @@ class TestPlayerPlayCompareConceptAtlasV2(unittest.TestCase):
                 "pool_ids=",
                 "co_pulled_ids=",
                 "title_exact_boosted_ids=",
+                "idf_boosted_ids=",
                 "overridden_objective_ids=",
                 "suppressed_overview_ids=",
                 "absorbed_child_ids=",
                 "absorbed_duplicate_ids=",
+                "mmr_coverage_exempt_ids=",
                 "primary_ids=",
                 "followed_1hop_ids=",
                 "final_ids=",
@@ -849,6 +851,64 @@ class TestPlayerPlayCompareConceptAtlasV2(unittest.TestCase):
         self.assertEqual(overridden.concept_persona, "snape")
         self.assertEqual(overridden.concept_router_mode, "deep_residual_fusion")
         self.assertEqual(overridden.concept_1hop_mode, "no_hop")
+
+
+class TestConceptExplainProvenance039(unittest.TestCase):
+    """Task #039: Verify `format_concept_explain_panel` renders IDF & MMR exemption provenance."""
+
+    @staticmethod
+    def _make_stub_player() -> CartridgePlayer:
+        player = CartridgePlayer.__new__(CartridgePlayer)
+        player._concept_atlas_cfg = None
+        player.cartridge = None
+        player.concept_max_tokens = 240
+        player.concept_router_mode = "dual_mood_centered"
+        player.concept_1hop_mode = "semantic_gated_1hop"
+        return player
+
+    def test_explain_panel_renders_top_level_and_absorption_audit_fields(self) -> None:
+        player = self._make_stub_player()
+
+        # 1. Top-level telemetry fields
+        panel_top = player.format_concept_explain_panel(
+            {
+                "capsule_active": True,
+                "short_circuited": False,
+                "world_prob": 0.9123,
+                "sim_deadzone": 0.25,
+                "co_pulled_ids": ["ov_lp_strap"],
+                "title_exact_boosted_ids": ["s4_muzzle"],
+                "idf_boosted_ids": ["s4_muzzle_strap", "s4_desert_well"],
+                "overridden_objective_ids": ["s4_muzzle"],
+                "mmr_coverage_exempt_ids": ["s4_muzzle_strap"],
+                "selected_primary_ids": ["ov_lp_strap", "s4_muzzle_strap"],
+                "final_capsule_ids": ["ov_lp_strap", "s4_muzzle_strap"],
+                "capsule_num_tokens": 110,
+                "capsule_text": "sample",
+            }
+        )
+        self.assertIn("Boost/Pull :", panel_top)
+        self.assertIn("idf_boosted_ids=['s4_muzzle_strap', 's4_desert_well']", panel_top)
+        self.assertIn("Absorption :", panel_top)
+        self.assertIn("mmr_coverage_exempt_ids=['s4_muzzle_strap']", panel_top)
+
+        # 2. Fallback to nested `absorption_audit["mmr_coverage_exempt_ids"]` & `explain["idf_boosted_ids"]`
+        panel_nested = player.format_concept_explain_panel(
+            {
+                "capsule_active": True,
+                "short_circuited": False,
+                "explain": {
+                    "idf_boosted_ids": ["c_idf_nested"],
+                },
+                "absorption_audit": {
+                    "overridden_objective_ids": ["c_obj"],
+                    "mmr_coverage_exempt_ids": ["c_mmr_audit"],
+                },
+                "capsule_text": "nested",
+            }
+        )
+        self.assertIn("idf_boosted_ids=['c_idf_nested']", panel_nested)
+        self.assertIn("mmr_coverage_exempt_ids=['c_mmr_audit']", panel_nested)
 
 
 if __name__ == "__main__":

@@ -110,15 +110,15 @@ flowchart TD
   - 双后端固定层执行序：`("slot2", "style", "slot3")`（`L24` 严格满足 `style_before_attitude`）。
 
 ### 4.4 槽 4：`Concepts v2`（解耦炼囊 + `concept_atlas_v2_4` 万胶囊图谱引擎）
-- **数据层模块（`pipeline/miners/capsules/`）**：`schema.py`（11 字段 `AtomicCapsuleSpec` 与三包热拼 `character_private > world_base > community_addon`）、`linter.py`（8 维 `CapsuleDataLinter`）、`stage_splitter.py`、`world_miner.py`、`overlay_miner.py`。
+- **数据层模块（`pipeline/miners/capsules/`）**：`schema.py`（11 字段 `AtomicCapsuleSpec` 与三包热拼 `character_private > world_base > community_addon`）、`linter.py`（`CapsuleDataLinter` 含多实体超长复合句告警 `COMPOUND_MULTI_ENTITY_SENTENCE_ADVISORY`）、`stage_splitter.py`、`world_miner.py`、`overlay_miner.py`。
   - **四项构造硬红线**：零手工触发/FAQ 字段、零排除词黑名单（`exclude_aliases == ()`）、零第四面墙元禁令、零 Markdown 列表/标题。
-  - **两阶段解耦炼囊**：Step 1 分期隔离挖掘全书 `world_base`（含跨期 `max_stage` 封顶与 Known-IP SVO 因果锁）；Step 2 直接消费 `world_base`（无需重读原著）提取角色限知 `persona_overlay`（纯正向受限信念，杜绝粉红大象剧透）。
+  - **两阶段解耦炼囊与单句单事约束**：Step 1 分期隔离挖掘全书 `world_base`（含跨期 `max_stage` 封顶与 Known-IP SVO 因果锁）；Step 2 直接消费 `world_base`（无需重读原著）提取角色限知 `persona_overlay`（纯正向受限信念，杜绝粉红大象剧透）。提示词明确约束“单句单事”短句叙述，并在 `world_miner` / `overlay_miner` 开启 `auto_repair=True` 时自动将 `COMPOUND_MULTI_ENTITY_SENTENCE_ADVISORY` 纳入定向拆句修复。
 - **万胶囊图谱编译与运行时（`atlas_assembler.py` + `pipeline/runtime/concept_atlas_v2.py`）**：
-  - **零 FAQ 自索引编译**：单前向捕获 `probe_layers = [12, 15, 18, 20, 22, 24]`，拟合 `MoodCalibrationBank` 与 Woodbury Fisher 世界域门控，以 `packed_csr_v1` 连续张量布局落盘至 `concepts/concept_atlas_v2.safetensors`（仅 $O(\text{layers})$ 键名，5k 胶囊检索延迟 `< 0.3 ms/轮`）。
-  - **在线四项运行时定案**：
-    1. **联合硬上限**：Primary + 1-Hop 联合不超过 `max_active_capsules = 3` 且总 token `<= 240`；
-    2. **检索排序校准**：收敛 `character_private` 全局加权，对过门控的规范标题精确命中施加有界提权；
-    3. **同主题 Co-Pull**：含 `perspective_topic_key` 的客观卡进池且激活 `active_persona` 时，自动拉入同阶段主观覆写卡；
+  - **零 FAQ 自索引编译与自动子词/IDF**：单前向捕获 `probe_layers = [12, 15, 18, 20, 22, 24]`，拟合 `MoodCalibrationBank` 与 Woodbury Fisher 世界域门控，以 `packed_csr_v1` 连续张量布局落盘至 `concepts/concept_atlas_v2.safetensors`（仅 $O(\text{layers})$ 键名）；加载期 `AutoTermIndex` 自动提取 4~6 字中文复合标题的 2~3 字实词子串（三路隔离、双 DF 门禁）并按语料 IDF 对非重叠字符覆盖加权，自然压低高频泛角色词权重（存量图谱零重编即生效）。
+  - **在线四项运行时定案（`#035` + `#038`）**：
+    1. **联合硬上限与 MMR 新词覆盖豁免**：Primary + 1-Hop 联合不超过 `max_active_capsules = 3` 且总 token `<= 240`；Stage 3b Greedy MMR 对覆盖已选卡未覆盖低频查询词的候选卡（含 Stage 1 主观覆写卡）豁免同场景冗余扣分；
+    2. **检索排序与 1-Hop 限知防漏泄**：对过门控的规范标题精确命中施加有界提权；`OneHopEntityFollower` 同时计入主卡自身主观 `perspective_topic_key` 并排除 Stage 1 `overridden_objective_ids`，杜绝 1-hop 拉回已被覆写的客观真相卡；
+    3. **同主题 Co-Pull & `/concepts explain`**：含 `perspective_topic_key` 的客观卡进池且激活 `active_persona` 时自动拉入同阶段主观覆写卡；`CartridgePlayer.format_concept_explain_panel()` 实时透出 `idf_boosted_ids` 与 `mmr_coverage_exempt_ids` 溯源诊断；
     4. **单次共拼与零退火**：与机身离合器合并单次前向捕获并接入 `TurnProbeIsolationSpec.splice_span`，默认 `fade_start_step = None`、`fade_capsule = False`，并内置 `tech_veto` 保护代码/技术题零误触。
 
 ---
