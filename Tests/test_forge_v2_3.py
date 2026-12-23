@@ -643,8 +643,8 @@ class TestForgeAndEvaluateV23(unittest.TestCase):
             )
             self.assertEqual(args.slots, "style,cognition")
             self.assertAlmostEqual(args.max_ppl_ratio, 1.20)
-            self.assertAlmostEqual(args.style_alpha, 2.2)
-            self.assertAlmostEqual(args.style_max_ratio, 0.20)
+            self.assertAlmostEqual(args.style_alpha, 0.65)
+            self.assertAlmostEqual(args.style_max_ratio, 0.09)
             self.assertAlmostEqual(args.cognition_alpha_pos, 2.8)
             self.assertAlmostEqual(args.cognition_alpha_neg, 1.3)
             self.assertAlmostEqual(args.cognition_max_ratio, 0.18)
@@ -764,9 +764,9 @@ class TestForgeAndEvaluateV23(unittest.TestCase):
             self.assertEqual(manifest["version"], "2.3")
             self.assertNotIn("logic", manifest)
             self.assertEqual(manifest["concept"], {"mode": "disabled"})
-            self.assertEqual(manifest["style"]["clamp_mode"], "group_b_threshold_band")
-            self.assertAlmostEqual(manifest["style"]["alpha_pos_by_layer"]["2"], 2.2)
-            self.assertAlmostEqual(manifest["style"]["max_delta_ratio"], 0.20)
+            self.assertEqual(manifest["style"]["clamp_mode"], "group_a_active_only")
+            self.assertAlmostEqual(manifest["style"]["alpha_pos_by_layer"]["2"], 0.65)
+            self.assertAlmostEqual(manifest["style"]["max_delta_ratio"], 0.09)
             self.assertEqual(manifest["cognition"]["clamp_mode"], "group_b_threshold_band")
             self.assertAlmostEqual(manifest["cognition"]["alpha_pos_by_layer"]["1"], 2.8)
             self.assertAlmostEqual(manifest["cognition"]["alpha_neg_by_layer"]["1"], 1.3)
@@ -872,14 +872,20 @@ class TestForgeConfigDefaultsV23(unittest.TestCase):
         forge_cfg = cfg.get("forge")
         self.assertIsInstance(forge_cfg, dict)
         self.assertEqual(forge_cfg["default_model"], "Qwen/Qwen3-8B")
-        self.assertEqual(forge_cfg["default_style_layer_roles"], {18: "thought", 24: "style"})
+        self.assertEqual(forge_cfg["default_style_layer_roles"], {24: "style"})
         maps = forge_cfg["default_sae_maps"]
-        self.assertIn(18, maps["style_zh"])
+        self.assertNotIn(18, maps["style_zh"])
         self.assertIn(24, maps["style_zh"])
-        self.assertIn(18, maps["style_en"])
+        self.assertNotIn(18, maps["style_en"])
         self.assertIn(24, maps["style_en"])
         self.assertIn(15, maps["cognition"])
         self.assertIn(18, maps["cognition"])
+        s1_cfg = forge_cfg.get("slot1_style")
+        self.assertIsInstance(s1_cfg, dict)
+        self.assertEqual(s1_cfg["layers"], [24])
+        self.assertEqual(s1_cfg["clamp_mode"], "group_a_active_only")
+        self.assertAlmostEqual(s1_cfg["alpha_pos"], 0.65)
+        self.assertAlmostEqual(s1_cfg["max_delta_ratio"], 0.09)
 
     @unittest.skipUnless(HAS_TORCH, "PyTorch + transformers required")
     def test_zh_and_en_forge_defaults_override_and_missing_config_error(self):
@@ -892,7 +898,7 @@ class TestForgeConfigDefaultsV23(unittest.TestCase):
         w64k_sae = _make_synthetic_qwenscope_sae(d_model=16, d_sae=32)
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            # 1. Chinese book -> resolves style_zh (PP-MSAE L18/L24) + cognition (L15/L18) + layer_roles
+            # 1. Chinese book -> resolves style_zh (PP-MSAE L24) + cognition (L15/L18) + layer_roles
             zh_book = os.path.join(tmpdir, "zh_book.txt")
             with open(zh_book, "w", encoding="utf-8") as f:
                 f.write("小王子在夜色里看着屋檐下的灯火慢慢发亮。\n" * 15)
@@ -925,7 +931,7 @@ class TestForgeConfigDefaultsV23(unittest.TestCase):
                 )
 
             self.assertEqual(zh_res["status"], "forged")
-            self.assertIn(
+            self.assertNotIn(
                 ("/Users/kael/workbench/magician/vault/furnaces/winner_pp_msae_L18.safetensors", 18),
                 sae_calls_zh,
             )
@@ -938,11 +944,11 @@ class TestForgeConfigDefaultsV23(unittest.TestCase):
 
             with open(os.path.join(zh_out, "manifest.json"), "r", encoding="utf-8") as f:
                 zh_manifest = json.load(f)
-            self.assertEqual(zh_manifest["style"]["layer_roles"], {"18": "thought", "24": "style"})
+            self.assertEqual(zh_manifest["style"]["layer_roles"], {"24": "style"})
+            self.assertEqual(zh_manifest["style"]["clamp_mode"], "group_a_active_only")
             self.assertEqual(sorted(zh_manifest["cognition"]["files"].keys()), ["15", "18"])
-            self.assertAlmostEqual(zh_manifest["style"]["alpha_pos_by_layer"]["18"], 2.2)
-            self.assertAlmostEqual(zh_manifest["style"]["alpha_pos_by_layer"]["24"], 2.2)
-            self.assertAlmostEqual(zh_manifest["style"]["max_delta_ratio"], 0.20)
+            self.assertAlmostEqual(zh_manifest["style"]["alpha_pos_by_layer"]["24"], 0.65)
+            self.assertAlmostEqual(zh_manifest["style"]["max_delta_ratio"], 0.09)
             self.assertAlmostEqual(zh_manifest["cognition"]["alpha_pos_by_layer"]["15"], 2.8)
             self.assertAlmostEqual(zh_manifest["cognition"]["alpha_pos_by_layer"]["18"], 2.8)
             self.assertAlmostEqual(zh_manifest["cognition"]["alpha_neg_by_layer"]["15"], 1.3)
@@ -953,7 +959,7 @@ class TestForgeConfigDefaultsV23(unittest.TestCase):
                 {"15": 0.22, "18": 0.25, "24": 0.22},
             )
 
-            # 2. English book -> resolves style_en (W64K L18/L24) + cognition (W64K L15/L18)
+            # 2. English book -> resolves style_en (W64K L24) + cognition (W64K L15/L18)
             en_book = os.path.join(tmpdir, "en_book.txt")
             with open(en_book, "w", encoding="utf-8") as f:
                 f.write("Rain drifted along the crooked eaves near B612 at dusk.\n" * 15)
@@ -986,7 +992,6 @@ class TestForgeConfigDefaultsV23(unittest.TestCase):
             self.assertEqual(
                 sae_calls_en,
                 [
-                    ("Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50", 18),
                     ("Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50", 24),
                     ("Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50", 15),
                     ("Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50", 18),

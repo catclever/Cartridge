@@ -840,12 +840,14 @@ class TestSoulAssemblerV21(unittest.TestCase):
         neu_acts = rng.normal(0.0, 0.05, size=(40, d_model)).astype(np.float32)
 
         # Style slice MUST stay in B_delta [d_content, d_sae) and exclude contaminated feature 18
+        # (Disable real-SAE outlier spike guard on this synthetic theta=0.1 fixture where pos=+3.0.)
         style_tensors, style_rep = mine_pp_msae_style_slice(
             sae,
             pos_acts,
             neg_acts,
             num_features=3,
             forbidden_indices=contaminated_delta,
+            max_target_theta_ratio=0.0,
         )
         self.assertEqual(style_rep["partition"], "B_delta")
         self.assertTrue(np.all(style_tensors["feature_indices"] >= d_content))
@@ -925,7 +927,7 @@ class TestSoulAssemblerV21(unittest.TestCase):
             self.assertEqual(cfg.concept_mode, "sae_sensitized")
             l1_roles = {sl.role: sl for sl in cfg.layer_slices[1]}
             self.assertEqual(set(l1_roles.keys()), {"thought", "cognition", "logic"})
-            self.assertAlmostEqual(l1_roles["thought"].alpha_pos, 0.85, places=6)
+            self.assertAlmostEqual(l1_roles["thought"].alpha_pos, 0.65, places=6)
             self.assertAlmostEqual(l1_roles["cognition"].alpha_pos, 2.2, places=6)
             self.assertAlmostEqual(l1_roles["cognition"].alpha_neg, 1.0, places=6)
             self.assertAlmostEqual(l1_roles["logic"].alpha_pos, 1.4, places=6)

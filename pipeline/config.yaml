@@ -28,18 +28,32 @@ processing:
 forge:
   default_model: "Qwen/Qwen3-8B"
   default_style_layer_roles:
-    18: "thought"
     24: "style"
   default_sae_maps:
     style_zh:
-      18: "/Users/kael/workbench/magician/vault/furnaces/winner_pp_msae_L18.safetensors"
       24: "/Users/kael/workbench/magician/vault/furnaces/winner_pp_msae_L24.safetensors"
     style_en:
-      18: "Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50"
       24: "Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50"
     cognition:
       15: "Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50"
       18: "Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50"
+  slot1_style:
+    layers: [24]
+    clamp_mode: "group_a_active_only"
+    alpha_pos: 0.65
+    max_delta_ratio: 0.09
+    num_features: 12
+    target_quantile: 0.65
+    band_sigma: 0.50
+    max_band_theta_ratio: 0.45
+    max_target_median_ratio: 1.65
+    max_target_theta_ratio: 3.5
+    max_pos_rate: 0.08
+    max_punct_hit_ratio: 0.45
+    cliche_filter_enabled: true
+    max_cliche_rate: 0.035
+    max_cliche_ratio: 0.40
+    cliche_penalty: 3.0
   slot2_cognition:
     cohab_mode: "mode_a"
     layers_mode_a: [15, 20, 22]

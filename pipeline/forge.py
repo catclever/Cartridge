@@ -101,6 +101,8 @@ from pipeline.miners.faceted_concepts import (
 )
 from pipeline.miners.soul_assembler import assemble_v2_1_soul_cartridge
 from pipeline.miners.style_miner import (
+    get_default_cliche_register_texts,
+    get_default_plain_neg_texts,
     mine_style_pairs_from_book,
     mine_style_slices_from_pairs,
 )
@@ -110,6 +112,7 @@ from pipeline.runtime.bundle_io import (
     _layer_slice_to_tensors,
     load_cartridge_bundle,
 )
+from pipeline.runtime.slices import validate_clamp_mode
 from pipeline.runtime.cohab_decoupling import (
     LEGAL_COHAB_MODES,
     apply_cohab_mode_to_banks,
@@ -200,6 +203,7 @@ def _resolve_forge_defaults(config_path: str, resolved_language: str) -> Dict[st
         "style_sae_map": {},
         "cognition_sae_map": {},
         "style_layer_roles": {},
+        "slot1_style": {},
         "slot2_cognition": {},
         "slot3_attitude": {},
         "slot4_concepts": {},
@@ -248,6 +252,8 @@ def _resolve_forge_defaults(config_path: str, resolved_language: str) -> Dict[st
             if str(v or "").strip()
         }
 
+    raw_s1 = forge_cfg.get("slot1_style")
+    slot1_cfg: Dict[str, Any] = dict(raw_s1) if isinstance(raw_s1, Mapping) else {}
     raw_s2 = forge_cfg.get("slot2_cognition")
     slot2_cfg: Dict[str, Any] = dict(raw_s2) if isinstance(raw_s2, Mapping) else {}
     raw_s3 = forge_cfg.get("slot3_attitude")
@@ -261,6 +267,7 @@ def _resolve_forge_defaults(config_path: str, resolved_language: str) -> Dict[st
         "style_sae_map": style_map,
         "cognition_sae_map": cognition_map,
         "style_layer_roles": style_roles,
+        "slot1_style": slot1_cfg,
         "slot2_cognition": slot2_cfg,
         "slot3_attitude": slot3_cfg,
         "slot4_concepts": slot4_cfg,
@@ -380,6 +387,55 @@ def _load_cached_style_pairs(path: str) -> Optional[Dict[str, Any]]:
     }
 
 
+def _build_ledger_style_pairs(
+    ledger_obj: BookSoulLedger,
+    *,
+    language: str,
+    max_pairs: int = 120,
+) -> Optional[Dict[str, Any]]:
+    """
+    Build zero-LLM, polarity-agnostic contrastive `(raw_quote, plain_neg)` style pairs directly
+    from all verified `BookSoulLedger` entries (`len >= 12`, preserving book-wide prose rhythm
+    across positive, neutral, and negative quotes) paired cyclically against neutral factual text.
+    """
+    quotes: List[str] = []
+    seen_all: Set[str] = set()
+    for entry in ledger_obj.entries:
+        if not entry.quote_verified:
+            continue
+        q = str(entry.raw_quote or "").strip()
+        if not q or len(q) < 12:
+            continue
+        if q not in seen_all:
+            seen_all.add(q)
+            quotes.append(q)
+
+    if not quotes:
+        return None
+    if max_pairs is not None and int(max_pairs) > 0:
+        quotes = quotes[: int(max_pairs)]
+
+    plain_negs = get_default_plain_neg_texts(language)
+    pairs = [
+        {
+            "positive": q,
+            "negative": plain_negs[idx % len(plain_negs)],
+            "reason": "ledger_verified_quote_vs_plain_neg",
+        }
+        for idx, q in enumerate(quotes)
+    ]
+    return {
+        "pairs": pairs,
+        "entity_terms": [],
+        "language": language,
+        "stats": {
+            "source": "book_soul_ledger",
+            "ledger_id": ledger_obj.ledger_id,
+            "num_pairs": len(pairs),
+        },
+    }
+
+
 def _save_cached_style_pairs(path: str, payload: Mapping[str, Any], source: str) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
@@ -459,8 +515,12 @@ def forge_cartridge(
     chunk_overlap: int = 250,
     auto_download: bool = False,
     style_layer_roles: Optional[Mapping[int, str]] = None,
-    style_alpha: float = 2.2,
-    style_max_ratio: float = 0.20,
+    style_alpha: float = 0.65,
+    style_max_ratio: float = 0.09,
+    style_clamp_mode: Optional[str] = None,
+    style_num_features: Optional[int] = None,
+    style_cliche_filter: Optional[bool] = None,
+    style_cliche_texts: Optional[Sequence[str]] = None,
     cognition_alpha_pos: float = 2.8,
     cognition_alpha_neg: float = 1.3,
     cognition_max_ratio: float = 0.18,
@@ -498,6 +558,8 @@ def forge_cartridge(
             raise ValueError(
                 f"Illegal concept_1hop '{concept_1hop}'; expected one of {LEGAL_CONCEPT_V2_ONE_HOP_MODES}."
             )
+    if style_clamp_mode is not None:
+        validate_clamp_mode(style_clamp_mode, allow_legacy_v2_0=False)
 
     requested_slots = _parse_slots(slots)
     if attitude_assembler is not None and not isinstance(attitude_assembler, BaseAttitudeAssembler):
@@ -554,6 +616,23 @@ def forge_cartridge(
     if "style" in requested_slots:
         style_cache_path = os.path.join(eff_work_dir, "style_data.json")
         style_pairs_payload = _load_cached_style_pairs(style_cache_path)
+        if style_pairs_payload is None and llm_client is None and ledger_obj is not None:
+            ledger_lang = (
+                str(language).strip().lower()
+                if str(language or "auto").strip().lower() in ("zh", "en")
+                else (
+                    ledger_obj.language
+                    if ledger_obj.language in ("zh", "en")
+                    else detect_book_language(book_text, default="en")
+                )
+            )
+            style_pairs_payload = _build_ledger_style_pairs(
+                ledger_obj,
+                language=ledger_lang,
+                max_pairs=max(int(max_pairs), 120),
+            )
+            if style_pairs_payload is not None:
+                _save_cached_style_pairs(style_cache_path, style_pairs_payload, source=book_path)
         if style_pairs_payload is None:
             style_pairs_payload = mine_style_pairs_from_book(
                 book_text,
@@ -1134,7 +1213,57 @@ def forge_cartridge(
     apply_b_dec_by_section: Dict[str, bool] = {}
     mining_reports: Dict[str, Any] = {}
 
+    s1_defaults = forge_defaults.get("slot1_style") or {}
+    eff_style_clamp_mode = validate_clamp_mode(
+        str(
+            style_clamp_mode
+            if style_clamp_mode is not None
+            else s1_defaults.get("clamp_mode", "group_a_active_only")
+        ),
+        allow_legacy_v2_0=False,
+    )
+    eff_style_num_features = int(
+        style_num_features
+        if style_num_features is not None
+        else s1_defaults.get("num_features", 12)
+    )
+    eff_style_cliche_filter = bool(
+        style_cliche_filter
+        if style_cliche_filter is not None
+        else s1_defaults.get("cliche_filter_enabled", True)
+    )
+    eff_style_band_sigma = float(s1_defaults.get("band_sigma", 0.50))
+    eff_style_max_band_theta_ratio = float(s1_defaults.get("max_band_theta_ratio", 0.45))
+    eff_style_max_target_median_ratio = float(s1_defaults.get("max_target_median_ratio", 1.65))
+    eff_style_max_target_theta_ratio = float(s1_defaults.get("max_target_theta_ratio", 3.5))
+    eff_style_target_quantile = float(s1_defaults.get("target_quantile", 0.65))
+    eff_style_max_pos_rate = float(s1_defaults.get("max_pos_rate", 0.08))
+    eff_style_max_punct_hit_ratio = float(s1_defaults.get("max_punct_hit_ratio", 0.45))
+    eff_style_max_cliche_rate = float(s1_defaults.get("max_cliche_rate", 0.035))
+    eff_style_max_cliche_ratio = float(s1_defaults.get("max_cliche_ratio", 0.40))
+    eff_style_cliche_penalty = float(s1_defaults.get("cliche_penalty", 3.0))
+
     if "style" in requested_slots and style_pairs_payload is not None:
+        eff_cliche_texts: Optional[List[str]] = None
+        if eff_style_cliche_filter:
+            if style_cliche_texts is not None:
+                eff_cliche_texts = [
+                    str(t).strip() for t in style_cliche_texts if str(t or "").strip()
+                ]
+            else:
+                eff_cliche_texts = list(get_default_cliche_register_texts(effective_lang))
+                if ledger_obj is not None:
+                    seen_cliche: Set[str] = set(eff_cliche_texts)
+                    added_base = 0
+                    for entry in ledger_obj.entries:
+                        br = str(entry.base_reply or "").strip()
+                        if br and br not in seen_cliche:
+                            seen_cliche.add(br)
+                            eff_cliche_texts.append(br)
+                            added_base += 1
+                            if added_base >= 40:
+                                break
+
         style_slices, style_rep = mine_style_slices_from_pairs(
             active_backend,
             active_model,
@@ -1143,6 +1272,20 @@ def forge_cartridge(
             style_sae_by_layer,
             entity_terms=merged_entities,
             layer_roles=eff_style_roles,
+            num_features=eff_style_num_features,
+            band_sigma=eff_style_band_sigma,
+            max_pos_rate=eff_style_max_pos_rate,
+            max_punct_hit_ratio=eff_style_max_punct_hit_ratio,
+            language=effective_lang,
+            cliche_texts=eff_cliche_texts,
+            cliche_filter_enabled=eff_style_cliche_filter,
+            max_cliche_rate=eff_style_max_cliche_rate,
+            max_cliche_ratio=eff_style_max_cliche_ratio,
+            cliche_penalty=eff_style_cliche_penalty,
+            target_quantile=eff_style_target_quantile,
+            max_target_median_ratio=eff_style_max_target_median_ratio,
+            max_target_theta_ratio=eff_style_max_target_theta_ratio,
+            max_band_theta_ratio=eff_style_max_band_theta_ratio,
         )
         apply_b_dec_by_section["style"] = any(
             bool(sae.apply_b_dec_to_input) for sae in style_sae_by_layer.values()
@@ -1152,16 +1295,26 @@ def forge_cartridge(
         inherited_style: Dict[int, Dict[str, np.ndarray]] = {}
         inherited_roles: Dict[int, str] = {}
         inherited_b_dec = False
+        inherited_style_clamp_mode: Optional[str] = None
         for l_idx, sls in sorted(base_cfg.layer_slices.items()):
             for sl in sls:
                 if sl.role.strip().lower() in ("style", "thought"):
                     inherited_style[int(l_idx)] = _layer_slice_to_tensors(sl)
                     inherited_roles[int(l_idx)] = sl.role.strip().lower()
                     inherited_b_dec = inherited_b_dec or bool(sl.apply_b_dec_to_input)
+                    if inherited_style_clamp_mode is None and sl.clamp_mode:
+                        inherited_style_clamp_mode = sl.clamp_mode
         if inherited_style:
             style_slices = inherited_style
             eff_style_roles = inherited_roles
             apply_b_dec_by_section["style"] = inherited_b_dec
+            if style_clamp_mode is None and inherited_style_clamp_mode is not None:
+                try:
+                    eff_style_clamp_mode = validate_clamp_mode(
+                        inherited_style_clamp_mode, allow_legacy_v2_0=False
+                    )
+                except ValueError:
+                    pass
 
     s2_defaults = forge_defaults.get("slot2_cognition") or {}
     s3_defaults = forge_defaults.get("slot3_attitude") or {}
@@ -1355,30 +1508,46 @@ def forge_cartridge(
         }
 
     # --- Phase 4b: Slot 2 × Slot 3 Decoupled Cohabitation Assembly (#044 + #050 v2) ---
+    base_cohab_contract = (
+        base_cfg.manifest.get("cohab_contract")
+        if (base_cfg is not None and isinstance(base_cfg.manifest, Mapping))
+        else None
+    )
+    inherited_cohab_intact = (
+        base_cfg is not None
+        and "cognition" not in requested_slots
+        and "attitude" not in requested_slots
+        and isinstance(base_cohab_contract, Mapping)
+        and str(base_cohab_contract.get("cohab_mode", "")).strip().lower() == eff_cohab_mode
+        and slot3_res_scale is None
+    )
     if slot2_cognition_bank is not None and slot3_attitude_bank is not None:
-        eff_joint_cap = float(s2_defaults.get("joint_max_delta_ratio", 0.18))
-        eff_early_cap = float(s2_defaults.get("early_joint_max_delta_ratio", 0.28))
-        eff_res_scale = (
-            float(slot3_res_scale)
-            if slot3_res_scale is not None
-            else (
-                float(s3_defaults.get("res_scale_mode_a", 0.75))
-                if eff_cohab_mode == "mode_a"
-                else float(s3_defaults.get("res_scale_mode_b", 1.0))
+        if inherited_cohab_intact:
+            cohab_contract = copy.deepcopy(dict(base_cohab_contract))
+        else:
+            eff_joint_cap = float(s2_defaults.get("joint_max_delta_ratio", 0.18))
+            eff_early_cap = float(s2_defaults.get("early_joint_max_delta_ratio", 0.28))
+            eff_res_scale = (
+                float(slot3_res_scale)
+                if slot3_res_scale is not None
+                else (
+                    float(s3_defaults.get("res_scale_mode_a", 0.75))
+                    if eff_cohab_mode == "mode_a"
+                    else float(s3_defaults.get("res_scale_mode_b", 1.0))
+                )
             )
-        )
-        slot2_cognition_bank, slot3_attitude_bank, cohab_contract = apply_cohab_mode_to_banks(
-            slot2_cognition_bank,
-            slot3_attitude_bank,
-            cohab_mode=eff_cohab_mode,
-            slot3_res_scale=eff_res_scale,
-            joint_max_delta_ratio=eff_joint_cap,
-            early_joint_max_delta_ratio=(eff_joint_cap if disable_lead_anti else eff_early_cap),
-        )
-        if disable_lead_anti:
-            cohab_contract["early_joint_max_delta_ratio"] = None
-        if slot3_attitude_bank.lead_anti_spec is not None:
-            slot3_lead_anti_spec = slot3_attitude_bank.lead_anti_spec
+            slot2_cognition_bank, slot3_attitude_bank, cohab_contract = apply_cohab_mode_to_banks(
+                slot2_cognition_bank,
+                slot3_attitude_bank,
+                cohab_mode=eff_cohab_mode,
+                slot3_res_scale=eff_res_scale,
+                joint_max_delta_ratio=eff_joint_cap,
+                early_joint_max_delta_ratio=(eff_joint_cap if disable_lead_anti else eff_early_cap),
+            )
+            if disable_lead_anti:
+                cohab_contract["early_joint_max_delta_ratio"] = None
+            if slot3_attitude_bank.lead_anti_spec is not None:
+                slot3_lead_anti_spec = slot3_attitude_bank.lead_anti_spec
     elif slot3_attitude_bank is not None and slot3_res_scale is not None:
         eff_solo_scale = float(slot3_res_scale)
         if eff_solo_scale != 1.0:
@@ -1391,6 +1560,14 @@ def forge_cartridge(
 
     concept_atlas_obj: Optional[ConceptAtlasV2Config] = None
     if (
+        base_cfg is not None
+        and "concepts" not in requested_slots
+        and concepts_cfg is None
+        and base_cfg.concept_atlas is not None
+        and not explicit_concept_compile_opts
+    ):
+        concept_atlas_obj = copy.deepcopy(base_cfg.concept_atlas)
+    elif (
         capsule_pack_obj is not None
         and compile_concept_atlas_enabled
         and active_backend is not None
@@ -1472,13 +1649,6 @@ def forge_cartridge(
                 one_hop_policy=OneHopFollowPolicy(mode=eff_1hop_mode),
                 fade_schedule=GearboxFadeSchedule(fade_start_step=eff_fade_start),
             )
-    elif (
-        base_cfg is not None
-        and "concepts" not in requested_slots
-        and concepts_cfg is None
-        and base_cfg.concept_atlas is not None
-    ):
-        concept_atlas_obj = copy.deepcopy(base_cfg.concept_atlas)
 
     if capsule_pack_obj is not None:
         mining_reports["concepts"] = {
@@ -1541,6 +1711,13 @@ def forge_cartridge(
         "quotes_jsonl": quotes_jsonl,
         "slot2_projected_quotes_path": slot2_projected_quotes_path,
         "slot2_projected_quotes_count": slot2_projected_quotes_count,
+        "slot1_style": {
+            "clamp_mode": eff_style_clamp_mode,
+            "alpha_pos": float(style_alpha),
+            "max_delta_ratio": float(style_max_ratio),
+            "num_features": int(eff_style_num_features),
+            "cliche_filter_enabled": bool(eff_style_cliche_filter),
+        },
         "mining_reports": mining_reports,
     }
     assemble_v2_1_soul_cartridge(
@@ -1564,6 +1741,7 @@ def forge_cartridge(
         cohab_contract=cohab_contract,
         apply_b_dec_by_section=apply_b_dec_by_section,
         clamp_mode="group_b_threshold_band",
+        style_clamp_mode=eff_style_clamp_mode,
         style_alpha=float(style_alpha),
         style_max_ratio=float(style_max_ratio),
         cognition_alpha_pos=float(cognition_alpha_pos),
@@ -1733,7 +1911,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Precision (4bit strictly rejected for v2.3)",
     )
-    parser.add_argument("--style_sae_map", default=None, help="Style layer->SAE mapping ('18=...,24=...' or JSON)")
+    parser.add_argument("--style_sae_map", default=None, help="Style layer->SAE mapping ('24=...' or JSON)")
     parser.add_argument("--cognition_sae_map", default=None, help="Cognition layer->SAE mapping ('15=...,18=...' or JSON)")
     parser.add_argument("--attitude_pack", default=None, help="Optional Slot 3 AttitudeSceneReplyPack directory or scene_reply_pairs.jsonl")
     parser.add_argument(
@@ -1866,8 +2044,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max_rep4", type=float, default=0.02, help="Max 4-gram repetition rate (default: 0.02)")
     parser.add_argument("--entity_terms", default=None, help="Optional comma-separated or file path entity terms")
     parser.add_argument("--max_chunks", type=int, default=None, help="Optional cap on number of book chunks")
-    parser.add_argument("--style_alpha", type=float, default=2.2, help="Style slot positive alpha gain (default: 2.2)")
-    parser.add_argument("--style_max_ratio", type=float, default=0.20, help="Style slot max_delta_ratio cap (default: 0.20)")
+    parser.add_argument("--style_alpha", type=float, default=0.65, help="Style slot positive alpha gain (default: 0.65)")
+    parser.add_argument("--style_max_ratio", type=float, default=0.09, help="Style slot max_delta_ratio cap (default: 0.09)")
+    parser.add_argument(
+        "--style_clamp_mode",
+        choices=["group_a_active_only", "group_b_threshold_band"],
+        default=None,
+        help="Optional Style slot clamp_mode override (default: config/group_a_active_only)",
+    )
+    parser.add_argument(
+        "--style_num_features",
+        type=int,
+        default=None,
+        help="Optional Style slot SAE feature count per layer (default: config/12)",
+    )
+    parser.add_argument(
+        "--no_style_cliche_filter",
+        action="store_true",
+        help="Disable anti-cliché negative-register filtering during Slot 1 Style mining",
+    )
     parser.add_argument("--cognition_alpha_pos", type=float, default=2.8, help="Cognition slot positive alpha gain (default: 2.8)")
     parser.add_argument("--cognition_alpha_neg", type=float, default=1.3, help="Cognition slot negative suppression gain (default: 1.3)")
     parser.add_argument("--cognition_max_ratio", type=float, default=0.18, help="Cognition slot max_delta_ratio cap (default: 0.18)")
@@ -1932,6 +2127,9 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         max_chunks=args.max_chunks,
         style_alpha=args.style_alpha,
         style_max_ratio=args.style_max_ratio,
+        style_clamp_mode=args.style_clamp_mode,
+        style_num_features=args.style_num_features,
+        style_cliche_filter=(False if args.no_style_cliche_filter else None),
         cognition_alpha_pos=args.cognition_alpha_pos,
         cognition_alpha_neg=args.cognition_alpha_neg,
         cognition_max_ratio=args.cognition_max_ratio,
