@@ -3,10 +3,13 @@ Abstract Dual-Backend Interface (`CartridgeBackend`), Backend Resolution/Factory
 and Cross-Architecture Transformer Layer / Embedding Structural Resolvers.
 """
 
+import dataclasses
 import importlib.util
+import json
+import os
 import sys
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -169,6 +172,341 @@ def set_embed_tokens(model: Any, new_embed: Any) -> None:
     )
 
 
+_ATTENTION_TYPE_PRECEDENCE: Dict[str, int] = {
+    "full_attention": 0,
+    "sliding_attention": 1,
+    "linear_attention": 2,
+}
+
+_LINEAR_ATTN_TOKENS: Tuple[str, ...] = (
+    "linear",
+    "deltanet",
+    "delta_net",
+    "mamba",
+    "ssm",
+    "gated_delta",
+    "gateddelta",
+)
+
+_SLIDING_ATTN_TOKENS: Tuple[str, ...] = (
+    "sliding",
+    "local",
+    "window",
+)
+
+
+def normalize_attention_type_label(raw: Any) -> str:
+    """
+    Normalize a raw attention/layer-type label to one of:
+      - `'linear_attention'` (`linear`, `deltanet`, `delta_net`, `mamba`, `ssm`, `gated_delta`)
+      - `'sliding_attention'` (`sliding`, `local`, `window`)
+      - `'full_attention'` (`full`, `global`, `standard`, empty/None/unknown)
+    """
+    if raw is None:
+        return "full_attention"
+    s = str(raw).strip().lower()
+    if not s:
+        return "full_attention"
+    if any(tok in s for tok in _LINEAR_ATTN_TOKENS):
+        return "linear_attention"
+    if any(tok in s for tok in _SLIDING_ATTN_TOKENS):
+        return "sliding_attention"
+    if any(tok in s for tok in ("full", "global", "standard")):
+        return "full_attention"
+    return "full_attention"
+
+
+def _merge_attention_type_labels(*labels: Optional[Any]) -> str:
+    """Merge multiple layer-type signals with strict safety precedence: linear > sliding > full."""
+    best = "full_attention"
+    best_rank = _ATTENTION_TYPE_PRECEDENCE[best]
+    for raw in labels:
+        if raw is None:
+            continue
+        norm = normalize_attention_type_label(raw)
+        rank = _ATTENTION_TYPE_PRECEDENCE.get(norm, 0)
+        if rank > best_rank:
+            best = norm
+            best_rank = rank
+    return best
+
+
+def classify_layer_attention_type(layer: Any) -> str:
+    """
+    Inspect a loaded transformer decoder layer across MLX and PyTorch/HF architectures
+    (Qwen3, Qwen3.5 Gated DeltaNet, Gemma 2/3/4 sliding/full, Llama 3) and classify it as
+    `'linear_attention'`, `'sliding_attention'`, or `'full_attention'`.
+    """
+    if layer is None:
+        return "full_attention"
+
+    signals: List[str] = []
+
+    # 1. Layer-level linear attention cues
+    if bool(getattr(layer, "is_linear", False)):
+        signals.append("linear_attention")
+    if (
+        getattr(layer, "linear_attn", None) is not None
+        and getattr(layer, "self_attn", None) is None
+    ):
+        signals.append("linear_attention")
+
+    layer_cls = type(layer).__name__.lower()
+    if any(
+        tok in layer_cls
+        for tok in ("deltanet", "delta_net", "linearattn", "linear_attn", "linearattention", "mamba", "gateddelta", "gated_delta")
+    ):
+        signals.append("linear_attention")
+
+    # 2. Layer-level sliding attention cues
+    if bool(getattr(layer, "is_sliding", False)) or bool(getattr(layer, "use_sliding", False)):
+        signals.append("sliding_attention")
+
+    # 3. Explicit layer-level string attributes
+    for attr_name in ("layer_type", "attention_type"):
+        val = getattr(layer, attr_name, None)
+        if isinstance(val, str) and val.strip():
+            signals.append(normalize_attention_type_label(val))
+
+    # 4. Inner `self_attn` attributes & class-name cues
+    attn = getattr(layer, "self_attn", None)
+    if attn is not None:
+        if bool(getattr(attn, "is_linear", False)):
+            signals.append("linear_attention")
+        if bool(getattr(attn, "is_sliding", False)) or bool(getattr(attn, "use_sliding", False)):
+            signals.append("sliding_attention")
+        for attr_name in ("layer_type", "attention_type"):
+            val = getattr(attn, attr_name, None)
+            if isinstance(val, str) and val.strip():
+                signals.append(normalize_attention_type_label(val))
+        attn_cls = type(attn).__name__.lower()
+        if any(
+            tok in attn_cls
+            for tok in ("deltanet", "delta_net", "linearattn", "linear_attn", "linearattention", "mamba", "gateddelta", "gated_delta")
+        ):
+            signals.append("linear_attention")
+        elif any(
+            tok in attn_cls
+            for tok in ("sliding", "localattn", "local_attn", "windowattn", "window_attn")
+        ):
+            signals.append("sliding_attention")
+
+    if not signals:
+        return "full_attention"
+    return _merge_attention_type_labels(*signals)
+
+
+def _config_object_to_dict(obj: Any, *, _depth: int = 0) -> Optional[Dict[str, Any]]:
+    if obj is None or _depth > 3:
+        return None
+    raw: Optional[Dict[str, Any]] = None
+    if isinstance(obj, Mapping):
+        raw = {str(k): v for k, v in obj.items()}
+    elif hasattr(obj, "to_dict") and callable(obj.to_dict):
+        try:
+            d = obj.to_dict()
+            if isinstance(d, Mapping):
+                raw = {str(k): v for k, v in d.items()}
+        except Exception:
+            raw = None
+    elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        raw = {f.name: getattr(obj, f.name) for f in dataclasses.fields(obj)}
+    elif hasattr(obj, "__dict__"):
+        raw = {str(k): v for k, v in vars(obj).items() if not str(k).startswith("_")}
+
+    if raw is None:
+        return None
+    tc = raw.get("text_config")
+    if tc is not None and not isinstance(tc, dict):
+        tc_dict = _config_object_to_dict(tc, _depth=_depth + 1)
+        if tc_dict is not None:
+            raw["text_config"] = tc_dict
+    return raw
+
+
+def _merge_config_dicts(
+    base_cfg: Optional[Any],
+    override_cfg: Optional[Any],
+) -> Optional[Dict[str, Any]]:
+    base_dict = base_cfg if isinstance(base_cfg, Mapping) else _config_object_to_dict(base_cfg)
+    over_dict = override_cfg if isinstance(override_cfg, Mapping) else _config_object_to_dict(override_cfg)
+    if not base_dict and not over_dict:
+        return None
+    merged: Dict[str, Any] = dict(base_dict) if base_dict else {}
+    if over_dict:
+        for k, v in over_dict.items():
+            if k == "text_config" and isinstance(v, Mapping) and isinstance(merged.get("text_config"), Mapping):
+                tc = dict(merged["text_config"])
+                tc.update(v)
+                merged["text_config"] = tc
+            elif v is not None or k not in merged:
+                merged[k] = v
+    return merged
+
+
+def extract_model_config_dict(model: Any) -> Optional[Dict[str, Any]]:
+    """
+    Extract a normalized configuration dict from an MLX (`model.args`, `language_model.args`,
+    `config.json`) or PyTorch/HuggingFace (`model.config.to_dict()`) model.
+    """
+    if model is None:
+        return None
+
+    disk_cfg: Optional[Dict[str, Any]] = None
+    for path_attr in ("model_path", "name_or_path"):
+        p_val = getattr(model, path_attr, None)
+        if isinstance(p_val, str) and p_val.strip():
+            cfg_file = os.path.join(p_val, "config.json")
+            if os.path.isfile(cfg_file):
+                try:
+                    with open(cfg_file, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        disk_cfg = loaded
+                        break
+                except Exception:
+                    pass
+
+    mem_cfg: Optional[Dict[str, Any]] = None
+    for chain in ("config", "args", "language_model.config", "language_model.args", "model.config", "model.args"):
+        obj = _resolve_attr_chain(model, chain)
+        if obj is not None:
+            cand = _config_object_to_dict(obj)
+            if cand is not None:
+                mem_cfg = cand
+                break
+
+    if mem_cfg is not None and "text_config" not in mem_cfg:
+        for sub_chain in ("language_model.config", "language_model.args"):
+            sub_obj = _resolve_attr_chain(model, sub_chain)
+            if sub_obj is not None:
+                sub_dict = _config_object_to_dict(sub_obj)
+                if sub_dict is not None and sub_dict is not mem_cfg:
+                    mem_cfg = dict(mem_cfg)
+                    mem_cfg["text_config"] = sub_dict
+                    break
+
+    return _merge_config_dicts(disk_cfg, mem_cfg)
+
+
+def list_all_layer_types(
+    model: Any,
+    model_config: Optional[Mapping[str, Any]] = None,
+    backbone_key: str = "",
+) -> Dict[int, str]:
+    """
+    Return ordered map `{layer_idx: attention_type}` across all transformer layers by:
+      1. Resolving loaded transformer layers via `get_transformer_layers(model)` (when `model` is provided).
+      2. Cross-checking `model_config` (`text_config.layer_types`, `layer_types`,
+         `full_attention_interval`, `sliding_window_pattern`) AND loaded block attributes
+         via `classify_layer_attention_type`.
+      3. Merging signals with strict safety precedence:
+         `linear_attention > sliding_attention > full_attention`.
+    """
+    layers: Optional[Any] = None
+    if model is not None:
+        layers = get_transformer_layers(model)
+
+    inferred_cfg = extract_model_config_dict(model) if model is not None else None
+    explicit_cfg = _config_object_to_dict(model_config) if model_config is not None else None
+    cfg = _merge_config_dicts(inferred_cfg, explicit_cfg) or {}
+    text_cfg: Mapping[str, Any] = (
+        cfg["text_config"] if isinstance(cfg.get("text_config"), Mapping) else cfg
+    )
+
+    raw_layer_types = text_cfg.get("layer_types")
+    if not isinstance(raw_layer_types, (list, tuple)) or not raw_layer_types:
+        raw_layer_types = cfg.get("layer_types")
+
+    full_attn_interval = text_cfg.get("full_attention_interval")
+    if full_attn_interval is None:
+        full_attn_interval = cfg.get("full_attention_interval")
+
+    sliding_window_pattern = text_cfg.get("sliding_window_pattern")
+    if sliding_window_pattern is None:
+        sliding_window_pattern = cfg.get("sliding_window_pattern")
+
+    norm_bk = str(backbone_key or "").strip().lower().replace("-", "_").replace(".", "_")
+
+    if layers is not None:
+        num_layers = len(layers)
+    elif isinstance(raw_layer_types, (list, tuple)) and len(raw_layer_types) > 0:
+        num_layers = len(raw_layer_types)
+    else:
+        n_cfg = text_cfg.get("num_hidden_layers")
+        if n_cfg is None:
+            n_cfg = cfg.get("num_hidden_layers")
+        if isinstance(n_cfg, int) and n_cfg > 0:
+            num_layers = int(n_cfg)
+        elif "qwen3_5" in norm_bk:
+            num_layers = 32
+        elif "gemma4" in norm_bk:
+            num_layers = 42
+        else:
+            num_layers = 0
+
+    out: Dict[int, str] = {}
+    has_explicit_list = isinstance(raw_layer_types, (list, tuple)) and len(raw_layer_types) > 0
+
+    for i in range(num_layers):
+        signals: List[str] = []
+
+        # Signal A: Explicit config `layer_types` or pattern fields
+        if has_explicit_list and i < len(raw_layer_types):
+            signals.append(normalize_attention_type_label(raw_layer_types[i]))
+        else:
+            pattern_applied = False
+            if isinstance(full_attn_interval, (int, np.integer)) and int(full_attn_interval) > 1:
+                interval = int(full_attn_interval)
+                signals.append(
+                    "full_attention" if ((i + 1) % interval == 0) else "linear_attention"
+                )
+                pattern_applied = True
+            if isinstance(sliding_window_pattern, (int, np.integer)) and int(sliding_window_pattern) > 1:
+                sw_pat = int(sliding_window_pattern)
+                signals.append(
+                    "full_attention" if ((i + 1) % sw_pat == 0) else "sliding_attention"
+                )
+                pattern_applied = True
+            if not pattern_applied and norm_bk:
+                if "qwen3_5" in norm_bk:
+                    signals.append("full_attention" if ((i + 1) % 4 == 0) else "linear_attention")
+                elif "gemma4" in norm_bk:
+                    signals.append("full_attention" if ((i + 1) % 6 == 0) else "sliding_attention")
+
+        # Signal B: Loaded block inspection
+        if layers is not None:
+            signals.append(classify_layer_attention_type(layers[i]))
+
+        out[i] = _merge_attention_type_labels(*signals)
+
+    return out
+
+
+def assert_no_linear_attention_layers(
+    layers: Sequence[int],
+    layer_types: Mapping[int, str],
+    context: str = "",
+) -> None:
+    """
+    Unconditionally raise `ValueError` if any requested layer in `layers` is classified as
+    `'linear_attention'` (e.g. Qwen3.5 Gated DeltaNet / SSM layers).
+    """
+    bad: List[int] = []
+    for raw_idx in layers:
+        l_idx = int(raw_idx)
+        lt = normalize_attention_type_label(layer_types.get(l_idx, "full_attention"))
+        if lt == "linear_attention":
+            bad.append(l_idx)
+    if bad:
+        ctx_prefix = f"[{context}] " if str(context or "").strip() else ""
+        raise ValueError(
+            f"{ctx_prefix}Refusing to operate on linear_attention (Gated DeltaNet / SSM) "
+            f"layers {bad}; only full_attention (or explicitly allowed sliding_attention) "
+            "blocks may be hooked or selected."
+        )
+
+
 class CartridgeBackend(ABC):
     """Abstract symmetric interface implemented by `MLXBackend` and `TorchBackend`."""
 
@@ -177,6 +515,24 @@ class CartridgeBackend(ABC):
     def __init__(self, precision: str = "auto", **kwargs: Any):
         self.precision = precision
         self.extra_kwargs = kwargs
+
+    def get_model_config(self, model: Any) -> Optional[Dict[str, Any]]:
+        """Extract normalized model configuration dict from `model` (overridden by concrete backends)."""
+        return extract_model_config_dict(model)
+
+    def list_all_layer_types(
+        self,
+        model: Any,
+        model_config: Optional[Mapping[str, Any]] = None,
+        backbone_key: str = "",
+    ) -> Dict[int, str]:
+        """Inspect all transformer layer attention types (`linear_attention` / `sliding_attention` / `full_attention`)."""
+        base_cfg = self.get_model_config(model)
+        eff_cfg = _merge_config_dicts(
+            base_cfg,
+            _config_object_to_dict(model_config) if model_config is not None else None,
+        )
+        return list_all_layer_types(model, model_config=eff_cfg, backbone_key=backbone_key)
 
     @abstractmethod
     def load_model_and_tokenizer(
@@ -556,11 +912,17 @@ class CartridgeBackend(ABC):
 __all__ = [
     "_EMBED_CHAIN_CANDIDATES",
     "_LAYER_CHAIN_CANDIDATES",
+    "_merge_config_dicts",
     "_resolve_attr_chain",
     "CartridgeBackend",
+    "assert_no_linear_attention_layers",
+    "classify_layer_attention_type",
     "create_backend",
+    "extract_model_config_dict",
     "get_embed_tokens",
     "get_transformer_layers",
+    "list_all_layer_types",
+    "normalize_attention_type_label",
     "resolve_backend_name",
     "set_embed_tokens",
 ]

@@ -48,7 +48,7 @@ from pipeline.evaluate import (
     compute_topic_leakage_rate,
 )
 from pipeline.libs.config_loader import is_placeholder_secret, load_pipeline_config
-from pipeline.libs.hf_resolver import validate_v2_1_precision
+from pipeline.libs.hf_resolver import normalize_model_stem, validate_v2_1_precision
 from pipeline.libs.llm_client import LLMClient
 from pipeline.libs.sae_loader import PretrainedSAE
 from pipeline.libs.text_utils import (
@@ -66,7 +66,11 @@ from pipeline.miners.attitude import (
     mine_attitude_pairs_from_book,
     save_attitude_pack,
 )
+from pipeline.miners.attitude.layer_finder import (
+    LEGAL_ATTENTION_POLICIES,
+)
 from pipeline.miners.attitude.value_forest_compiler import (
+    LEGAL_SHELL_MODES,
     ValueForestAttitudeAssembler,
 )
 from pipeline.miners.book_soul_ledger import (
@@ -131,6 +135,7 @@ from pipeline.runtime.gearbox import GearboxFadeSchedule
 from pipeline.runtime.player import CartridgePlayer
 from pipeline.runtime.slot2_cognition import Slot2CognitionBank
 from pipeline.runtime.slot3_attitude import (
+    LEGAL_CROSS_TREE_MODES,
     LeadAntiCapitulationSpec,
     MultiLayerValueTreeBank,
 )
@@ -159,6 +164,41 @@ def _parse_int_layers_arg(raw: Optional[Union[str, Sequence[int]]]) -> Optional[
         return sorted({int(tok.strip()) for tok in re.split(r"[,\s]+", s) if tok.strip()})
     vals = [int(x) for x in raw]
     return sorted(set(vals)) if vals else None
+
+
+def _is_qwen3_8b_model(model_path: str) -> bool:
+    """Return True iff `model_path` normalizes to Qwen3-8B (where [20]/[20,22,24] defaults apply)."""
+    stem = normalize_model_stem(model_path).replace("_", "-")
+    return stem == "qwen3-8b" or stem.startswith("qwen3-8b-")
+
+
+def _resolve_slot3_auto_layers_flag(
+    *,
+    explicit_flag: Optional[bool],
+    config_setting: Any,
+    has_explicit_layers: bool,
+    model_path: str,
+) -> bool:
+    """
+    Resolve effective `auto_layers` boolean for Slot 3 ValueForest compilation:
+      1. Explicit `--slot3_probe_layers` / `--slot3_steer_layers` ALWAYS take precedence
+         and disable auto layer discovery (`False`).
+      2. Explicit `slot3_auto_layers` (`True` / `False`) takes precedence over config.
+      3. Config `auto_layer_finder` supports `false`, `true`, or `"auto"` (which enables
+         auto discovery automatically when `model_path` is not Qwen3-8B).
+    """
+    if has_explicit_layers:
+        return False
+    if explicit_flag is not None:
+        return bool(explicit_flag)
+    if isinstance(config_setting, bool):
+        return config_setting
+    raw = str(config_setting or "false").strip().lower()
+    if raw in ("true", "1", "yes", "on"):
+        return True
+    if raw == "auto":
+        return not _is_qwen3_8b_model(model_path)
+    return False
 
 
 def _resolve_optional_tier_a_path(
@@ -477,6 +517,11 @@ def forge_cartridge(
     slot3_res_scale: Optional[float] = None,
     slot3_probe_layers: Optional[Union[str, Sequence[int]]] = None,
     slot3_steer_layers: Optional[Union[str, Sequence[int]]] = None,
+    slot3_auto_layers: Optional[bool] = None,
+    slot3_layer_cache_dir: Optional[str] = None,
+    slot3_attention_policy: Optional[str] = None,
+    slot3_shell_mode: Optional[str] = None,
+    slot3_cross_tree_mode: Optional[str] = None,
     blind_base_replies_path: Optional[str] = None,
     disable_lead_anti: bool = False,
     tier_a_wiki_gz: Optional[str] = None,
@@ -546,6 +591,27 @@ def forge_cartridge(
         s3_scale_chk = float(slot3_res_scale)
         if not np.isfinite(s3_scale_chk) or s3_scale_chk < 0.0:
             raise ValueError(f"slot3_res_scale must be finite and >= 0, got {slot3_res_scale}.")
+    if slot3_attention_policy is not None:
+        ap_norm = str(slot3_attention_policy).strip()
+        if ap_norm not in LEGAL_ATTENTION_POLICIES:
+            raise ValueError(
+                f"Unsupported slot3_attention_policy '{slot3_attention_policy}'. "
+                f"Expected one of {LEGAL_ATTENTION_POLICIES}."
+            )
+    if slot3_shell_mode is not None:
+        sm_norm = str(slot3_shell_mode).strip().lower()
+        if sm_norm not in LEGAL_SHELL_MODES:
+            raise ValueError(
+                f"Unsupported slot3_shell_mode '{slot3_shell_mode}'. "
+                f"Expected one of {LEGAL_SHELL_MODES}."
+            )
+    if slot3_cross_tree_mode is not None:
+        ctm_norm = str(slot3_cross_tree_mode).strip().lower()
+        if ctm_norm not in LEGAL_CROSS_TREE_MODES:
+            raise ValueError(
+                f"Unsupported slot3_cross_tree_mode '{slot3_cross_tree_mode}'. "
+                f"Expected one of {LEGAL_CROSS_TREE_MODES}."
+            )
     if concept_router is not None:
         cr_norm = str(concept_router).strip()
         if cr_norm and cr_norm not in LEGAL_CONCEPT_V2_ROUTER_MODES:
@@ -1434,17 +1500,82 @@ def forge_cartridge(
             elif compiled_att.get("compile_report") is not None:
                 mining_reports["attitude"] = compiled_att["compile_report"]
     elif should_compile_slot3_vf and attitude_pack_obj is not None:
-        eff_s3_probe = _parse_int_layers_arg(slot3_probe_layers)
+        explicit_s3_probe = _parse_int_layers_arg(slot3_probe_layers)
+        explicit_s3_steer = _parse_int_layers_arg(slot3_steer_layers)
+        has_explicit_s3_layers = (
+            explicit_s3_probe is not None or explicit_s3_steer is not None
+        )
+
+        eff_s3_probe = explicit_s3_probe
         if eff_s3_probe is None:
             raw_pl = s3_defaults.get("probe_layers")
             eff_s3_probe = [int(l) for l in raw_pl] if isinstance(raw_pl, (list, tuple)) and raw_pl else [20]
-        eff_s3_steer = _parse_int_layers_arg(slot3_steer_layers)
+        eff_s3_steer = explicit_s3_steer
         if eff_s3_steer is None:
             raw_sl = s3_defaults.get("steer_layers")
             eff_s3_steer = [int(l) for l in raw_sl] if isinstance(raw_sl, (list, tuple)) and raw_sl else [20, 22, 24]
+
+        eff_s3_auto_layers = _resolve_slot3_auto_layers_flag(
+            explicit_flag=slot3_auto_layers,
+            config_setting=s3_defaults.get("auto_layer_finder", False),
+            has_explicit_layers=has_explicit_s3_layers,
+            model_path=model_path,
+        )
+        if slot3_layer_cache_dir is not None and str(slot3_layer_cache_dir).strip():
+            eff_s3_layer_cache_dir: Optional[str] = str(slot3_layer_cache_dir).strip()
+        elif eff_s3_auto_layers:
+            eff_s3_layer_cache_dir = os.path.join(eff_work_dir, "slot3_layer_finder_cache")
+        else:
+            eff_s3_layer_cache_dir = None
+
+        eff_s3_attention_policy = str(
+            slot3_attention_policy
+            if slot3_attention_policy is not None
+            else s3_defaults.get("attention_policy", "full_attention_only")
+        ).strip()
+        if eff_s3_attention_policy not in LEGAL_ATTENTION_POLICIES:
+            raise ValueError(
+                f"Unsupported slot3 attention_policy '{eff_s3_attention_policy}'. "
+                f"Expected one of {LEGAL_ATTENTION_POLICIES}."
+            )
+        eff_s3_shell_mode = str(
+            slot3_shell_mode
+            if slot3_shell_mode is not None
+            else s3_defaults.get("shell_mode", "c2a")
+        ).strip().lower()
+        if eff_s3_shell_mode not in LEGAL_SHELL_MODES:
+            raise ValueError(
+                f"Unsupported slot3 shell_mode '{eff_s3_shell_mode}'. "
+                f"Expected one of {LEGAL_SHELL_MODES}."
+            )
+        eff_s3_cross_tree_mode = str(
+            slot3_cross_tree_mode
+            if slot3_cross_tree_mode is not None
+            else s3_defaults.get("cross_tree_mode", "winner_take_most")
+        ).strip().lower()
+        if eff_s3_cross_tree_mode not in LEGAL_CROSS_TREE_MODES:
+            raise ValueError(
+                f"Unsupported slot3 cross_tree_mode '{eff_s3_cross_tree_mode}'. "
+                f"Expected one of {LEGAL_CROSS_TREE_MODES}."
+            )
+        eff_s3_max_active_trees = int(s3_defaults.get("max_active_trees", 2))
+        eff_s3_outlier_multiplier = float(s3_defaults.get("outlier_multiplier", 5.0))
+        raw_s3_early_cap = s3_defaults.get("early_max_delta_ratio", 0.32)
+        eff_s3_early_max_delta_ratio: Optional[float] = (
+            None if raw_s3_early_cap is None else float(raw_s3_early_cap)
+        )
+
         vf_assembler = ValueForestAttitudeAssembler(
             probe_layers=eff_s3_probe,
             steer_layers=eff_s3_steer,
+            auto_layers=eff_s3_auto_layers,
+            layer_cache_dir=eff_s3_layer_cache_dir,
+            attention_policy=eff_s3_attention_policy,
+            shell_mode=eff_s3_shell_mode,
+            cross_tree_mode=eff_s3_cross_tree_mode,
+            max_active_trees=eff_s3_max_active_trees,
+            outlier_multiplier=eff_s3_outlier_multiplier,
+            early_max_delta_ratio=eff_s3_early_max_delta_ratio,
         )
         vf_res = vf_assembler.compile_attitude_slot(
             recipes=(),
@@ -1465,9 +1596,20 @@ def forge_cartridge(
         slot3_lead_anti_spec = vf_res.get("lead_anti_spec")
         if slot3_lead_anti_spec is None and slot3_attitude_bank is not None:
             slot3_lead_anti_spec = slot3_attitude_bank.lead_anti_spec
+
+        vf_compile_report = dict(vf_res.get("compile_report") or {})
+        vf_compile_report.setdefault("shell_mode", eff_s3_shell_mode)
+        vf_compile_report.setdefault("cross_tree_mode", eff_s3_cross_tree_mode)
+        vf_compile_report.setdefault("max_active_trees", eff_s3_max_active_trees)
+        vf_compile_report.setdefault("outlier_multiplier", eff_s3_outlier_multiplier)
+        vf_compile_report.setdefault("early_max_delta_ratio", eff_s3_early_max_delta_ratio)
+        vf_compile_report.setdefault("auto_layers_enabled", bool(eff_s3_auto_layers))
+        vf_compile_report.setdefault("layer_cache_dir", eff_s3_layer_cache_dir)
+        vf_compile_report.setdefault("attention_policy", eff_s3_attention_policy)
+
         vf_report_path = os.path.join(eff_work_dir, "slot3_value_forest_report.json")
         with open(vf_report_path, "w", encoding="utf-8") as f:
-            json.dump(vf_res.get("compile_report") or {}, f, ensure_ascii=False, indent=2)
+            json.dump(vf_compile_report, f, ensure_ascii=False, indent=2)
         mining_reports["attitude"] = {
             "compiled": True,
             "pack_id": attitude_pack_obj.pack_id,
@@ -1483,7 +1625,25 @@ def forge_cartridge(
             "linter_summary": attitude_lint_report.summary() if attitude_lint_report is not None else None,
             "mining_report": attitude_mining_report,
             "blind_base_reply_report": attitude_blind_base_report,
-            "value_forest_compile_report": vf_res.get("compile_report"),
+            "probe_layers": (
+                list(slot3_attitude_bank.probe_layers)
+                if slot3_attitude_bank is not None
+                else list(eff_s3_probe)
+            ),
+            "steer_layers": (
+                list(slot3_attitude_bank.steer_layers)
+                if slot3_attitude_bank is not None
+                else list(eff_s3_steer)
+            ),
+            "auto_layers": bool(eff_s3_auto_layers),
+            "attention_policy": eff_s3_attention_policy,
+            "shell_mode": eff_s3_shell_mode,
+            "cross_tree_mode": eff_s3_cross_tree_mode,
+            "max_active_trees": eff_s3_max_active_trees,
+            "outlier_multiplier": eff_s3_outlier_multiplier,
+            "early_max_delta_ratio": eff_s3_early_max_delta_ratio,
+            "auto_layer_discovery": vf_compile_report.get("auto_layer_discovery"),
+            "value_forest_compile_report": vf_compile_report,
         }
     elif attitude_pack_obj is not None:
         if ledger_obj is not None and "attitude" in requested_slots and attitude_meta is None:
@@ -1964,6 +2124,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional comma-separated Slot 3 ValueForest steer layers (default: config/20,22,24)",
     )
     parser.add_argument(
+        "--slot3_auto_layers",
+        action="store_true",
+        default=None,
+        help="Auto-discover Slot 3 golden probe/steer layers via generation-free V3 Layer Finder (explicit --slot3_probe_layers/--slot3_steer_layers always take precedence)",
+    )
+    parser.add_argument(
+        "--slot3_layer_cache_dir",
+        default=None,
+        help="Optional disk cache directory for Slot 3 Auto Golden Layer Finder (defaults to <work_dir>/slot3_layer_finder_cache when auto_layers is active)",
+    )
+    parser.add_argument(
+        "--slot3_attention_policy",
+        choices=list(LEGAL_ATTENTION_POLICIES),
+        default=None,
+        help="Slot 3 Auto Golden Layer Finder attention policy ('full_attention_only' | 'non_linear'; linear_attention is always rejected)",
+    )
+    parser.add_argument(
+        "--slot3_shell_mode",
+        choices=list(LEGAL_SHELL_MODES),
+        default=None,
+        help="Slot 3 scene shell mode ('c2a' default | 'c1_c2a' opt-in Rank-2 V_shell)",
+    )
+    parser.add_argument(
+        "--slot3_cross_tree_mode",
+        choices=["winner_take_most", "winner_take_most_peak", "unweighted"],
+        default=None,
+        help="Slot 3 ValueForest cross-tree competition mode ('winner_take_most' [WTM-sum default] | 'winner_take_most_peak' | 'unweighted')",
+    )
+    parser.add_argument(
         "--blind_base_replies_path",
         default=None,
         help="Optional blind_base_replies.json cache path for Slot 3 ValueForest compilation",
@@ -2094,6 +2283,11 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         slot3_res_scale=args.slot3_res_scale,
         slot3_probe_layers=args.slot3_probe_layers,
         slot3_steer_layers=args.slot3_steer_layers,
+        slot3_auto_layers=args.slot3_auto_layers,
+        slot3_layer_cache_dir=args.slot3_layer_cache_dir,
+        slot3_attention_policy=args.slot3_attention_policy,
+        slot3_shell_mode=args.slot3_shell_mode,
+        slot3_cross_tree_mode=args.slot3_cross_tree_mode,
         blind_base_replies_path=args.blind_base_replies_path,
         disable_lead_anti=args.disable_lead_anti,
         tier_a_wiki_gz=args.tier_a_wiki_gz,

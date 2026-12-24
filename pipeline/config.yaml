@@ -78,6 +78,13 @@ forge:
     lead_anti: true
     include_prefill_last_token: true
     preferred_layer_hook_order: "style_before_attitude"
+    auto_layer_finder: false                 # false | true | auto (auto enables on non-Qwen3-8B when explicit layers omitted)
+    attention_policy: "full_attention_only"  # full_attention_only | non_linear (linear_attention always rejected)
+    shell_mode: "c2a"                        # c2a (default) | c1_c2a (opt-in Rank-2 V_shell)
+    cross_tree_mode: "winner_take_most"      # STRICT DEFAULT WTM-sum (#053); opt-in: winner_take_most_peak | unweighted
+    max_active_trees: 2
+    outlier_multiplier: 5.0
+    early_max_delta_ratio: 0.32
   slot4_concepts:
     probe_layers: [12, 15, 18, 20, 22, 24]
     fusion_layers: [18, 22]

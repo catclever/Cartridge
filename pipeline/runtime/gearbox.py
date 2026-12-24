@@ -725,8 +725,11 @@ def compute_latest_user_probe_isolation(
 ) -> TurnProbeIsolationSpec:
     """
     Compute `TurnProbeIsolationSpec` on an un-spliced `token_ids` sequence by locating
-    the final user message before `split_idx`, skipping `<|im_start|>user\\n`, attention
-    sinks `[0, skip_prefix_positions)`, and `<|im_end|>`, with clean raw non-chat fallback.
+    the final user message before `split_idx`, skipping template turn/role headers
+    (`<|im_start|>user\\n`, `<|turn>user\\n`, `<start_of_turn>user\\n`,
+    `<|start_header_id|>user<|end_header_id|>\\n\\n`), leading `newline_ids`, attention
+    sinks `[0, skip_prefix_positions)`, and trailing turn-end markers (`turn_end_ids`),
+    with clean raw non-chat fallback.
     """
     gb_n = int(gearbox_tokens)
     cap_n = int(capsule_tokens)
@@ -745,6 +748,13 @@ def compute_latest_user_probe_isolation(
         _turn_start, content_start, turn_end, _probe_end = bounds
         u1 = max(0, min(int(turn_end), s0))
         u0 = max(int(content_start), min(skip_k, u1))
+        newline_ids: Set[int] = (
+            {int(x) for x in (role_dict.get("newline_ids") or set())}
+            if role_dict is not None
+            else set()
+        )
+        while u0 < u1 and prefix_ids[u0] in newline_ids:
+            u0 += 1
         u0 = max(0, min(u0, u1))
     else:
         u1 = s0

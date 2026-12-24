@@ -33,6 +33,7 @@ from pipeline.runtime.bundle_io import (
     load_cartridge_bundle,
     parse_layers,
 )
+from pipeline.runtime.chat_window import format_messages_for_tokenizer
 from pipeline.runtime.cohab_decoupling import LEGAL_COHAB_MODES
 from pipeline.runtime.concept_atlas_v2 import (
     CONCEPT_ATLAS_V2_FORMAT_ID,
@@ -2209,32 +2210,12 @@ class CartridgePlayer:
         return "\n".join(lines)
 
     def _format_instruct_messages(self, messages: List[Dict[str, str]]) -> str:
-        if getattr(self.tokenizer, "chat_template", None) and hasattr(
-            self.tokenizer, "apply_chat_template"
-        ):
-            try:
-                return self.tokenizer.apply_chat_template(
-                    messages,
-                    tokenize=False,
-                    add_generation_prompt=True,
-                    enable_thinking=False,
-                )
-            except TypeError:
-                try:
-                    return self.tokenizer.apply_chat_template(
-                        messages,
-                        tokenize=False,
-                        add_generation_prompt=True,
-                    )
-                except TypeError:
-                    return self.tokenizer.apply_chat_template(
-                        messages,
-                        tokenize=False,
-                    )
-        rendered = "".join(
-            f"{m.get('role', 'user').title()}: {m.get('content', '')}\n" for m in messages
+        return format_messages_for_tokenizer(
+            self.tokenizer,
+            messages,
+            add_generation_prompt=True,
+            enable_thinking=False,
         )
-        return rendered + "Assistant: "
 
     def _build_effective_cartridge(self, concept_text: Optional[str]) -> Optional[CartridgeRuntimeConfig]:
         eff_gearbox = (

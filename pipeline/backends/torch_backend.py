@@ -30,8 +30,11 @@ import numpy as np
 from pipeline.libs.hf_resolver import resolve_model_path, validate_v2_1_precision
 from pipeline.runtime.backend_abc import (
     CartridgeBackend,
+    _merge_config_dicts,
+    extract_model_config_dict,
     get_embed_tokens,
     get_transformer_layers,
+    list_all_layer_types,
 )
 from pipeline.runtime.bundle_io import (
     CartridgeRuntimeConfig,
@@ -465,6 +468,8 @@ class TorchBackend(CartridgeBackend):
         self._hook_handles: List[Any] = []
         self._loaded_precision: str = precision
         self._loaded_model_path: str = ""
+        self._loaded_model_config: Optional[Dict[str, Any]] = None
+        self._loaded_model_ref_id: Optional[int] = None
         self._active_state: Optional[_TorchHookState] = None
         self._last_bridge_telemetry: Dict[str, Dict[str, Any]] = {}
         self._last_gearbox_telemetry: Dict[str, Any] = default_gearbox_telemetry(False)
@@ -476,6 +481,28 @@ class TorchBackend(CartridgeBackend):
         self._last_slot2_telemetry: Dict[str, Any] = {"enabled": False}
         self._last_slot3_telemetry: Dict[str, Any] = {"enabled": False}
         self._last_cohab_telemetry: Dict[str, Any] = _snapshot_cohab_telemetry(None)
+
+    def get_model_config(self, model: Any) -> Optional[Dict[str, Any]]:
+        """
+        Extract normalized model config on PyTorch/HuggingFace (`model.config.to_dict()`,
+        `text_config`, or cached `config.json` when inspecting the loaded model).
+        """
+        in_mem_cfg = extract_model_config_dict(model)
+        if self._loaded_model_config is not None and (
+            model is None or id(model) == self._loaded_model_ref_id
+        ):
+            return _merge_config_dicts(self._loaded_model_config, in_mem_cfg)
+        return in_mem_cfg
+
+    def list_all_layer_types(
+        self,
+        model: Any,
+        model_config: Optional[Mapping[str, Any]] = None,
+        backbone_key: str = "",
+    ) -> Dict[int, str]:
+        """Inspect transformer layer attention types across PyTorch blocks and `model.config.to_dict()`."""
+        eff_cfg = _merge_config_dicts(self.get_model_config(model), model_config)
+        return list_all_layer_types(model, model_config=eff_cfg, backbone_key=backbone_key)
 
     def reset_turn(
         self,
@@ -981,24 +1008,27 @@ class TorchBackend(CartridgeBackend):
             validate_v2_1_precision(model_path)
 
         resolved_path = resolve_model_path(model_path, auto_download=auto_download)
+        disk_cfg: Optional[Dict[str, Any]] = None
+        cfg_file = os.path.join(resolved_path, "config.json")
+        if os.path.isfile(cfg_file):
+            try:
+                with open(cfg_file, "r", encoding="utf-8") as f:
+                    loaded_cfg = json.load(f)
+                if isinstance(loaded_cfg, dict):
+                    disk_cfg = loaded_cfg
+            except Exception:
+                disk_cfg = None
+
         if v2_1:
             validate_v2_1_precision(resolved_path)
-            cfg_file = os.path.join(resolved_path, "config.json")
-            if os.path.isfile(cfg_file):
-                try:
-                    with open(cfg_file, "r", encoding="utf-8") as f:
-                        mcfg = json.load(f)
-                    q_info = mcfg.get("quantization_config") or mcfg.get("quantization")
-                    if isinstance(q_info, dict) and (
-                        q_info.get("load_in_4bit") or q_info.get("bits") == 4
-                    ):
-                        raise ValueError(
-                            f"4-bit checkpoint '{resolved_path}' is strictly forbidden for Cartridge v2.1!"
-                        )
-                except ValueError:
-                    raise
-                except Exception:
-                    pass
+            if isinstance(disk_cfg, dict):
+                q_info = disk_cfg.get("quantization_config") or disk_cfg.get("quantization")
+                if isinstance(q_info, dict) and (
+                    q_info.get("load_in_4bit") or q_info.get("bits") == 4
+                ):
+                    raise ValueError(
+                        f"4-bit checkpoint '{resolved_path}' is strictly forbidden for Cartridge v2.1!"
+                    )
 
         tokenizer = AutoTokenizer.from_pretrained(
             resolved_path,
@@ -1040,6 +1070,8 @@ class TorchBackend(CartridgeBackend):
 
         self._loaded_precision = eff_prec
         self._loaded_model_path = resolved_path
+        self._loaded_model_config = _merge_config_dicts(disk_cfg, extract_model_config_dict(model))
+        self._loaded_model_ref_id = id(model)
 
         return model, tokenizer
 

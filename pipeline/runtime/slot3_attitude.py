@@ -40,10 +40,33 @@ CARTRIDGE_LEAD_ANTI_CAPITULATION_FORMAT_ID: str = "cartridge_v2_7_lead_anti_capi
 
 LEGAL_CARRIER_MODES: Tuple[str, ...] = ("residual_low_rank",)
 LEGAL_PROBE_AGGREGATIONS: Tuple[str, ...] = ("uniform_mean", "recency_ramp", "score_lme")
-LEGAL_CROSS_TREE_MODES: Tuple[str, ...] = ("winner_take_most", "hard_top_k", "independent")
+LEGAL_CROSS_TREE_MODES: Tuple[str, ...] = (
+    "winner_take_most",
+    "winner_take_most_peak",
+    "unweighted",
+    "hard_top_k",
+    "independent",
+)
+LEGAL_PROBE_SPACES: Tuple[str, ...] = ("auto", "full_d", "subspace")
+LEGAL_GATE_ACTIVATIONS: Tuple[str, ...] = ("auto", "tanh", "linear")
 _FORBIDDEN_SOFTPLUS_MODES = frozenset(
     {"softplus", "softplus_floor", "deprecated_softplus", "baseline_deprecated_softplus"}
 )
+
+
+def _coerce_isolation_spec(
+    isolation: Optional[Union[TurnProbeIsolationSpec, Mapping[str, Any]]],
+) -> Optional[TurnProbeIsolationSpec]:
+    """Coerce `TurnProbeIsolationSpec`, serialized dict/Mapping, or `None`."""
+    if isolation is None:
+        return None
+    if isinstance(isolation, TurnProbeIsolationSpec):
+        return isolation
+    if isinstance(isolation, Mapping):
+        return TurnProbeIsolationSpec.from_dict(isolation)
+    raise TypeError(
+        f"isolation must be TurnProbeIsolationSpec, Mapping, or None; got {type(isolation).__name__}."
+    )
 
 
 def _is_mlx_array(x: Any) -> bool:
@@ -637,6 +660,12 @@ class MultiLayerValueTreeBank:
     early_decay_tokens: int = 16
     early_boost_scale: float = 1.0
     steady_scale: float = 1.0
+    cross_tree_mode: str = "winner_take_most"
+    max_active_trees: int = 2
+    outlier_multiplier: float = 5.0
+    early_max_delta_ratio: Optional[float] = 0.32
+    probe_space: str = "auto"
+    gate_activation: str = "auto"
     tap_a_spec: Optional[TapAIntentionProbeSpec] = None
     forest_topology: Optional[ValueForestTopology] = None
     lead_anti_spec: Optional[LeadAntiCapitulationSpec] = None
@@ -666,6 +695,41 @@ class MultiLayerValueTreeBank:
                 f"Unsupported probe_aggregation '{self.probe_aggregation}'. "
                 f"Expected one of {LEGAL_PROBE_AGGREGATIONS}."
             )
+        self.cross_tree_mode = str(self.cross_tree_mode or "winner_take_most").strip().lower()
+        if self.cross_tree_mode not in LEGAL_CROSS_TREE_MODES:
+            raise ValueError(
+                f"Unsupported cross_tree_mode '{self.cross_tree_mode}'. "
+                f"Expected one of {LEGAL_CROSS_TREE_MODES}."
+            )
+        self.max_active_trees = int(self.max_active_trees)
+        if self.max_active_trees < 1:
+            raise ValueError(
+                f"MultiLayerValueTreeBank.max_active_trees must be >= 1, got {self.max_active_trees!r}."
+            )
+        self.outlier_multiplier = float(self.outlier_multiplier)
+        if not math.isfinite(self.outlier_multiplier) or self.outlier_multiplier < 0.0:
+            raise ValueError(
+                f"MultiLayerValueTreeBank.outlier_multiplier must be finite and >= 0.0, "
+                f"got {self.outlier_multiplier!r}."
+            )
+        if self.early_max_delta_ratio is not None:
+            self.early_max_delta_ratio = float(self.early_max_delta_ratio)
+            if not math.isfinite(self.early_max_delta_ratio) or not (0.0 < self.early_max_delta_ratio <= 1.0):
+                raise ValueError(
+                    f"MultiLayerValueTreeBank.early_max_delta_ratio must be None or in (0, 1], "
+                    f"got {self.early_max_delta_ratio!r}."
+                )
+        self.probe_space = str(self.probe_space or "auto").strip().lower()
+        if self.probe_space not in LEGAL_PROBE_SPACES:
+            raise ValueError(
+                f"Unsupported probe_space '{self.probe_space}'. Expected one of {LEGAL_PROBE_SPACES}."
+            )
+        self.gate_activation = str(self.gate_activation or "auto").strip().lower()
+        if self.gate_activation not in LEGAL_GATE_ACTIVATIONS:
+            raise ValueError(
+                f"Unsupported gate_activation '{self.gate_activation}'. "
+                f"Expected one of {LEGAL_GATE_ACTIVATIONS}."
+            )
         self.softplus_floor = float(self.softplus_floor)
         if self.softplus_floor > 0.0:
             raise ValueError(
@@ -691,10 +755,48 @@ class MultiLayerValueTreeBank:
             int(l): np.ascontiguousarray(v, dtype=np.float32).reshape(self.d_model)
             for l, v in self.bg_mean_probe_by_layer.items()
         }
-        self.U_bank_probe_by_layer = {
-            int(l): np.ascontiguousarray(v, dtype=np.float32)
-            for l, v in self.U_bank_probe_by_layer.items()
-        }
+        raw_u_map = {int(l): v for l, v in (self.U_bank_probe_by_layer or {}).items()}
+        norm_u: Dict[int, np.ndarray] = {}
+        for l in self.probe_layers:
+            raw_u = raw_u_map.get(l)
+            if raw_u is None:
+                norm_u[l] = np.zeros((0, 0), dtype=np.float32)
+            else:
+                arr = np.ascontiguousarray(raw_u, dtype=np.float32)
+                if arr.size == 0:
+                    norm_u[l] = np.zeros((0, 0), dtype=np.float32)
+                else:
+                    if arr.ndim != 2 or arr.shape[0] != self.d_model:
+                        raise ValueError(
+                            f"U_bank_probe_by_layer[L{l}] must be empty (0, 0) or shape ({self.d_model}, d_proj), "
+                            f"got {arr.shape}."
+                        )
+                    norm_u[l] = arr
+        self.U_bank_probe_by_layer = norm_u
+
+        for l in self.probe_layers:
+            if self.is_full_d_probe_layer(l):
+                for c in self.clusters:
+                    p_arr = c.prototypes_by_layer[l]
+                    if p_arr.shape[-1] != self.d_model:
+                        raise ValueError(
+                            f"Cluster c{c.cluster_id} full_d prototypes at L{l} must have dim {self.d_model}, "
+                            f"got {p_arr.shape}."
+                        )
+            else:
+                u_mat = self.U_bank_probe_by_layer[l]
+                if u_mat.size == 0:
+                    raise ValueError(
+                        f"probe_space='subspace' requires non-empty U_bank_probe_by_layer[L{l}]."
+                    )
+                d_proj = int(u_mat.shape[1])
+                for c in self.clusters:
+                    p_arr = c.prototypes_by_layer[l]
+                    if p_arr.shape[-1] != d_proj:
+                        raise ValueError(
+                            f"Cluster c{c.cluster_id} subspace prototypes at L{l} must have dim {d_proj}, "
+                            f"got {p_arr.shape}."
+                        )
         norm_shell: Dict[int, np.ndarray] = {}
         for l in self.probe_layers:
             raw_s = self.shell_basis_probe_by_layer.get(l)
@@ -742,6 +844,37 @@ class MultiLayerValueTreeBank:
     @property
     def num_clusters(self) -> int:
         return len(self.clusters)
+
+    def is_full_d_probe_layer(self, layer: int) -> bool:
+        """Return True when `layer` operates in full-D normalized cosine space rather than low-rank `U_bank`."""
+        if self.probe_space == "full_d":
+            return True
+        if self.probe_space == "subspace":
+            return False
+        l_int = int(layer)
+        u_mat = self.U_bank_probe_by_layer.get(l_int)
+        if u_mat is None or u_mat.size == 0:
+            return True
+        proto_dim = int(self.clusters[0].prototypes_by_layer[l_int].shape[-1])
+        if proto_dim == self.d_model and (
+            u_mat.shape == (0, 0) or u_mat.shape == (self.d_model, self.d_model)
+        ):
+            return True
+        return False
+
+    def resolved_probe_space(self) -> str:
+        """Resolve effective probe space (`full_d` or `subspace`) across `probe_layers`."""
+        if self.probe_space in ("full_d", "subspace"):
+            return self.probe_space
+        if all(self.is_full_d_probe_layer(l) for l in self.probe_layers):
+            return "full_d"
+        return "subspace"
+
+    def resolved_gate_activation(self) -> str:
+        """Resolve effective prototype gate activation (`tanh` for full_d, `linear` for legacy subspace)."""
+        if self.gate_activation in ("tanh", "linear"):
+            return self.gate_activation
+        return "tanh" if self.resolved_probe_space() == "full_d" else "linear"
 
     def to_config_dict(self) -> Dict[str, Any]:
         cl_cfgs: List[Dict[str, Any]] = []
@@ -805,6 +938,14 @@ class MultiLayerValueTreeBank:
             "early_decay_tokens": int(self.early_decay_tokens),
             "early_boost_scale": float(self.early_boost_scale),
             "steady_scale": float(self.steady_scale),
+            "cross_tree_mode": self.cross_tree_mode,
+            "max_active_trees": int(self.max_active_trees),
+            "outlier_multiplier": float(self.outlier_multiplier),
+            "early_max_delta_ratio": (
+                None if self.early_max_delta_ratio is None else float(self.early_max_delta_ratio)
+            ),
+            "probe_space": self.probe_space,
+            "gate_activation": self.gate_activation,
             "apply_b_dec_to_input": False,
             "softplus_floor": 0.0,
             "clusters": cl_cfgs,
@@ -841,7 +982,9 @@ class MultiLayerValueTreeBank:
 
         for l in self.probe_layers:
             tensors[f"bg_mean_probe_l{l}"] = np.ascontiguousarray(self.bg_mean_probe_by_layer[l], dtype=np.float32)
-            tensors[f"U_bank_probe_l{l}"] = np.ascontiguousarray(self.U_bank_probe_by_layer[l], dtype=np.float32)
+            u_mat = self.U_bank_probe_by_layer.get(l)
+            if u_mat is not None and u_mat.size > 0:
+                tensors[f"U_bank_probe_l{l}"] = np.ascontiguousarray(u_mat, dtype=np.float32)
             shell = self.shell_basis_probe_by_layer.get(l)
             if shell is not None and shell.shape[1] > 0:
                 tensors[f"shell_basis_probe_l{l}"] = np.ascontiguousarray(shell, dtype=np.float32)
@@ -945,7 +1088,12 @@ class MultiLayerValueTreeBank:
         steer_layers = tuple(int(l) for l in cfg["steer_layers"])
 
         bg_by_l = {l: tensors[f"bg_mean_probe_l{l}"].astype(np.float32) for l in probe_layers}
-        u_by_l = {l: tensors[f"U_bank_probe_l{l}"].astype(np.float32) for l in probe_layers}
+        u_by_l: Dict[int, np.ndarray] = {}
+        for l in probe_layers:
+            uk = f"U_bank_probe_l{l}"
+            u_by_l[l] = (
+                tensors[uk].astype(np.float32) if uk in tensors else np.zeros((0, 0), dtype=np.float32)
+            )
         shell_by_l: Dict[int, np.ndarray] = {}
         for l in probe_layers:
             sk = f"shell_basis_probe_l{l}"
@@ -1026,6 +1174,9 @@ class MultiLayerValueTreeBank:
 
         lead_spec = LeadAntiCapitulationSpec.load_safetensors(lead_anti_path) if lead_anti_path else None
 
+        raw_emdr = cfg["early_max_delta_ratio"] if "early_max_delta_ratio" in cfg else 0.32
+        early_max_delta_ratio = None if raw_emdr is None else float(raw_emdr)
+
         return cls(
             persona_id=str(cfg["persona_id"]),
             probe_layers=probe_layers,
@@ -1049,6 +1200,12 @@ class MultiLayerValueTreeBank:
             early_decay_tokens=int(cfg.get("early_decay_tokens", 16)),
             early_boost_scale=float(cfg.get("early_boost_scale", 1.0)),
             steady_scale=float(cfg.get("steady_scale", 1.0)),
+            cross_tree_mode=str(cfg.get("cross_tree_mode", "winner_take_most")),
+            max_active_trees=int(cfg.get("max_active_trees", 2)),
+            outlier_multiplier=float(cfg.get("outlier_multiplier", 5.0)),
+            early_max_delta_ratio=early_max_delta_ratio,
+            probe_space=str(cfg.get("probe_space", "auto")),
+            gate_activation=str(cfg.get("gate_activation", "auto")),
             tap_a_spec=tap_a_spec,
             forest_topology=topology,
             lead_anti_spec=lead_spec,
@@ -1081,6 +1238,8 @@ def export_cartridge_v2_6_attitude_coexistence_spec(
             "num_nodes": int(bank.forest_topology.num_nodes),
             "root_cluster_ids": list(bank.forest_topology.root_cluster_ids),
             "override_cluster_ids": list(bank.forest_topology.override_cluster_ids),
+            "cross_tree_mode": bank.cross_tree_mode,
+            "max_active_trees": int(bank.max_active_trees),
         }
 
     lead_meta: Optional[Dict[str, Any]] = None
@@ -1096,6 +1255,8 @@ def export_cartridge_v2_6_attitude_coexistence_spec(
             "include_prefill_last_token": bool(la.include_prefill_last_token) if la is not None else True,
         }
 
+    early_cap_val = None if bank.early_max_delta_ratio is None else float(bank.early_max_delta_ratio)
+
     return {
         "cartridge_schema_version": CARTRIDGE_ATTITUDE_V2_6_SCHEMA_VERSION,
         "slot": 3,
@@ -1109,11 +1270,18 @@ def export_cartridge_v2_6_attitude_coexistence_spec(
         "steer_layers": [int(l) for l in bank.steer_layers],
         "num_clusters": int(bank.num_clusters),
         "preferred_layer_hook_order": str(preferred_layer_hook_order),
+        "cross_tree_mode": bank.cross_tree_mode,
+        "max_active_trees": int(bank.max_active_trees),
+        "outlier_multiplier": float(bank.outlier_multiplier),
+        "probe_space": bank.resolved_probe_space(),
+        "gate_activation": bank.resolved_gate_activation(),
+        "early_max_delta_ratio": early_cap_val,
         "early_window_schedule": {
             "early_window_tokens": int(bank.early_window_tokens),
             "early_decay_tokens": int(bank.early_decay_tokens),
             "early_boost_scale": float(bank.early_boost_scale),
             "steady_scale": float(bank.steady_scale),
+            "early_max_delta_ratio": early_cap_val,
         },
         "coexistence_contract": {
             "probe_isolation_mode": "latest_user_span_pre_splice",
@@ -1121,6 +1289,7 @@ def export_cartridge_v2_6_attitude_coexistence_spec(
             "steer_prefill_mask_mode": "exclude_spliced",
             "preserve_attention_sinks": [0, 1],
             "skip_prefix_positions": int(bank.skip_prefix_positions),
+            "outlier_multiplier": float(bank.outlier_multiplier),
             "forbid_pre_user_soft_tokens": True,
             "zero_sae": True,
             "apply_b_dec_to_input": False,
@@ -1128,6 +1297,9 @@ def export_cartridge_v2_6_attitude_coexistence_spec(
         },
         "probe_invariance_spec": {
             "probe_aggregation": bank.probe_aggregation,
+            "probe_space": bank.resolved_probe_space(),
+            "gate_activation": bank.resolved_gate_activation(),
+            "outlier_multiplier": float(bank.outlier_multiplier),
             "shell_rank_by_layer": {
                 str(l): int(bank.shell_basis_probe_by_layer[l].shape[1]) for l in bank.probe_layers
             },
@@ -1196,6 +1368,25 @@ def validate_attitude_v2_6_contract(
     if cm in _FORBIDDEN_SOFTPLUS_MODES:
         raise ValueError(f"Attitude v2.6 contract violation: forbidden clamp_mode='{cm}'.")
 
+    if "cross_tree_mode" in spec and spec["cross_tree_mode"] is not None:
+        ctm = str(spec["cross_tree_mode"]).strip().lower()
+        if ctm not in LEGAL_CROSS_TREE_MODES:
+            raise ValueError(
+                f"Attitude v2.6 contract violation: unsupported cross_tree_mode='{ctm}'."
+            )
+    if "outlier_multiplier" in spec and spec["outlier_multiplier"] is not None:
+        om = float(spec["outlier_multiplier"])
+        if not math.isfinite(om) or om < 0.0:
+            raise ValueError(
+                f"Attitude v2.6 contract violation: outlier_multiplier must be finite >= 0.0, got {om!r}."
+            )
+    if "early_max_delta_ratio" in spec and spec["early_max_delta_ratio"] is not None:
+        emdr = float(spec["early_max_delta_ratio"])
+        if not math.isfinite(emdr) or not (0.0 < emdr <= 1.0):
+            raise ValueError(
+                f"Attitude v2.6 contract violation: early_max_delta_ratio must be in (0, 1], got {emdr!r}."
+            )
+
     return {"valid": True, "schema_version": ver, "carrier_mode": carrier}
 
 
@@ -1232,6 +1423,18 @@ def _precompute_forest_tables(
     }
 
 
+# [BUG FIX - #053 WTM-sum Default vs WTM-peak Opt-In Cross-Tree Normalization]:
+# (1) Problem Fixed: Cartridge previously normalized `"winner_take_most"` by dividing `exp_s`
+#     by `peak = max(exp_s)` (which is `WTM-peak`, allowing two co-firing trees to sum > 1.0
+#     and over-drive residual deltas), diverging from upstream invoker `#053` where
+#     `"winner_take_most"` is `WTM-sum` (`exp_s / sum(exp_s)`) and `"winner_take_most_peak"`
+#     is an explicit opt-in mode.
+# (2) Resolution Logic: Implement `"winner_take_most"` as `WTM-sum` (`exp_s / max(sum(exp_s), 1e-12)`)
+#     and `"winner_take_most_peak"` as explicit `WTM-peak` (`exp_s / max(max(exp_s), 1e-12)`), plus
+#     `"unweighted"` / `"hard_top_k"` (`active_mask`) and `"independent"` (skip cross-tree competition)
+#     with `< 1e-6` numerical parity across PyTorch, MLX, and NumPy.
+# (3) Caveats: Keep `"winner_take_most"` (`WTM-sum`) as the strict default across all banks and
+#     hooks; only use `"winner_take_most_peak"` when explicitly opted in via `cross_tree_mode`.
 def arbitrate_value_forest_gates(
     raw_cluster_gates: Any,
     *,
@@ -1245,13 +1448,14 @@ def arbitrate_value_forest_gates(
     precomputed_tables: Optional[Dict[str, Any]] = None,
 ) -> Any:
     """
-    Hierarchical ValueForest gate arbitration (`#049`) with exact `< 1e-6` numerical
+    Hierarchical ValueForest gate arbitration (`#049` / `#053`) with exact `< 1e-6` numerical
     parity across `NumPy`, `PyTorch`, and `MLX`:
       1. Top-down within-tree cascade (`child` requires `parent >= cascade_floor`).
       2. Override preemption (`is_override=True` fires independently at `>= override_fire_threshold`
          and attenuates its parent by `1 - override_beta * raw_child`).
       3. Cross-tree competition (deterministic top-`max_active_trees` via iterative argmax +
-         `winner_take_most` softmax weighting normalized to winning-tree peak `1.0`).
+         `winner_take_most` (`WTM-sum`, default), `winner_take_most_peak` (`WTM-peak`, opt-in),
+         `unweighted` / `hard_top_k`, or `independent`).
     """
     mode = str(cross_tree_mode or "winner_take_most").strip().lower()
     if mode not in LEGAL_CROSS_TREE_MODES:
@@ -1310,7 +1514,7 @@ def arbitrate_value_forest_gates(
             rem = torch.where(one_hot > 0.5, torch.full_like(rem, -1e9), rem)
         active_mask = active_mask * (tree_scores > 0.0).to(dtype=torch.float32)
 
-        if mode == "winner_take_most" and float(active_tree_temp) > 0.0:
+        if mode in ("winner_take_most", "winner_take_most_peak") and float(active_tree_temp) > 0.0:
             temp = max(float(active_tree_temp), 1e-4)
             masked_s = torch.where(active_mask > 0.5, tree_scores, torch.full_like(tree_scores, -1e9))
             max_s = torch.max(masked_s, dim=-1, keepdim=True).values
@@ -1319,8 +1523,12 @@ def arbitrate_value_forest_gates(
                 torch.exp(torch.clamp((masked_s - max_s) / temp, min=-40.0, max=0.0)),
                 torch.zeros_like(tree_scores),
             )
-            peak = torch.clamp(torch.max(exp_s, dim=-1, keepdim=True).values, min=1e-12)
-            tree_mult = torch.where(max_s > -1e8, exp_s / peak, torch.zeros_like(tree_scores))
+            if mode == "winner_take_most":
+                denom = torch.clamp(torch.sum(exp_s, dim=-1, keepdim=True), min=1e-12)
+                tree_mult = torch.where(max_s > -1e8, exp_s / denom, torch.zeros_like(tree_scores))
+            else:
+                peak = torch.clamp(torch.max(exp_s, dim=-1, keepdim=True).values, min=1e-12)
+                tree_mult = torch.where(max_s > -1e8, exp_s / peak, torch.zeros_like(tree_scores))
         else:
             tree_mult = active_mask
 
@@ -1384,7 +1592,7 @@ def arbitrate_value_forest_gates(
             rem = mx.where(one_hot > 0.5, -1e9, rem)
         active_mask = active_mask * (tree_scores > 0.0).astype(mx.float32)
 
-        if mode == "winner_take_most" and float(active_tree_temp) > 0.0:
+        if mode in ("winner_take_most", "winner_take_most_peak") and float(active_tree_temp) > 0.0:
             temp = max(float(active_tree_temp), 1e-4)
             masked_s = mx.where(active_mask > 0.5, tree_scores, -1e9)
             max_s = mx.max(masked_s, axis=-1, keepdims=True)
@@ -1393,8 +1601,12 @@ def arbitrate_value_forest_gates(
                 mx.exp(mx.clip((masked_s - max_s) / temp, -40.0, 0.0)),
                 0.0,
             )
-            peak = mx.maximum(mx.max(exp_s, axis=-1, keepdims=True), 1e-12)
-            tree_mult = mx.where(max_s > -1e8, exp_s / peak, 0.0)
+            if mode == "winner_take_most":
+                denom = mx.maximum(mx.sum(exp_s, axis=-1, keepdims=True), 1e-12)
+                tree_mult = mx.where(max_s > -1e8, exp_s / denom, 0.0)
+            else:
+                peak = mx.maximum(mx.max(exp_s, axis=-1, keepdims=True), 1e-12)
+                tree_mult = mx.where(max_s > -1e8, exp_s / peak, 0.0)
         else:
             tree_mult = active_mask
 
@@ -1451,7 +1663,7 @@ def arbitrate_value_forest_gates(
         rem = np.where(one_hot > 0.5, -1e9, rem)
     active_mask = active_mask * (tree_scores > 0.0).astype(np.float32)
 
-    if mode == "winner_take_most" and float(active_tree_temp) > 0.0:
+    if mode in ("winner_take_most", "winner_take_most_peak") and float(active_tree_temp) > 0.0:
         temp = max(float(active_tree_temp), 1e-4)
         masked_s = np.where(active_mask > 0.5, tree_scores, -1e9)
         max_s = np.max(masked_s, axis=-1, keepdims=True)
@@ -1460,13 +1672,144 @@ def arbitrate_value_forest_gates(
             np.exp(np.clip((masked_s - max_s) / temp, -40.0, 0.0)),
             0.0,
         ).astype(np.float32)
-        peak = np.maximum(np.max(exp_s, axis=-1, keepdims=True), 1e-12)
-        tree_mult = np.where(max_s > -1e8, exp_s / peak, 0.0).astype(np.float32)
+        if mode == "winner_take_most":
+            denom = np.maximum(np.sum(exp_s, axis=-1, keepdims=True), 1e-12)
+            tree_mult = np.where(max_s > -1e8, exp_s / denom, 0.0).astype(np.float32)
+        else:
+            peak = np.maximum(np.max(exp_s, axis=-1, keepdims=True), 1e-12)
+            tree_mult = np.where(max_s > -1e8, exp_s / peak, 0.0).astype(np.float32)
     else:
         tree_mult = active_mask
 
     cl_mult = tree_mult[..., tbl["tree_of_cluster"]]
     return (eff_mat * cl_mult).astype(orig_dtype, copy=False)
+
+
+# ---------------------------------------------------------------------------
+# Massive-Activation Runtime Norm-Outlier Guard (NumPy / MLX / Torch Parity)
+# ---------------------------------------------------------------------------
+
+
+# [BUG FIX - Qwen2.5-7B-Instruct Massive-Activation Sink at pos=2 (180.3x Norm Spike)]:
+# (1) Problem Fixed: On real `Qwen/Qwen2.5-7B-Instruct` (8-bit MLX), the default
+#     `<|im_start|>system\n` header produces a massive activation spike at `pos=2` (`'\n'`,
+#     L2 norm `14,374.8` vs median token norm `79.74`, `180.3x`). Capture-time
+#     non-sink filtering excluded `pos=2` via `outlier_multiplier=5.0`, whereas runtime
+#     `MultiLayerValueTreeHook.apply_upstream_layer` only masked `pos < 2`, allowing `pos=2`
+#     to hijack `h_mean` during prefill and collapse live gate firing to `0.00`.
+# (2) Resolution Logic: Provide exact `< 1e-5`-parity norm-outlier masks across NumPy,
+#     pure MLX (`mx.sort` — ZERO host sync!), and PyTorch (`torch.sort`): for any prefill
+#     chunk with `seq_len >= 3` and `outlier_multiplier > 0`, compute per-token L2 norms,
+#     exact sequence-axis median (average of the two middle sorted values for even `seq_len`),
+#     mask `tok_norms <= outlier_multiplier * max(med_norm, 1e-6)`, and fall back per batch
+#     row to the unmasked `mask` if all valid tokens in that row would otherwise be zeroed out.
+# (3) Caveats: Keep exact sorted-median math identical across all 3 backends (do NOT use
+#     `torch.median` which picks the lower element for even lengths); pass
+#     `outlier_multiplier=0.0` only to explicitly disable runtime sink masking.
+def _apply_norm_outlier_mask_np(
+    mask_bool: np.ndarray,
+    h_np: np.ndarray,
+    outlier_multiplier: float = 5.0,
+) -> np.ndarray:
+    arr_h = np.asarray(h_np, dtype=np.float32)
+    seq_len = int(arr_h.shape[-2])
+    orig_is_bool = np.asarray(mask_bool).dtype == np.bool_
+    m_f32 = np.asarray(mask_bool, dtype=np.float32)
+    squeezed = False
+    if m_f32.ndim == arr_h.ndim - 1:
+        m_f32 = m_f32[..., None]
+        squeezed = True
+    elif m_f32.ndim == 1 and arr_h.ndim == 3:
+        m_f32 = np.broadcast_to(m_f32[None, :, None], (arr_h.shape[0], seq_len, 1)).copy()
+    if float(outlier_multiplier) <= 0.0 or seq_len < 3:
+        out = m_f32[..., 0] if squeezed else m_f32
+        return (out > 0.5) if orig_is_bool else out.astype(np.float32, copy=False)
+    tok_norms = np.sqrt(np.maximum(np.sum(arr_h * arr_h, axis=-1, keepdims=True), 0.0)).astype(np.float32)
+    sorted_norms = np.sort(tok_norms, axis=-2)
+    mid = seq_len // 2
+    if seq_len % 2 == 1:
+        med_norm = sorted_norms[..., mid : mid + 1, :]
+    else:
+        med_norm = np.float32(0.5) * (
+            sorted_norms[..., mid - 1 : mid, :] + sorted_norms[..., mid : mid + 1, :]
+        )
+    thresh = (
+        np.float32(outlier_multiplier) * np.maximum(med_norm, np.float32(1e-6))
+    ).astype(np.float32)
+    non_outlier = (tok_norms <= thresh).astype(np.float32)
+    m_masked = (m_f32 * non_outlier).astype(np.float32)
+    row_has_valid = np.sum(m_masked, axis=-2, keepdims=True) > 0.0
+    out = np.where(row_has_valid, m_masked, m_f32).astype(np.float32)
+    if squeezed:
+        out = out[..., 0]
+    return (out > 0.5) if orig_is_bool else out
+
+
+def _apply_norm_outlier_mask_mx(
+    mask_f32: Any,
+    h_mx: Any,
+    seq_len: int,
+    outlier_multiplier: float = 5.0,
+) -> Any:
+    if float(outlier_multiplier) <= 0.0 or int(seq_len) < 3:
+        return mask_f32
+    mx = (
+        h_mx._mx_shim
+        if hasattr(h_mx, "_mx_shim")
+        else (mask_f32._mx_shim if hasattr(mask_f32, "_mx_shim") else __import__("mlx.core", fromlist=["*"]))
+    )
+    x_f32 = h_mx.astype(mx.float32)
+    m_mx = mask_f32.astype(mx.float32)
+    squeezed = len(m_mx.shape) == len(x_f32.shape) - 1
+    if squeezed:
+        m_mx = m_mx[..., None]
+    tok_norms = mx.sqrt(mx.maximum(mx.sum(x_f32 * x_f32, axis=-1, keepdims=True), 0.0))
+    sorted_norms = mx.sort(tok_norms, axis=-2)
+    mid = int(seq_len) // 2
+    if int(seq_len) % 2 == 1:
+        med_norm = sorted_norms[..., mid : mid + 1, :]
+    else:
+        med_norm = 0.5 * (
+            sorted_norms[..., mid - 1 : mid, :] + sorted_norms[..., mid : mid + 1, :]
+        )
+    thresh = float(outlier_multiplier) * mx.maximum(med_norm, 1e-6)
+    non_outlier = (tok_norms <= thresh).astype(mx.float32)
+    m_masked = m_mx * non_outlier
+    row_has_valid = mx.sum(m_masked, axis=-2, keepdims=True) > 0.0
+    out = mx.where(row_has_valid, m_masked, m_mx)
+    return out[..., 0] if squeezed else out
+
+
+def _apply_norm_outlier_mask_torch(
+    mask_f32: Any,
+    h_t: Any,
+    seq_len: int,
+    outlier_multiplier: float = 5.0,
+) -> Any:
+    if float(outlier_multiplier) <= 0.0 or int(seq_len) < 3:
+        return mask_f32
+    import torch
+
+    x_f32 = h_t.to(dtype=torch.float32)
+    m_t = mask_f32.to(dtype=torch.float32)
+    squeezed = m_t.ndim == x_f32.ndim - 1
+    if squeezed:
+        m_t = m_t.unsqueeze(-1)
+    tok_norms = torch.sqrt(torch.clamp(torch.sum(x_f32 * x_f32, dim=-1, keepdim=True), min=0.0))
+    sorted_norms, _ = torch.sort(tok_norms, dim=-2)
+    mid = int(seq_len) // 2
+    if int(seq_len) % 2 == 1:
+        med_norm = sorted_norms[..., mid : mid + 1, :]
+    else:
+        med_norm = 0.5 * (
+            sorted_norms[..., mid - 1 : mid, :] + sorted_norms[..., mid : mid + 1, :]
+        )
+    thresh = float(outlier_multiplier) * torch.clamp(med_norm, min=1e-6)
+    non_outlier = (tok_norms <= thresh).to(dtype=torch.float32)
+    m_masked = m_t * non_outlier
+    row_has_valid = torch.sum(m_masked, dim=-2, keepdim=True) > 0.0
+    out = torch.where(row_has_valid, m_masked, m_t)
+    return out.squeeze(-1) if squeezed else out
 
 
 # ---------------------------------------------------------------------------
@@ -1510,6 +1853,7 @@ class MultiLayerValueTreeHook:
         special_token_ids: Optional[Iterable[int]] = None,
         steer_prefill_mask_mode: str = "exclude_spliced",
         alpha_scale: float = 1.0,
+        outlier_multiplier: Optional[float] = None,
     ) -> None:
         if not isinstance(bank, MultiLayerValueTreeBank):
             raise TypeError(f"Expected MultiLayerValueTreeBank, got {type(bank).__name__}.")
@@ -1517,8 +1861,14 @@ class MultiLayerValueTreeHook:
         self.special_token_ids: Set[int] = {int(t) for t in (special_token_ids or ())}
         self.steer_prefill_mask_mode: str = str(steer_prefill_mask_mode or "exclude_spliced").strip()
         self.alpha_scale: float = float(alpha_scale)
+        raw_om = bank.outlier_multiplier if outlier_multiplier is None else outlier_multiplier
+        self.outlier_multiplier: float = float(raw_om)
+        if not math.isfinite(self.outlier_multiplier) or self.outlier_multiplier < 0.0:
+            raise ValueError(
+                f"outlier_multiplier must be finite and >= 0.0, got {self.outlier_multiplier!r}."
+            )
 
-        # Pack probe bank prototypes per probe layer: [P_total, d_proj]
+        # Pack probe bank prototypes per probe layer: [P_total, D] (full_d) or [P_total, d_proj] (subspace)
         self._probe_protos_by_layer: Dict[int, np.ndarray] = {}
         for l in bank.probe_layers:
             parts = [c.prototypes_by_layer[l] for c in bank.clusters]
@@ -1536,11 +1886,17 @@ class MultiLayerValueTreeHook:
 
         # Chunk-invariant probe accumulators per probe layer
         self._probe_acc_sum_by_layer: Dict[int, Optional[np.ndarray]] = {}
-        self._probe_acc_w_by_layer: Dict[int, float] = {}
+        self._probe_acc_w_by_layer: Dict[int, Optional[np.ndarray]] = {}
         self._probe_lme_max_by_layer: Dict[int, Optional[np.ndarray]] = {}
         self._probe_lme_exp_by_layer: Dict[int, Optional[np.ndarray]] = {}
         self._latched_prompt_mean_by_layer: Dict[int, np.ndarray] = {}
         self._latched_tap_a_by_layer: Dict[int, np.ndarray] = {}
+
+        # Multi-probe-layer chunk & latched proto-score fusion state
+        self._pending_chunk_key: Optional[Tuple[int, int]] = None
+        self._pending_proto_scores_by_layer: Dict[int, np.ndarray] = {}
+        self._pending_has_probe_by_layer: Dict[int, np.ndarray] = {}
+        self._latched_proto_scores_by_layer: Dict[int, np.ndarray] = {}
 
         # Per-chunk & latched gates: [B, M, C] and [B, 1, C]
         self._current_eff_gates: Optional[np.ndarray] = None
@@ -1560,11 +1916,15 @@ class MultiLayerValueTreeHook:
         self._decode_seen_by_layer = {l: 0 for l in self.bank.probe_layers}
         self._decode_step = 0
         self._probe_acc_sum_by_layer = {l: None for l in self.bank.probe_layers}
-        self._probe_acc_w_by_layer = {l: 0.0 for l in self.bank.probe_layers}
+        self._probe_acc_w_by_layer = {l: None for l in self.bank.probe_layers}
         self._probe_lme_max_by_layer = {l: None for l in self.bank.probe_layers}
         self._probe_lme_exp_by_layer = {l: None for l in self.bank.probe_layers}
         self._latched_prompt_mean_by_layer = {}
         self._latched_tap_a_by_layer = {}
+        self._pending_chunk_key = None
+        self._pending_proto_scores_by_layer = {}
+        self._pending_has_probe_by_layer = {}
+        self._latched_proto_scores_by_layer = {}
         self._current_eff_gates = None
         self._latched_raw_gates = None
         self._latched_eff_gates = None
@@ -1584,11 +1944,11 @@ class MultiLayerValueTreeHook:
 
     def set_turn_probe_isolation(
         self,
-        isolation: Optional[TurnProbeIsolationSpec],
+        isolation: Optional[Union[TurnProbeIsolationSpec, Mapping[str, Any]]],
         steer_prefill_mask_mode: str = "exclude_spliced",
     ) -> None:
-        """Configure turn probe isolation and reset per-turn probe/steer counters."""
-        self._isolation = isolation
+        """Configure turn probe isolation (accepting spec, dict, or None) and reset counters."""
+        self._isolation = _coerce_isolation_spec(isolation)
         self.steer_prefill_mask_mode = str(steer_prefill_mask_mode or "exclude_spliced").strip()
         self.reset_context()
 
@@ -1612,29 +1972,76 @@ class MultiLayerValueTreeHook:
         w = 0.5 * (1.0 + math.cos(math.pi * off / float(self.bank.early_decay_tokens)))
         return float(self.bank.steady_scale + w * (self.bank.early_boost_scale - self.bank.steady_scale))
 
+    def _step_max_delta_ratio(self, layer: int, step: int) -> float:
+        """
+        Return per-step combined L2 delta ratio ceiling for `layer`:
+          - When `bank.early_max_delta_ratio` is set and `> base_cap`:
+            holds `early_max_delta_ratio` for `step <= early_window_tokens`,
+            cosine-decays to `base_cap = bank.max_delta_ratio_by_layer[layer]`
+            over `early_decay_tokens`, and returns `base_cap` thereafter.
+        """
+        base_cap = float(self.bank.max_delta_ratio_by_layer[int(layer)])
+        early_cap = self.bank.early_max_delta_ratio
+        if early_cap is None or float(early_cap) <= base_cap or self.bank.early_window_tokens <= 0:
+            return base_cap
+        e_cap = float(early_cap)
+        s = max(0, int(step))
+        if s <= self.bank.early_window_tokens:
+            return e_cap
+        if self.bank.early_decay_tokens <= 0:
+            return base_cap
+        off = s - self.bank.early_window_tokens
+        if off >= self.bank.early_decay_tokens:
+            return base_cap
+        w = 0.5 * (1.0 + math.cos(math.pi * off / float(self.bank.early_decay_tokens)))
+        return float(base_cap + w * (e_cap - base_cap))
+
+    # [BUG FIX - #043 Full-D Probe Normalization vs Low-Rank Subspace Re-Normalization]:
+    # (1) Problem Fixed: Projecting `x = vec - bg` into a low-rank `d_proj=32` subspace `U`
+    #     and re-normalizing `z / ||z||` discarded orthogonal norm energy, inflating off-domain
+    #     prototype cosine scores (`max_off` up to `0.89`) and collapsing deadzone headroom.
+    # (2) Resolution Logic: When `bank.is_full_d_probe_layer(layer)` is True (`probe_space ==
+    #     "full_d"` or `"auto"` with empty `(0,0)` / full `(D,D)` `U_bank`), center `x = vec - bg`,
+    #     project out `shell` if present, L2-normalize in FULL `D`-dim space, and dot directly
+    #     with unit-norm full-D prototypes `[P_total, D]`. Legacy `subspace` banks (`d_proj < D`)
+    #     retain the exact `z = x @ U` path for 100% backward compatibility.
+    # (3) Caveats: Full-D banks pair naturally with `gate_activation="tanh"` (auto-resolved when
+    #     `gate_activation="auto"`), while legacy subspace banks keep linear clip.
     def _score_projected_probe(self, layer: int, vec: np.ndarray) -> np.ndarray:
-        """Project `vec [..., D]` into `layer` probe space and compute prototype cosine scores `[..., P_total]`."""
+        """Compute prototype cosine scores `[..., P_total]` in full-D or legacy subspace probe space."""
         bg = self.bank.bg_mean_probe_by_layer[layer]
         shell = self.bank.shell_basis_probe_by_layer[layer]
-        U = self.bank.U_bank_probe_by_layer[layer]
         x = vec - bg
         if shell.shape[1] > 0:
             x = x - (x @ shell) @ shell.T
+        protos = self._probe_protos_by_layer[layer]  # [P_total, D] or [P_total, d_proj]
+        p_norm = np.sqrt(np.maximum(np.sum(protos * protos, axis=-1, keepdims=True), 0.0)) + 1e-8
+        p_unit = protos / p_norm
+        if self.bank.is_full_d_probe_layer(layer):
+            x_norm = np.sqrt(np.maximum(np.sum(x * x, axis=-1, keepdims=True), 0.0)) + 1e-8
+            x_unit = x / x_norm
+            return (x_unit @ p_unit.T).astype(np.float32)
+        U = self.bank.U_bank_probe_by_layer[layer]
         z = x @ U  # [..., d_proj]
         z_norm = np.sqrt(np.maximum(np.sum(z * z, axis=-1, keepdims=True), 0.0)) + 1e-8
         z_unit = z / z_norm
-        protos = self._probe_protos_by_layer[layer]  # [P_total, d_proj]
-        p_norm = np.sqrt(np.maximum(np.sum(protos * protos, axis=-1, keepdims=True), 0.0)) + 1e-8
-        p_unit = protos / p_norm
         return (z_unit @ p_unit.T).astype(np.float32)
 
     def _proto_scores_to_cluster_gates(self, proto_scores: np.ndarray) -> np.ndarray:
-        """Apply hard deadzone & max-pool prototypes into `[..., C]` raw cluster gates."""
-        raw_p = np.clip(
-            (proto_scores - self.bank.deadzones_bank_src) / self.bank.scales_bank_src,
-            0.0,
-            1.0,
-        ).astype(np.float32)
+        """Apply hard deadzone (`tanh` for full_d/tanh, linear clip for legacy subspace) & max-pool into `[..., C]`."""
+        excess = np.maximum(proto_scores - self.bank.deadzones_bank_src, 0.0)
+        if self.bank.resolved_gate_activation() == "tanh":
+            raw_p = np.where(
+                proto_scores > self.bank.deadzones_bank_src,
+                np.tanh(excess / self.bank.scales_bank_src),
+                0.0,
+            ).astype(np.float32)
+        else:
+            raw_p = np.clip(
+                (proto_scores - self.bank.deadzones_bank_src) / self.bank.scales_bank_src,
+                0.0,
+                1.0,
+            ).astype(np.float32)
         C = self.bank.num_clusters
         out_shape = raw_p.shape[:-1] + (C,)
         cl_gates = np.zeros(out_shape, dtype=np.float32)
@@ -1649,21 +2056,26 @@ class MultiLayerValueTreeHook:
         ta = self.bank.tap_a_spec
         if ta is None or layer not in ta.probe_layers:
             return None
+        use_tanh = self.bank.resolved_gate_activation() == "tanh"
         d_dir = ta.secular_drift_dir_by_layer[layer]
         h_n = h_tap / (np.sqrt(np.maximum(np.sum(h_tap * h_tap, axis=-1, keepdims=True), 0.0)) + 1e-8)
         drift_s = np.sum(h_n * d_dir, axis=-1, keepdims=True)
         dz_d = ta.drift_deadzone_by_layer.get(layer, 0.0)
-        sc_d = ta.drift_scale_by_layer.get(layer, 1.0)
-        g_drift = np.clip((drift_s - dz_d) / max(sc_d, 1e-6), 0.0, 1.0)
+        sc_d = max(ta.drift_scale_by_layer.get(layer, 1.0), 1e-6)
+        if use_tanh:
+            g_drift = np.where(drift_s > dz_d, np.tanh(np.maximum(drift_s - dz_d, 0.0) / sc_d), 0.0)
+        else:
+            g_drift = np.clip((drift_s - dz_d) / sc_d, 0.0, 1.0)
 
         protos = ta.cluster_protos_by_layer[layer]
         p_n = protos / (np.sqrt(np.maximum(np.sum(protos * protos, axis=-1, keepdims=True), 0.0)) + 1e-8)
         p_s = h_n @ p_n.T
-        g_proto = np.clip(
-            (p_s - ta.cluster_deadzones_by_layer[layer]) / ta.cluster_scales_by_layer[layer],
-            0.0,
-            1.0,
-        )
+        dz_c = ta.cluster_deadzones_by_layer[layer]
+        sc_c = np.maximum(ta.cluster_scales_by_layer[layer], 1e-6)
+        if use_tanh:
+            g_proto = np.where(p_s > dz_c, np.tanh(np.maximum(p_s - dz_c, 0.0) / sc_c), 0.0)
+        else:
+            g_proto = np.clip((p_s - dz_c) / sc_c, 0.0, 1.0)
         return np.clip(ta.drift_weight * g_drift + ta.proto_weight * g_proto, 0.0, 1.0).astype(np.float32)
 
     def apply_upstream_layer(
@@ -1728,64 +2140,84 @@ class MultiLayerValueTreeHook:
                 ).copy()
             return h_src
 
-        # Determine probe span [u0, u1)
+        # Determine probe span [u0, u1) & Tap A position (`im_end` vs `pre_splice`)
         if iso is not None:
             u0, u1 = iso.user_probe_span
             s0, _s1 = iso.splice_span
-            tap_a_pos = max(0, s0 - 1) if s0 > 0 else max(0, u1 - 1)
+            ta_mode = self.bank.tap_a_spec.tap_a_mode if self.bank.tap_a_spec is not None else "pre_splice"
+            if ta_mode == "im_end":
+                tap_a_pos = int(u1) if int(u1) < int(s0) else max(0, int(s0) - 1)
+            else:
+                tap_a_pos = max(0, int(s0) - 1) if int(s0) > 0 else max(0, int(u1) - 1)
         else:
             u0 = min(self.bank.skip_prefix_positions, chunk_start + M)
             u1 = chunk_start + M
             tap_a_pos = max(0, chunk_start + M - 1)
 
+        pos_arr = np.arange(chunk_start, chunk_start + M, dtype=np.int64)
+        span_mask_1d = (pos_arr >= u0) & (pos_arr < u1)
+        span_mask = np.broadcast_to(span_mask_1d[None, :, None], (B, M, 1)).astype(np.float32).copy()
+        if self.outlier_multiplier > 0.0 and M >= 3:
+            span_mask = _apply_norm_outlier_mask_np(span_mask, h_b, self.outlier_multiplier)
+
         agg = self.bank.probe_aggregation
         P_tot = int(self.bank.deadzones_bank_src.shape[0])
         sum_acc = self._probe_acc_sum_by_layer.get(l_int)
-        w_acc = self._probe_acc_w_by_layer.get(l_int, 0.0)
+        w_acc = self._probe_acc_w_by_layer.get(l_int)
         lme_max = self._probe_lme_max_by_layer.get(l_int)
         lme_exp = self._probe_lme_exp_by_layer.get(l_int)
 
-        if sum_acc is None:
+        if sum_acc is None or sum_acc.shape != (B, D):
             sum_acc = np.zeros((B, D), dtype=np.float64)
-        if lme_max is None and agg == "score_lme":
+        if w_acc is None or w_acc.shape != (B, 1):
+            w_acc = np.zeros((B, 1), dtype=np.float64)
+        if agg == "score_lme" and (lme_max is None or lme_max.shape != (B, P_tot)):
             lme_max = np.full((B, P_tot), -1e9, dtype=np.float64)
             lme_exp = np.zeros((B, P_tot), dtype=np.float64)
 
         chunk_proto_scores = np.full((B, M, P_tot), -1e9, dtype=np.float32)
-        chunk_has_probe = np.zeros((M,), dtype=bool)
+        chunk_has_probe = np.zeros((B, M), dtype=bool)
         span_len = max(1, u1 - u0)
 
         for m_i in range(M):
             g_pos = chunk_start + m_i
-            if u0 <= g_pos < u1:
+            m_valid = span_mask[:, m_i, 0:1].astype(np.float64)  # [B, 1]
+            if float(np.max(m_valid)) > 0.5:
                 if agg == "uniform_mean":
-                    w = 1.0
-                    sum_acc = sum_acc + h_b[:, m_i, :].astype(np.float64)
-                    w_acc += w
+                    sum_acc = sum_acc + m_valid * h_b[:, m_i, :].astype(np.float64)
+                    w_acc = w_acc + m_valid
                 elif agg == "recency_ramp":
-                    w = 1.0 + float(g_pos - u0) / float(max(span_len - 1, 1))
+                    ramp_w = 1.0 + float(g_pos - u0) / float(max(span_len - 1, 1))
+                    w = m_valid * ramp_w
                     sum_acc = sum_acc + w * h_b[:, m_i, :].astype(np.float64)
-                    w_acc += w
+                    w_acc = w_acc + w
                 else:  # score_lme
                     tok_s = self._score_projected_probe(l_int, h_b[:, m_i, :]).astype(np.float64)
                     beta_lme = 6.0
                     scaled = beta_lme * tok_s
                     assert lme_max is not None and lme_exp is not None
-                    new_max = np.maximum(lme_max, scaled)
-                    lme_exp = lme_exp * np.exp(lme_max - new_max) + np.exp(scaled - new_max)
+                    active_row = m_valid > 0.5
+                    new_max = np.where(active_row, np.maximum(lme_max, scaled), lme_max)
+                    lme_exp = np.where(
+                        active_row,
+                        lme_exp * np.exp(lme_max - new_max) + np.exp(scaled - new_max),
+                        lme_exp,
+                    )
                     lme_max = new_max
-                    w_acc += 1.0
+                    w_acc = w_acc + m_valid
 
-            if w_acc > 0.0:
-                chunk_has_probe[m_i] = True
+            has_p = w_acc[:, 0] > 0.0  # [B]
+            if np.any(has_p):
+                chunk_has_probe[:, m_i] = has_p
                 if agg == "score_lme":
                     assert lme_max is not None and lme_exp is not None
                     beta_lme = 6.0
-                    lme_val = (lme_max + np.log(np.maximum(lme_exp / w_acc, 1e-12))) / beta_lme
-                    chunk_proto_scores[:, m_i, :] = lme_val.astype(np.float32)
+                    safe_w = np.maximum(w_acc[has_p], 1.0)
+                    lme_val = (lme_max[has_p] + np.log(np.maximum(lme_exp[has_p] / safe_w, 1e-12))) / beta_lme
+                    chunk_proto_scores[has_p, m_i, :] = lme_val.astype(np.float32)
                 else:
-                    cur_mean = (sum_acc / w_acc).astype(np.float32)
-                    chunk_proto_scores[:, m_i, :] = self._score_projected_probe(l_int, cur_mean)
+                    cur_mean = (sum_acc[has_p] / w_acc[has_p]).astype(np.float32)
+                    chunk_proto_scores[has_p, m_i, :] = self._score_projected_probe(l_int, cur_mean)
 
             # Latch Tap A vector when crossing tap_a_pos
             if self.bank.tap_a_spec is not None and g_pos == tap_a_pos:
@@ -1795,47 +2227,93 @@ class MultiLayerValueTreeHook:
         self._probe_acc_w_by_layer[l_int] = w_acc
         self._probe_lme_max_by_layer[l_int] = lme_max
         self._probe_lme_exp_by_layer[l_int] = lme_exp
-        if w_acc > 0.0 and agg != "score_lme":
-            self._latched_prompt_mean_by_layer[l_int] = (sum_acc / w_acc).astype(np.float32)
+        if np.any(w_acc > 0.0) and agg != "score_lme":
+            safe_w_all = np.where(w_acc > 0.0, w_acc, 1.0)
+            self._latched_prompt_mean_by_layer[l_int] = (sum_acc / safe_w_all).astype(np.float32)
 
-        raw_cl = self._proto_scores_to_cluster_gates(chunk_proto_scores)
-        raw_cl = raw_cl * chunk_has_probe[None, :, None].astype(np.float32)
+        # Multi-probe-layer fusion: accumulate proto scores for the current `(chunk_start, M)`
+        # across all seen probe layers (`1/len(seen_layers)` mean fusion, never overwriting earlier layers).
+        chunk_key = (chunk_start, M)
+        if self._pending_chunk_key != chunk_key:
+            self._pending_chunk_key = chunk_key
+            self._pending_proto_scores_by_layer = {}
+            self._pending_has_probe_by_layer = {}
+        self._pending_proto_scores_by_layer[l_int] = chunk_proto_scores
+        self._pending_has_probe_by_layer[l_int] = chunk_has_probe
 
-        # Blend Tap A bonus for positions >= tap_a_pos when available
-        if self.bank.tap_a_spec is not None and l_int in self._latched_tap_a_by_layer:
-            tap_bonus = self._compute_tap_a_bonus(l_int, self._latched_tap_a_by_layer[l_int])
-            if tap_bonus is not None:
-                pos_arr = np.arange(chunk_start, chunk_start + M, dtype=np.int64)
+        seen_layers = sorted(self._pending_proto_scores_by_layer.keys())
+        score_sum = np.zeros_like(chunk_proto_scores, dtype=np.float32)
+        valid_cnt = np.zeros((B, M, 1), dtype=np.float32)
+        for pl in seen_layers:
+            pl_s = self._pending_proto_scores_by_layer[pl]
+            pl_m = self._pending_has_probe_by_layer[pl][..., None].astype(np.float32)
+            score_sum = score_sum + np.where(pl_m > 0.5, pl_s, 0.0)
+            valid_cnt = valid_cnt + pl_m
+        fused_has_probe = valid_cnt > 0.5
+        fused_proto_scores = np.where(
+            fused_has_probe,
+            score_sum / np.maximum(valid_cnt, 1.0),
+            -1e9,
+        ).astype(np.float32)
+
+        raw_cl = self._proto_scores_to_cluster_gates(fused_proto_scores)
+        raw_cl = raw_cl * fused_has_probe.astype(np.float32)
+
+        # Blend Tap A bonus across all latched Tap A probe layers for positions >= tap_a_pos
+        tap_bonus_fused: Optional[np.ndarray] = None
+        if self.bank.tap_a_spec is not None and self._latched_tap_a_by_layer:
+            ta_bonuses: List[np.ndarray] = []
+            for ta_l in sorted(self._latched_tap_a_by_layer.keys()):
+                tb = self._compute_tap_a_bonus(ta_l, self._latched_tap_a_by_layer[ta_l])
+                if tb is not None:
+                    ta_bonuses.append(tb)
+            if ta_bonuses:
+                tap_bonus_fused = (np.sum(ta_bonuses, axis=0) / float(len(ta_bonuses))).astype(np.float32)
                 ta_mask = (pos_arr >= tap_a_pos).astype(np.float32)[None, :, None]
-                raw_cl = np.maximum(raw_cl, tap_bonus[:, None, :] * ta_mask)
+                raw_cl = np.maximum(raw_cl, tap_bonus_fused[:, None, :] * ta_mask)
 
-        # Multi-probe-layer aggregation: combine across already-evaluated probe layers
         eff_cl = self._arbitrate_gates(raw_cl)
         self._current_eff_gates = eff_cl
 
-        # Latch prompt-level gates once probe span has contributed
-        if np.any(chunk_has_probe):
-            last_raw = raw_cl[:, -1:, :].copy()
-            last_eff = eff_cl[:, -1:, :].copy()
-            if self._latched_raw_gates is None:
-                self._latched_raw_gates = last_raw
-                self._latched_eff_gates = last_eff
-            else:
-                self._latched_raw_gates = np.maximum(self._latched_raw_gates, last_raw)
-                self._latched_eff_gates = self._arbitrate_gates(self._latched_raw_gates)
+        # Latch prompt-level proto scores per probe layer and fuse across seen layers
+        if np.any(chunk_has_probe[:, -1]):
+            self._latched_proto_scores_by_layer[l_int] = chunk_proto_scores[:, -1:, :].copy()
+        elif np.any(chunk_has_probe):
+            # Take last valid position per batch row if probe span ended mid-chunk
+            last_valid = np.full((B, 1, P_tot), -1e9, dtype=np.float32)
+            for b_i in range(B):
+                v_idxs = np.flatnonzero(chunk_has_probe[b_i])
+                if v_idxs.size > 0:
+                    last_valid[b_i, 0, :] = chunk_proto_scores[b_i, int(v_idxs[-1]), :]
+            self._latched_proto_scores_by_layer[l_int] = last_valid
+
+        if self._latched_proto_scores_by_layer:
+            l_keys = sorted(self._latched_proto_scores_by_layer.keys())
+            l_sum = np.zeros((B, 1, P_tot), dtype=np.float32)
+            l_cnt = np.zeros((B, 1, 1), dtype=np.float32)
+            for pl in l_keys:
+                ls = self._latched_proto_scores_by_layer[pl]
+                lm = (ls[..., :1] > -1e8).astype(np.float32)
+                l_sum = l_sum + np.where(lm > 0.5, ls, 0.0)
+                l_cnt = l_cnt + lm
+            l_has = l_cnt > 0.5
+            fused_last_scores = np.where(l_has, l_sum / np.maximum(l_cnt, 1.0), -1e9).astype(np.float32)
+            latched_raw = self._proto_scores_to_cluster_gates(fused_last_scores) * l_has.astype(np.float32)
+            if tap_bonus_fused is not None:
+                latched_raw = np.maximum(latched_raw, tap_bonus_fused[:, None, :])
+            self._latched_raw_gates = latched_raw
+            self._latched_eff_gates = self._arbitrate_gates(latched_raw)
             self._latched_per_cl_max = np.max(self._latched_eff_gates, axis=(0, 1))
 
-        # Latch Token-0 (N-1) gate strictly from g_eff[..., -1:, :] at global position N-1
+        # Latch Token-0 (N-1) gate strictly from fused eff_cl at global position N-1
         if iso is not None:
             target_last = iso.expected_prefill_tokens - 1
             if chunk_start <= target_last < chunk_start + M:
                 local_idx = target_last - chunk_start
-                val = float(np.max(eff_cl[:, local_idx : local_idx + 1, :]))
-                self._latched_last_token_max = max(self._latched_last_token_max, val)
+                self._latched_last_token_max = float(np.max(eff_cl[:, local_idx : local_idx + 1, :]))
         else:
             if M > 0:
-                val = float(np.max(eff_cl[:, -1:, :]))
-                self._latched_last_token_max = max(self._latched_last_token_max, val)
+                self._latched_last_token_max = float(np.max(eff_cl[:, -1:, :]))
 
         self._audit["max_eff_gate"] = max(float(self._audit["max_eff_gate"]), float(np.max(eff_cl)))
         return h_src
@@ -2013,8 +2491,9 @@ class MultiLayerValueTreeHook:
             l_aud["short_circuits"] += 1
             return h_dst
 
-        alpha_layer = float(self.bank.alpha_res_by_layer[l_int]) * self.alpha_scale * self._early_schedule_scale(self._decode_step)
-        step_cap = float(self.bank.max_delta_ratio_by_layer[l_int])
+        eff_step = 0 if is_prefill_chunk else self._decode_step
+        alpha_layer = float(self.bank.alpha_res_by_layer[l_int]) * self.alpha_scale * self._early_schedule_scale(eff_step)
+        step_cap = self._step_max_delta_ratio(l_int, eff_step)
 
         if is_torch:
             import torch
@@ -2171,12 +2650,13 @@ class ValueForestHook(MultiLayerValueTreeHook):
         bank: MultiLayerValueTreeBank,
         *,
         lead_anti_spec: Optional[LeadAntiCapitulationSpec] = None,
-        max_active_trees: int = 2,
+        max_active_trees: Optional[int] = None,
         cascade_floor: float = 0.25,
         override_fire_threshold: float = 0.25,
         override_beta: float = 1.0,
         active_tree_temp: float = 0.14,
-        cross_tree_mode: str = "winner_take_most",
+        cross_tree_mode: Optional[str] = None,
+        outlier_multiplier: Optional[float] = None,
         special_token_ids: Optional[Iterable[int]] = None,
         steer_prefill_mask_mode: str = "exclude_spliced",
         alpha_scale: float = 1.0,
@@ -2184,12 +2664,20 @@ class ValueForestHook(MultiLayerValueTreeHook):
         self.lead_anti_spec: Optional[LeadAntiCapitulationSpec] = (
             lead_anti_spec if lead_anti_spec is not None else bank.lead_anti_spec
         )
-        self.max_active_trees = int(max_active_trees)
+        eff_max_trees = bank.max_active_trees if max_active_trees is None else int(max_active_trees)
+        if eff_max_trees < 1:
+            raise ValueError(f"max_active_trees must be >= 1, got {eff_max_trees!r}.")
+        self.max_active_trees = int(eff_max_trees)
         self.cascade_floor = float(cascade_floor)
         self.override_fire_threshold = float(override_fire_threshold)
         self.override_beta = float(override_beta)
         self.active_tree_temp = float(active_tree_temp)
-        self.cross_tree_mode = str(cross_tree_mode)
+        eff_ctm = str(bank.cross_tree_mode if cross_tree_mode is None else cross_tree_mode).strip().lower()
+        if eff_ctm not in LEGAL_CROSS_TREE_MODES:
+            raise ValueError(
+                f"Unsupported cross_tree_mode '{eff_ctm}'. Expected one of {LEGAL_CROSS_TREE_MODES}."
+            )
+        self.cross_tree_mode = eff_ctm
         self._forest_tables = (
             _precompute_forest_tables(bank.forest_topology, bank.num_clusters)
             if bank.forest_topology is not None
@@ -2201,6 +2689,7 @@ class ValueForestHook(MultiLayerValueTreeHook):
             special_token_ids=special_token_ids,
             steer_prefill_mask_mode=steer_prefill_mask_mode,
             alpha_scale=alpha_scale,
+            outlier_multiplier=outlier_multiplier,
         )
 
     def reset_context(self) -> None:
@@ -2380,7 +2869,9 @@ __all__ = [
     "CARTRIDGE_MULTILAYER_VALUE_TREE_FORMAT_ID",
     "LEGAL_CARRIER_MODES",
     "LEGAL_CROSS_TREE_MODES",
+    "LEGAL_GATE_ACTIVATIONS",
     "LEGAL_PROBE_AGGREGATIONS",
+    "LEGAL_PROBE_SPACES",
     "AfterglowImpulseSpec",
     "LeadAntiCapitulationSpec",
     "MultiLayerValueTreeBank",
@@ -2391,6 +2882,10 @@ __all__ = [
     "ValueForestHook",
     "ValueForestNodeSpec",
     "ValueForestTopology",
+    "_apply_norm_outlier_mask_mx",
+    "_apply_norm_outlier_mask_np",
+    "_apply_norm_outlier_mask_torch",
+    "_coerce_isolation_spec",
     "arbitrate_value_forest_gates",
     "export_cartridge_v2_6_attitude_coexistence_spec",
     "validate_attitude_v2_6_contract",

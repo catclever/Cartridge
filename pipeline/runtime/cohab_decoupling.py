@@ -67,9 +67,28 @@ def extract_slot3_layer_basis(
     cols: List[np.ndarray] = []
 
     if l_int in vt_bank.probe_layers:
-        u_probe = vt_bank.U_bank_probe_by_layer.get(l_int)
-        if u_probe is not None and u_probe.size > 0:
-            cols.append(np.asarray(u_probe, dtype=np.float64))
+        # [BUG FIX - Full-D Slot 3 Prototype Basis Extraction in Mode-A Orthogonalization]:
+        # (1) Problem Fixed: In `probe_space="full_d"`, `U_bank_probe_by_layer[l]` is either
+        #     empty `(0, 0)` (missing the full-D cluster prototypes) or `(D, D)` (which would
+        #     span all of R^D and collapse Slot 2 `u_stance` to zero).
+        # (2) Resolution Logic: When `vt_bank.is_full_d_probe_layer(l_int)` is True, collect
+        #     each cluster's full-D prototypes `[P_c, D].T` instead of `U_bank`; otherwise use
+        #     the low-rank `U_bank_probe_by_layer[l_int]` basis for legacy subspace banks.
+        # (3) Caveats: Only include prototypes whose trailing dimension matches `d_model`.
+        is_full_d = (
+            bool(vt_bank.is_full_d_probe_layer(l_int))
+            if hasattr(vt_bank, "is_full_d_probe_layer")
+            else False
+        )
+        if is_full_d:
+            for c in vt_bank.clusters:
+                protos = c.prototypes_by_layer.get(l_int)
+                if protos is not None and protos.size > 0 and protos.shape[-1] == d:
+                    cols.append(np.asarray(protos, dtype=np.float64).T)
+        else:
+            u_probe = vt_bank.U_bank_probe_by_layer.get(l_int)
+            if u_probe is not None and u_probe.size > 0 and u_probe.shape[0] == d:
+                cols.append(np.asarray(u_probe, dtype=np.float64))
         shell = vt_bank.shell_basis_probe_by_layer.get(l_int)
         if shell is not None and shell.size > 0 and shell.shape[1] > 0:
             cols.append(np.asarray(shell, dtype=np.float64))

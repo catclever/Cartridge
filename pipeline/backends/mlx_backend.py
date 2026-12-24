@@ -30,8 +30,11 @@ import numpy as np
 from pipeline.libs.hf_resolver import resolve_model_path, validate_v2_1_precision
 from pipeline.runtime.backend_abc import (
     CartridgeBackend,
+    _merge_config_dicts,
+    extract_model_config_dict,
     get_embed_tokens,
     get_transformer_layers,
+    list_all_layer_types,
 )
 from pipeline.runtime.bundle_io import (
     CartridgeRuntimeConfig,
@@ -380,6 +383,8 @@ class MLXBackend(CartridgeBackend):
         self._hooked_model: Optional[Any] = None
         self._loaded_precision: str = precision
         self._loaded_model_path: str = ""
+        self._loaded_model_config: Optional[Dict[str, Any]] = None
+        self._loaded_model_ref_id: Optional[int] = None
         self._active_state: Optional[_MLXHookState] = None
         self._last_bridge_telemetry: Dict[str, Dict[str, Any]] = {}
         self._last_gearbox_telemetry: Dict[str, Any] = default_gearbox_telemetry(False)
@@ -391,6 +396,28 @@ class MLXBackend(CartridgeBackend):
         self._last_slot2_telemetry: Dict[str, Any] = {"enabled": False}
         self._last_slot3_telemetry: Dict[str, Any] = {"enabled": False}
         self._last_cohab_telemetry: Dict[str, Any] = _snapshot_cohab_telemetry(None)
+
+    def get_model_config(self, model: Any) -> Optional[Dict[str, Any]]:
+        """
+        Extract normalized model config on MLX from `model.args` / `model.config` / `config.json`,
+        merging cached `config.json` from `load_model_and_tokenizer` when inspecting the loaded model.
+        """
+        in_mem_cfg = extract_model_config_dict(model)
+        if self._loaded_model_config is not None and (
+            model is None or id(model) == self._loaded_model_ref_id
+        ):
+            return _merge_config_dicts(self._loaded_model_config, in_mem_cfg)
+        return in_mem_cfg
+
+    def list_all_layer_types(
+        self,
+        model: Any,
+        model_config: Optional[Mapping[str, Any]] = None,
+        backbone_key: str = "",
+    ) -> Dict[int, str]:
+        """Inspect transformer layer attention types across MLX blocks, `model.args`, and `config.json`."""
+        eff_cfg = _merge_config_dicts(self.get_model_config(model), model_config)
+        return list_all_layer_types(model, model_config=eff_cfg, backbone_key=backbone_key)
 
     def reset_turn(
         self,
@@ -906,6 +933,8 @@ class MLXBackend(CartridgeBackend):
 
         self._loaded_precision = eff_precision
         self._loaded_model_path = resolved_path
+        self._loaded_model_config = copy.deepcopy(model_cfg) if model_cfg else None
+        self._loaded_model_ref_id = id(model)
 
         try:
             tokenizer = AutoTokenizer.from_pretrained(

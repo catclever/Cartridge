@@ -1618,8 +1618,30 @@ def build_attitude_manifest_section(
         spec["config_path"] = c_rel
         spec["enabled"] = bool(attitude_enabled)
         spec["default_coeff"] = float(default_coeff)
+        bank_meta = (
+            slot3_attitude_bank.metadata
+            if isinstance(slot3_attitude_bank.metadata, Mapping)
+            else {}
+        )
+        if bank_meta.get("shell_mode"):
+            spec["shell_mode"] = str(bank_meta["shell_mode"]).strip().lower()
+        else:
+            has_shell = any(
+                int(arr.shape[1]) > 0
+                for arr in slot3_attitude_bank.shell_basis_probe_by_layer.values()
+                if arr is not None and arr.ndim == 2
+            )
+            spec["shell_mode"] = "c1_c2a" if has_shell else "c2a"
+        if bank_meta.get("auto_layer_discovery") is not None:
+            spec["auto_layer_discovery"] = copy.deepcopy(bank_meta["auto_layer_discovery"])
         if lead_rel is not None:
             spec["lead_anti_weights_path"] = lead_rel
+            lead_stem = (
+                lead_rel[: -len(".safetensors")]
+                if lead_rel.lower().endswith(".safetensors")
+                else lead_rel
+            )
+            spec["lead_anti_config_path"] = f"{lead_stem}_config.json"
         if attitude_pack is not None:
             base_rel = attitude_file or "attitude"
             if base_rel.endswith(".jsonl"):
@@ -2194,6 +2216,7 @@ def write_cartridge_bundle_files(
             slot3_lead_anti_rel = "attitude/value_forest_lead_anti.safetensors"
             eff_lead.save_safetensors(os.path.join(output_dir, slot3_lead_anti_rel))
             att_summary["lead_anti_weights_path"] = slot3_lead_anti_rel
+            att_summary["lead_anti_config_path"] = "attitude/value_forest_lead_anti_config.json"
 
     if att_summary:
         saved_summary["attitude"] = att_summary

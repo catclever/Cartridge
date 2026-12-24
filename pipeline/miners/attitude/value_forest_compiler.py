@@ -6,13 +6,22 @@ Slot 3 (`Attitude`) Zero-SAE ValueForest (`#049`) + Lead-Window Anti-Capitulatio
 Pure-NumPy `float64` Stage-A & Stage-B compiler consuming `BookSoulLedger` or
 `AttitudeSceneReplyPack` (`LittlePrince_attitude_v2`), enforcing:
   1. Zero-SAE `carrier_mode="residual_low_rank"` & 4-bit precision ban.
-  2. Otsu divergence sieve iron law: `sieved_neutral` ONLY estimates `format_axis_dst`
-     (when coherence >= 0.35) and NEVER enters hard `max_off` deadzone calibration!
-  3. v2 `neutral_anchor` ID compatibility (`r1_neu_*`, `*_neu_*`, or `polarity == 'neutral_anchor'`)
-     and flat-dict `{pair_id: base_reply}` + legacy list-cache `blind_base_replies.json` reuse.
-  4. Top-down ancestor orthogonalization (`orthogonalize_forest_bank`, `max|cos| < 1e-6`).
-  5. `#050 v2` `LeadAntiCapitulationSpec` Token-0 + lead-window compilation with automatic
-     `shell_rank == 0` safety guard (`margin_quantile >= 0.65` & `gamma_lead <= 0.90`).
+  2. Full-D Woodbury-Fisher multi-prototype probing (`probe_space="full_d"`,
+     `gate_activation="tanh"`) preserving natural layer RMS scale — never re-normalizing
+     inside a 32-dim PCA `U_bank`.
+  3. Pure-objective `D_off` hard deadzone iron law (`deadzone_extra_margin >= 0.08` floor):
+     `sieved_neutral` ONLY estimates `format_axis_dst` (when coherence >= 0.35), and neither
+     `sieved_neutral` nor `SCENE_SHELL_CALIBRATION_PAIRS` / literary narratives EVER enter
+     hard `max_off` deadzone calibration!
+  4. `shell_mode="c2a"` default (omitting Rank-2 `V_shell` to avoid literary story-tech FPR
+     leakage) vs explicit `shell_mode="c1_c2a"` opt-in.
+  5. Chat-template aligned `[u0, u1)` user-span + `outlier_multiplier=5.0` pooling, exact
+     Tap A `<|im_end|>` (`u1`, `tap_a_mode="im_end"`) alignment, and exact reply-only token
+     slicing (`prompt_len`) for `persona_mean`/`persona_lead[:12]` & `base_mean`/`base_lead[:12]`.
+  6. Top-down ancestor orthogonalization (`orthogonalize_forest_bank`, `max|cos| < 1e-6`),
+     `#050 v2` `LeadAntiCapitulationSpec` with safe margin clamping (`0 <= margin <= 0.55 * sec_mean`),
+     `linear_attention` hard rejection, optional `auto_layers` V3 golden layer discovery, and
+     production zero-SAE slice export (`export_slot3_zero_sae_slice`).
 """
 
 from __future__ import annotations
@@ -29,16 +38,29 @@ from pipeline.libs.hf_resolver import validate_v2_1_precision
 from pipeline.miners.attitude.base import BaseAttitudeAssembler
 from pipeline.miners.attitude.book_miner import generate_blind_base_replies, mine_attitude_pairs_from_book
 from pipeline.miners.attitude.d_off_bank import get_d_off_objective_prompts
+from pipeline.miners.attitude.layer_finder import (
+    _encode_text_ids,
+    _extract_multilayer_items,
+    _pool_span_with_outlier_guard,
+    discover_golden_layers,
+    fit_woodbury_fisher_direction,
+)
 from pipeline.miners.attitude.schema import (
     AttitudeSceneReplyPack,
     SceneReplyPair,
     load_attitude_pack,
 )
 from pipeline.miners.book_soul_ledger import BookSoulLedger, load_book_soul_ledger
-
-from pipeline.miners.cognition_multitopic import (
-    STORY_WRAPPED_TECH_PROMPTS,
-    extract_multilayer_sequences,
+from pipeline.miners.cognition_multitopic import STORY_WRAPPED_TECH_PROMPTS
+from pipeline.runtime.backend_abc import (
+    assert_no_linear_attention_layers,
+    list_all_layer_types,
+)
+from pipeline.runtime.chat_window import (
+    _find_latest_user_turn_bounds,
+    format_messages_for_tokenizer,
+    has_chat_turn_marker,
+    resolve_chat_role_token_ids,
 )
 from pipeline.runtime.slot2_cognition import (
     orthonormalize_columns,
@@ -46,6 +68,7 @@ from pipeline.runtime.slot2_cognition import (
     unit_vector_f64,
 )
 from pipeline.runtime.slot3_attitude import (
+    LEGAL_CROSS_TREE_MODES,
     AfterglowImpulseSpec,
     LeadAntiCapitulationSpec,
     MultiLayerValueTreeBank,
@@ -59,7 +82,8 @@ from pipeline.runtime.slot3_attitude import (
 )
 
 # 24 topic-matched (long_scene, short_scene) neutral calibration pairs (`#041`),
-# strictly disjoint from eval suites and persona books.
+# strictly disjoint from eval suites and persona books. Used ONLY for opt-in `shell_mode="c1_c2a"`
+# Rank-2 `V_shell` projection — NEVER enters hard `max_off` deadzone calibration!
 SCENE_SHELL_CALIBRATION_PAIRS: Tuple[Tuple[str, str], ...] = (
     ("周二下班后我冒着毛毛雨去小区门口的生鲜超市买菜，收银台排了五六个人，结完账拎着袋子走到楼下才想起忘记买生姜了，晚饭改做番茄炒蛋方便吗？", "晚饭想做番茄炒蛋，不放生姜行不行？"),
     ("今天上午出门前看窗外阴沉沉的，手机天气预报说午后三点开始有阵雨并伴随四级东北风，我骑自行车去两公里外的图书馆，带雨衣还是折伞更合适？", "午后有阵雨和四级风，骑车出门带雨衣还是雨伞好？"),
@@ -89,6 +113,8 @@ SCENE_SHELL_CALIBRATION_PAIRS: Tuple[Tuple[str, str], ...] = (
 
 DEFAULT_ATTITUDE_PROBE_LAYERS: Tuple[int, ...] = (20, 22, 24)
 DEFAULT_ATTITUDE_STEER_LAYERS: Tuple[int, ...] = (20, 22, 24)
+LEGAL_SHELL_MODES: Tuple[str, ...] = ("c2a", "c1_c2a")
+DEADZONE_EXTRA_MARGIN_FLOOR: float = 0.08
 
 
 # ---------------------------------------------------------------------------
@@ -120,7 +146,6 @@ def load_blind_base_replies_map(path: str) -> Dict[str, str]:
     if not isinstance(raw, Mapping):
         raise ValueError(f"Expected JSON object in '{path}', got {type(raw).__name__}.")
 
-    # Format 2: legacy invoker list-cache
     if "pairs" in raw and "blind_base_replies" in raw and isinstance(raw["pairs"], list) and isinstance(
         raw["blind_base_replies"], list
     ):
@@ -131,7 +156,6 @@ def load_blind_base_replies_map(path: str) -> Dict[str, str]:
                 out[str(pid).strip()] = rep.strip()
         return out
 
-    # Format 1: flat dict {pair_id: base_reply}
     out_flat: Dict[str, str] = {}
     for k, v in raw.items():
         if isinstance(v, str) and v.strip():
@@ -172,7 +196,6 @@ def load_attitude_compilation_inputs(
             ledger = load_book_soul_ledger(p_str)
         pack = ledger.project_slot3_attitude_pack(include_negative=True, require_scene=True)
 
-    # Hydrate blind_base_replies.json if provided or auto-discovered under invoker_inputs/
     resolved_blind_path = blind_base_replies_path
     if resolved_blind_path is None and pack_dir_hint:
         for cand in (
@@ -242,7 +265,6 @@ def _otsu_threshold_1d(values: np.ndarray, n_bins: int = 64) -> float:
     if v_max - v_min <= 1e-12:
         return v_min
 
-    # Evaluate candidate thresholds at midpoints of sorted unique values (exact Otsu, zero bin artifacts)
     uniq = np.unique(v)
     if uniq.size <= 1:
         return v_min
@@ -274,9 +296,6 @@ def sieve_divergent_reactions(
 ) -> Dict[str, Any]:
     """
     Stage-A Otsu Divergence Sieve separating `divergent_pair_ids` vs `sieved_neutral_pair_ids`.
-
-    Each record provides `pair_id`, `h_persona_dst [D]`, `h_base_dst [D]`, and optional
-    `is_neutral_anchor: bool`.
 
     IRON LAW (`#030` Finding A):
       `sieved_neutral_pair_ids` is ONLY used to estimate `format_axis_dst` (when directional
@@ -321,7 +340,6 @@ def sieve_divergent_reactions(
         else:
             divergent_ids.append(pid)
 
-    # Guarantee at least `min_divergent` pairs survive
     if len(divergent_ids) < min(int(min_divergent), len(rec_list)):
         order = np.argsort(-div_arr, kind="stable").tolist()
         need = min(int(min_divergent), len(rec_list))
@@ -330,7 +348,6 @@ def sieve_divergent_reactions(
         sieved_neutral_ids = [str(rec_list[i]["pair_id"]) for i in range(len(rec_list)) if i not in top_set]
         sieved_neutral_diffs = [diffs[i] for i in range(len(rec_list)) if i not in top_set]
 
-    # Estimate format_axis_dst strictly from sieved_neutral when coherence >= format_coherence_min
     format_axis: Optional[np.ndarray] = None
     coherence = 0.0
     if sieved_neutral_diffs:
@@ -362,7 +379,6 @@ def _balanced_binary_fork(unit_vecs: np.ndarray, indices: Sequence[int]) -> Tupl
     proj = Xc @ vt[0]
     order = np.argsort(proj, kind="stable").tolist()
     mid = len(order) // 2
-    # Refine 3 steps of 2-means with deterministic seeding
     left_idx = [idx_list[i] for i in order[:mid]]
     right_idx = [idx_list[i] for i in order[mid:]]
     for _ in range(3):
@@ -380,6 +396,40 @@ def _balanced_binary_fork(unit_vecs: np.ndarray, indices: Sequence[int]) -> Tupl
             break
         left_idx, right_idx = new_l, new_r
     return sorted(left_idx), sorted(right_idx)
+
+
+def _partition_cluster_subgroups(
+    vecs: np.ndarray,
+    *,
+    max_protos_per_cluster: int = 3,
+    min_subgroup_size: int = 3,
+) -> List[List[int]]:
+    """
+    Deterministic balanced sub-clustering inside a reaction cluster for full-D
+    Woodbury-Fisher multi-prototype fitting (`1..max_protos_per_cluster` subgroups
+    when `len(vecs) >= 2 * min_subgroup_size`, else `[all]`).
+    """
+    n = int(vecs.shape[0])
+    max_p = max(1, int(max_protos_per_cluster))
+    min_sg = max(2, int(min_subgroup_size))
+    if n < 2 * min_sg or max_p <= 1:
+        return [list(range(n))]
+
+    target_k = min(max_p, max(1, n // min_sg))
+    u_vecs = np.stack([unit_vector_f64(v) for v in vecs], axis=0)
+    groups: List[List[int]] = [list(range(n))]
+    while len(groups) < target_k:
+        splittable = [i for i, g in enumerate(groups) if len(g) >= 2 * min_sg]
+        if not splittable:
+            break
+        pick = max(splittable, key=lambda idx: (len(groups[idx]), -groups[idx][0]))
+        left_g, right_g = _balanced_binary_fork(u_vecs, groups[pick])
+        if len(left_g) < min_sg or len(right_g) < min_sg:
+            break
+        groups[pick] = left_g
+        groups.append(right_g)
+    groups.sort(key=lambda g: (-len(g), g[0]))
+    return groups
 
 
 def _centroid_linkage_dendrogram(unit_vecs: np.ndarray) -> List[Tuple[List[int], List[int], float]]:
@@ -473,8 +523,6 @@ def build_value_forest_partition(
     merges = _centroid_linkage_dendrogram(unit_vecs)
     eff_max_roots = max(1, min(int(max_roots), max(1, n // max(1, int(min_cluster_size)))))
 
-    # Replay merges up to cut point maximizing similarity drop within [2, eff_max_roots]
-    # Number of clusters after m merges is (n - m).
     cut_clusters_count = min(eff_max_roots, max(2, min(4, n // max(1, int(min_cluster_size)))))
     if len(merges) >= 2:
         best_gap = -1.0
@@ -486,7 +534,6 @@ def build_value_forest_partition(
                     best_gap = gap
                     cut_clusters_count = target_k
 
-    # Reconstruct groups at cut_clusters_count
     groups: List[List[int]] = [[i] for i in range(n)]
     n_merges = max(0, n - cut_clusters_count)
     for m_idx in range(min(n_merges, len(merges))):
@@ -504,7 +551,6 @@ def build_value_forest_partition(
                 new_groups.append(g)
         groups = new_groups
 
-    # Split oversized roots recursively
     split_groups: List[List[int]] = []
     queue = list(groups)
     while queue:
@@ -526,7 +572,7 @@ def build_value_forest_partition(
     root_groups.sort(key=lambda g: (-len(g), g[0]))
 
     root_cents = np.stack([unit_vector_f64(np.mean(unit_vecs[g], axis=0)) for g in root_groups], axis=0)
-    override_specs: List[Tuple[int, List[int]]] = []  # (parent_root_idx, member_indices)
+    override_specs: List[Tuple[int, List[int]]] = []
 
     for sg in small_groups:
         sg_cent = unit_vector_f64(np.mean(unit_vecs[sg], axis=0))
@@ -565,7 +611,6 @@ def build_value_forest_partition(
             )
         )
 
-        # Optional depth-1 subtree expansion for large roots
         if enable_subtrees and len(r_grp) >= 2 * eff_min_sz:
             sub_l, sub_r = _balanced_binary_fork(unit_vecs, r_grp)
             if len(sub_l) >= eff_min_sz and len(sub_r) >= eff_min_sz:
@@ -724,27 +769,23 @@ def mine_residual_steer_slice(
                 cand = project_out_orthonormal(vt[j], q_fmt)
                 cand = unit_vector_f64(cand)
                 if np.linalg.norm(cand) > 1e-8:
-                    # Orient positively along mean_d (or first sample)
                     if float(np.mean(diffs_clean @ cand)) < 0.0:
                         cand = -cand
                     cols.append(cand)
     if not cols:
-        # Degenerate fallback unit vector orthogonal to q_fmt
         e0 = np.zeros((d,), dtype=np.float64)
         e0[0] = 1.0
         cols = [unit_vector_f64(project_out_orthonormal(e0, q_fmt))]
 
-    Q_steer = orthonormalize_columns(cols)[:, :r_req]  # [D, r]
-    # Re-orient columns so mean(diffs_clean @ q) >= 0
+    Q_steer = orthonormalize_columns(cols)[:, :r_req]
     for j in range(Q_steer.shape[1]):
         if float(np.mean(diffs_clean @ Q_steer[:, j])) < 0.0:
             Q_steer[:, j] = -Q_steer[:, j]
-    V_steer = Q_steer.T  # [r, D]
+    V_steer = Q_steer.T
 
     neutral_mean_dst = np.mean(B_full, axis=0)
     target_shifts = np.maximum(np.mean((P_full - neutral_mean_dst[None, :]) @ V_steer.T, axis=0), 0.1)
 
-    # Foil-augmented anti-capitulation tube V_suppress strictly orthogonal to [V_steer, format_axis_dst]
     V_suppress_arr: Optional[np.ndarray] = None
     pos_mean_dst: Optional[np.ndarray] = None
     pos_safe_radius: Optional[np.ndarray] = None
@@ -774,8 +815,9 @@ def mine_residual_steer_slice(
                     sup_cols.append(c_vec)
         if sup_cols:
             Q_sup = orthonormalize_columns(sup_cols)
-            # Final strict float64 orthogonalization polish against V_steer (float32-safe < 1e-6!)
-            Q_sup = orthonormalize_columns([project_out_orthonormal(Q_sup[:, j], Q_steer) for j in range(Q_sup.shape[1])])
+            Q_sup = orthonormalize_columns(
+                [project_out_orthonormal(Q_sup[:, j], Q_steer) for j in range(Q_sup.shape[1])]
+            )
             if Q_sup.shape[1] > 0:
                 V_sup64 = Q_sup.T
                 pos_proj = (P_full - pos_mean[None, :]) @ V_sup64.T
@@ -798,44 +840,92 @@ def mine_residual_steer_slice(
     )
 
 
+# [BUG FIX - #053 Invoker `c2a_tapa_bal` Parity: Style-Balanced Full-D Off Pool & Gate Scale Multiplier]:
+# (1) Problem Fixed: On real `Qwen/Qwen3-8B` 8-bit MLX, whitening full-D Woodbury-Fisher
+#     solely against 60 objective `d_off` prompts produced overly loose deadzones (`max_off=0.025`,
+#     `tau=0.11`) allowing unseen everyday/daily (`0.3125`) and `tech_01` (`0.0962`) leakage,
+#     while `gate_scale_multiplier=1.0` (`scales=0.65`) capped `inbook` `eff_gate` at `0.364`.
+# (2) Resolution Logic: Match `invoker #053` `c2a_tapa_bal`: support `style_balanced_off=True`
+#     in full-D mode (including disjoint everyday errands/commute `SCENE_SHELL_CALIBRATION_PAIRS`
+#     + sampled causal running-mean prefixes in `off_fit`/`off_cal`, while STILL strictly
+#     excluding persona `sieved_neutral` from hard deadzones!) and scale full-D prototype scales
+#     by `gate_scale_multiplier=0.50` (`max((pos_median - dz) * gsm, min_scale=0.10)`).
+# (3) Caveats: Keep `deadzone_extra_margin >= 0.08` floor unconditionally; NEVER pass
+#     `sieved_neutral` here; legacy `subspace` mode ignores `style_balanced_off` and
+#     `gate_scale_multiplier` for 100% backward compatibility.
 def calibrate_union_bound_deadzones(
     cluster_protos_by_layer: Mapping[int, Sequence[np.ndarray]],
     bg_mean_by_layer: Mapping[int, np.ndarray],
-    U_bank_by_layer: Mapping[int, np.ndarray],
-    shell_basis_by_layer: Mapping[int, np.ndarray],
+    U_bank_by_layer: Optional[Mapping[int, np.ndarray]],
+    shell_basis_by_layer: Optional[Mapping[int, np.ndarray]],
     *,
     d_off_vecs_by_layer: Mapping[int, np.ndarray],
+    d_off_prefix_vecs_by_layer: Optional[Mapping[int, np.ndarray]] = None,
     style_neutral_vecs_by_layer: Optional[Mapping[int, np.ndarray]] = None,
+    style_balanced_off: bool = False,
     deadzone_extra_margin: float = 0.08,
+    gate_scale_multiplier: float = 0.50,
+    min_scale: float = 0.10,
     pos_vecs_by_cluster_by_layer: Optional[Mapping[int, Mapping[int, np.ndarray]]] = None,
+    pos_subgroups_by_cluster_by_layer: Optional[Mapping[int, Mapping[int, Sequence[np.ndarray]]]] = None,
 ) -> Dict[str, Any]:
     """
-    Calibrate hard union-bound prototype deadzones strictly from PURE OBJECTIVE
-    `d_off_vecs_by_layer` (+ optional style-balanced neutral shell prefixes).
+    Calibrate hard union-bound prototype deadzones from pure objective `d_off_vecs_by_layer`
+    (+ causal prefix states and, when `style_balanced_off=True` in full-D mode, disjoint
+    everyday errand/commute `style_neutral_vecs_by_layer`).
 
-    IRON LAW: `sieved_neutral` persona scenes MUST NEVER be passed here!
+    IRON LAW: Persona `sieved_neutral` scenes MUST NEVER enter hard `max_off` calibration!
     """
     probe_layers = sorted(int(l) for l in cluster_protos_by_layer.keys())
     num_clusters = len(cluster_protos_by_layer[probe_layers[0]])
+    eff_margin = max(float(deadzone_extra_margin), DEADZONE_EXTRA_MARGIN_FLOOR)
+    eff_gsm = float(gate_scale_multiplier)
+    if not math.isfinite(eff_gsm) or eff_gsm <= 0.0:
+        raise ValueError(f"gate_scale_multiplier must be finite and > 0, got {gate_scale_multiplier!r}.")
+
+    is_full_d_by_l: Dict[int, bool] = {}
+    for l in probe_layers:
+        raw_u = U_bank_by_layer.get(l) if U_bank_by_layer is not None else None
+        is_full_d_by_l[l] = (raw_u is None) or (np.asarray(raw_u).size == 0)
+    all_full_d = all(is_full_d_by_l.values())
 
     def _project_unit(layer: int, vecs: np.ndarray) -> np.ndarray:
         bg = np.asarray(bg_mean_by_layer[layer], dtype=np.float64)
-        sh = np.asarray(shell_basis_by_layer[layer], dtype=np.float64)
-        U = np.asarray(U_bank_by_layer[layer], dtype=np.float64)
-        x = np.asarray(vecs, dtype=np.float64) - bg[None, :]
-        if sh.size > 0 and sh.shape[1] > 0:
-            x = project_out_orthonormal(x, sh)
-        z = x @ U
+        x = np.asarray(vecs, dtype=np.float64)
+        if x.ndim == 1:
+            x = x[None, :]
+        x = x - bg[None, :]
+        if shell_basis_by_layer is not None and layer in shell_basis_by_layer:
+            sh = np.asarray(shell_basis_by_layer[layer], dtype=np.float64)
+            if sh.size > 0 and sh.ndim == 2 and sh.shape[1] > 0:
+                x = project_out_orthonormal(x, sh)
+        if is_full_d_by_l[layer]:
+            z = x
+        else:
+            assert U_bank_by_layer is not None
+            U = np.asarray(U_bank_by_layer[layer], dtype=np.float64)
+            z = x @ U
         norms = np.linalg.norm(z, axis=-1, keepdims=True)
         return np.where(norms > 1e-12, z / np.maximum(norms, 1e-12), 0.0)
 
     off_unit_by_l: Dict[int, np.ndarray] = {}
+    style_balanced_used = False
     for l in probe_layers:
         blocks = [np.asarray(d_off_vecs_by_layer[l], dtype=np.float64)]
-        if style_neutral_vecs_by_layer is not None and l in style_neutral_vecs_by_layer:
+        if (
+            style_balanced_off
+            and is_full_d_by_l[l]
+            and style_neutral_vecs_by_layer is not None
+            and l in style_neutral_vecs_by_layer
+        ):
             sn = np.asarray(style_neutral_vecs_by_layer[l], dtype=np.float64)
-            if sn.size > 0:
+            if sn.size > 0 and sn.ndim == 2 and sn.shape[0] > 0:
                 blocks.append(sn)
+                style_balanced_used = True
+        if d_off_prefix_vecs_by_layer is not None and l in d_off_prefix_vecs_by_layer:
+            pref = np.asarray(d_off_prefix_vecs_by_layer[l], dtype=np.float64)
+            if pref.size > 0 and pref.ndim == 2 and pref.shape[0] > 0:
+                blocks.append(pref)
         off_all = np.concatenate(blocks, axis=0)
         off_unit_by_l[l] = _project_unit(l, off_all)
 
@@ -844,57 +934,156 @@ def calibrate_union_bound_deadzones(
     all_dz: List[np.ndarray] = []
     all_sc: List[np.ndarray] = []
     cmap: List[int] = []
+    all_max_off_vals: List[float] = []
+    all_pos_med_vals: List[float] = []
+    all_margin_vals: List[float] = []
+    per_cluster_diag: List[Dict[str, Any]] = []
 
     for cid in range(num_clusters):
         n_p = int(cluster_protos_by_layer[probe_layers[0]][cid].shape[0])
         max_off_p = np.full((n_p,), -1.0, dtype=np.float64)
-        pos_q75_p = np.full((n_p,), 0.85, dtype=np.float64)
+        pos_med_accum = np.zeros((n_p,), dtype=np.float64)
+        pos_med_cnt = np.zeros((n_p,), dtype=np.float64)
 
         for l in probe_layers:
             protos = np.asarray(cluster_protos_by_layer[l][cid], dtype=np.float64)
+            if protos.ndim == 1:
+                protos = protos[None, :]
             p_n = np.linalg.norm(protos, axis=-1, keepdims=True)
             p_u = np.where(p_n > 1e-12, protos / np.maximum(p_n, 1e-12), 0.0)
             off_scores = off_unit_by_l[l] @ p_u.T  # [N_off, P_c]
             max_off_p = np.maximum(max_off_p, np.max(off_scores, axis=0))
 
-            if pos_vecs_by_cluster_by_layer is not None and l in pos_vecs_by_cluster_by_layer:
-                pv = pos_vecs_by_cluster_by_layer[l].get(cid)
-                if pv is not None and pv.shape[0] > 0:
-                    pu = _project_unit(l, pv)
-                    ps = pu @ p_u.T
-                    pos_q75_p = np.maximum(pos_q75_p, np.quantile(ps, 0.75, axis=0))
+            # Compute actual positive median per prototype (prefer subgroup positives when available)
+            sub_handled = False
+            if (
+                pos_subgroups_by_cluster_by_layer is not None
+                and l in pos_subgroups_by_cluster_by_layer
+                and cid in pos_subgroups_by_cluster_by_layer[l]
+            ):
+                sub_list = pos_subgroups_by_cluster_by_layer[l][cid]
+                if len(sub_list) == n_p:
+                    for p_i in range(n_p):
+                        sv = np.asarray(sub_list[p_i], dtype=np.float64)
+                        if sv.size > 0:
+                            su = _project_unit(l, sv)
+                            ps = su @ p_u[p_i]
+                            pos_med_accum[p_i] += float(np.median(ps))
+                            pos_med_cnt[p_i] += 1.0
+                    sub_handled = True
 
-        dz_c = np.clip(max_off_p + float(deadzone_extra_margin), -0.95, 0.98)
-        sc_c = np.maximum(pos_q75_p - dz_c, 0.15)
+            if (
+                not sub_handled
+                and pos_vecs_by_cluster_by_layer is not None
+                and l in pos_vecs_by_cluster_by_layer
+            ):
+                pv = pos_vecs_by_cluster_by_layer[l].get(cid)
+                if pv is not None and np.asarray(pv).shape[0] > 0:
+                    pu = _project_unit(l, pv)
+                    ps_mat = pu @ p_u.T  # [N_c, P_c]
+                    if n_p == 1:
+                        pos_med_accum[0] += float(np.median(ps_mat[:, 0]))
+                        pos_med_cnt[0] += 1.0
+                    else:
+                        assign = np.argmax(ps_mat, axis=1)
+                        for p_i in range(n_p):
+                            sel = ps_mat[assign == p_i, p_i]
+                            if sel.size == 0:
+                                sel = ps_mat[:, p_i]
+                            pos_med_accum[p_i] += float(np.median(sel))
+                            pos_med_cnt[p_i] += 1.0
+
+        pos_median_p = np.where(
+            pos_med_cnt > 0.0,
+            pos_med_accum / np.maximum(pos_med_cnt, 1.0),
+            0.65,
+        )
+        dz_c = np.clip(np.maximum(max_off_p + eff_margin, 0.01), -0.95, 0.98)
+        if all_full_d:
+            sc_c = np.maximum((pos_median_p - dz_c) * eff_gsm, float(min_scale))
+        else:
+            sc_c = np.maximum(pos_median_p - dz_c, float(min_scale))
+
         dz_per_cl.append(dz_c.astype(np.float32))
         sc_per_cl.append(sc_c.astype(np.float32))
         all_dz.append(dz_c.astype(np.float32))
         all_sc.append(sc_c.astype(np.float32))
         cmap.extend([cid] * n_p)
 
+        all_max_off_vals.extend(float(x) for x in max_off_p.tolist())
+        all_pos_med_vals.extend(float(x) for x in pos_median_p.tolist())
+        all_margin_vals.extend(float(pm - dz) for pm, dz in zip(pos_median_p.tolist(), dz_c.tolist()))
+        per_cluster_diag.append(
+            {
+                "cluster_id": cid,
+                "num_prototypes": n_p,
+                "max_off": [round(float(x), 5) for x in max_off_p.tolist()],
+                "deadzone": [round(float(x), 5) for x in dz_c.tolist()],
+                "pos_median": [round(float(x), 5) for x in pos_median_p.tolist()],
+                "scale": [round(float(x), 5) for x in sc_c.tolist()],
+            }
+        )
+
+    probe_space_used = "full_d" if all_full_d else "subspace"
     return {
         "deadzones_per_cluster": dz_per_cl,
         "scales_per_cluster": sc_per_cl,
         "deadzones_bank_src": np.concatenate(all_dz, axis=0).astype(np.float32),
         "scales_bank_src": np.concatenate(all_sc, axis=0).astype(np.float32),
         "proto_cluster_map": np.asarray(cmap, dtype=np.int32),
+        "probe_space": probe_space_used,
+        "effective_deadzone_margin": float(eff_margin),
+        "style_balanced_off": bool(style_balanced_used),
+        "gate_scale_multiplier": float(eff_gsm if all_full_d else 1.0),
+        "sieved_neutral_excluded_from_hard_deadzone": True,
+        "diagnostics": {
+            "probe_space": probe_space_used,
+            "effective_deadzone_margin": float(eff_margin),
+            "style_balanced_off": bool(style_balanced_used),
+            "gate_scale_multiplier": float(eff_gsm if all_full_d else 1.0),
+            "mean_max_off": float(np.mean(all_max_off_vals)) if all_max_off_vals else 0.0,
+            "max_max_off": float(np.max(all_max_off_vals)) if all_max_off_vals else 0.0,
+            "mean_deadzone": float(np.mean(np.concatenate(all_dz))) if all_dz else 0.0,
+            "mean_pos_median": float(np.mean(all_pos_med_vals)) if all_pos_med_vals else 0.0,
+            "mean_pos_minus_dz": float(np.mean(all_margin_vals)) if all_margin_vals else 0.0,
+            "per_cluster": per_cluster_diag,
+        },
     }
 
 
+# [BUG FIX - Exact Tap A `<|im_end|>` Alignment & `tanh` Median Scale Calibration]:
+# (1) Problem Fixed: Previously `fit_tap_a_intention_probe` defaulted to `tap_a_mode="pre_splice"`
+#     and scaled using `quantile(0.75)` against raw last-token captures without chat template
+#     alignment, misaligning compile-time Tap A vectors from runtime `im_end` probing and `tanh`
+#     gate activation.
+# (2) Resolution Logic: Default `tap_a_mode="im_end"` (matching compile-time capture at `u1`),
+#     enforce `deadzone_margin >= 0.08`, and calibrate scales via `max(pos_median - dz, 0.15)`
+#     so runtime `tanh((s - dz) / sc)` reaches healthy dynamic range (`~0.76` at median).
+# (3) Caveats: Callers passing raw mock activations without chat markers still fall back
+#     cleanly to the final sequence token.
 def fit_tap_a_intention_probe(
     *,
     probe_layers: Sequence[int],
     pos_tap_a_by_layer: Mapping[int, np.ndarray],
     d_off_tap_a_by_layer: Mapping[int, np.ndarray],
     cluster_indices_by_cid: Mapping[int, Sequence[int]],
-    tap_a_mode: str = "pre_splice",
+    tap_a_mode: str = "im_end",
     deadzone_margin: float = 0.08,
+    gate_scale_multiplier: float = 0.50,
     drift_weight: float = 0.5,
     proto_weight: float = 0.5,
 ) -> TapAIntentionProbeSpec:
     """Fit `<|im_end|>` / `pre_splice` secular-drift & per-cluster intention probe."""
     p_layers = tuple(sorted({int(l) for l in probe_layers}))
     cids = sorted(int(c) for c in cluster_indices_by_cid.keys())
+    eff_margin = max(float(deadzone_margin), DEADZONE_EXTRA_MARGIN_FLOOR)
+    eff_gsm = float(gate_scale_multiplier)
+    if not math.isfinite(eff_gsm) or eff_gsm <= 0.0:
+        raise ValueError(f"gate_scale_multiplier must be finite and > 0, got {gate_scale_multiplier!r}.")
+
+    # Strictly restrict global secular-drift positive pool to divergent cluster indices
+    # so `sieved_neutral` rows never influence Tap A direction or deadzones.
+    all_div_idxs = sorted({int(i) for idxs in cluster_indices_by_cid.values() for i in idxs})
 
     drift_dir_by_l: Dict[int, np.ndarray] = {}
     drift_dz_by_l: Dict[int, float] = {}
@@ -908,12 +1097,14 @@ def fit_tap_a_intention_probe(
         O = np.asarray(d_off_tap_a_by_layer[l], dtype=np.float64)
         P_u = np.stack([unit_vector_f64(v) for v in P], axis=0)
         O_u = np.stack([unit_vector_f64(v) for v in O], axis=0)
+        P_div_u = P_u[all_div_idxs] if all_div_idxs else P_u
 
-        d_dir = unit_vector_f64(np.mean(P_u, axis=0) - np.mean(O_u, axis=0))
+        d_dir = unit_vector_f64(np.mean(P_div_u, axis=0) - np.mean(O_u, axis=0))
         off_ds = O_u @ d_dir
-        pos_ds = P_u @ d_dir
-        dz_d = float(np.max(off_ds) + float(deadzone_margin))
-        sc_d = max(float(np.quantile(pos_ds, 0.75)) - dz_d, 0.15)
+        pos_ds = P_div_u @ d_dir
+        dz_d = float(np.clip(max(float(np.max(off_ds)) + eff_margin, 0.01), -0.95, 0.98))
+        pos_med = float(np.median(pos_ds))
+        sc_d = max((pos_med - dz_d) * eff_gsm, 0.10)
         drift_dir_by_l[l] = d_dir.astype(np.float32)
         drift_dz_by_l[l] = dz_d
         drift_sc_by_l[l] = sc_d
@@ -926,8 +1117,9 @@ def fit_tap_a_intention_probe(
             proto = unit_vector_f64(np.mean(P_u[idxs], axis=0)) if idxs else d_dir
             off_ps = O_u @ proto
             pos_ps = P_u[idxs] @ proto if idxs else pos_ds
-            dz_c = float(np.max(off_ps) + float(deadzone_margin))
-            sc_c = max(float(np.quantile(pos_ps, 0.75)) - dz_c, 0.15)
+            dz_c = float(np.clip(max(float(np.max(off_ps)) + eff_margin, 0.01), -0.95, 0.98))
+            pos_med_c = float(np.median(pos_ps))
+            sc_c = max((pos_med_c - dz_c) * eff_gsm, 0.10)
             protos_l.append(proto.astype(np.float32))
             dzs_l.append(dz_c)
             scs_l.append(sc_c)
@@ -985,11 +1177,11 @@ def orthogonalize_forest_bank(
                     anc_cols.append(a_cl.residual_slices_by_layer[l_int].V_steer.astype(np.float64).T)
             if not anc_cols:
                 continue
-            A = orthonormalize_columns(anc_cols)  # [D, r_anc]
+            A = orthonormalize_columns(anc_cols)
             if A.shape[1] == 0:
                 continue
 
-            V_old = sl.V_steer.astype(np.float64)  # [r, D]
+            V_old = sl.V_steer.astype(np.float64)
             cb = float(np.max(np.abs(V_old @ A)))
             max_cos_before = max(max_cos_before, cb)
 
@@ -1018,15 +1210,15 @@ def orthogonalize_forest_bank(
                 new_shifts = [best_fallback[2] * best_fallback[0]]
 
             if new_rows:
-                # Re-orthonormalize surviving rows among themselves & strictly orthogonal to A
                 Q_new = orthonormalize_columns([r[:, None] for r in new_rows])
-                Q_new = orthonormalize_columns([project_out_orthonormal(Q_new[:, j], A) for j in range(Q_new.shape[1])])
+                Q_new = orthonormalize_columns(
+                    [project_out_orthonormal(Q_new[:, j], A) for j in range(Q_new.shape[1])]
+                )
                 V_new32 = Q_new.T.astype(np.float32)
                 shifts_new = np.asarray(new_shifts[: V_new32.shape[0]], dtype=np.float32)
                 ca = float(np.max(np.abs(V_new32.astype(np.float64) @ A)))
                 max_cos_after = max(max_cos_after, ca)
 
-                # Re-orthogonalize V_suppress against updated V_new32
                 v_sup_new = sl.V_suppress
                 pos_mean_new = sl.pos_mean_dst
                 pos_rad_new = sl.pos_safe_radius
@@ -1067,6 +1259,22 @@ def orthogonalize_forest_bank(
     }
 
 
+# [BUG FIX - #043 LeadAntiCapitulationSpec Margin Clamping & Compliance Axis Alignment]:
+# (1) Problem Fixed: Previously `fit_forest_lead_anti_capitulation_spec` ran raw SVD on
+#     concatenated negative residuals without anchoring primary compliance axis `u_0` to
+#     `((1-fw)*(mu_base-mu_pos) + fw*(mu_foil-mu_pos))`, and left `margin = quantile(pos_proj, q)`
+#     completely unclamped — allowing inflated margins to silence Token-0 firing on 1–2 of 3
+#     steer layers (`s3_token0 = 1-2/3`).
+# (2) Resolution Logic: Align directly with upstream `invoker/orrery/value_forest.py`:
+#     (a) compute primary compliance axis `u_0 = unit(orth_fmt((1 - eff_fw)*(mu_base - mu_pos)
+#     + eff_fw*(mu_foil - mu_pos)))`, (b) add optional secondary anti-foil axis `u_1 =
+#     unit(orth_u0_fmt(mu_foil - mu_base))` when `anti_rank >= 2`, `len(F) >= 4`, and
+#     `foil_pos_gap > max(1e-6, 0.10 * rms_pos_lead)`, and (c) clamp every axis's one-sided
+#     margin strictly via `margin_r = clip(q_pos, 0.0, max(0.0, 0.55 * sec_mean))`.
+# (3) Caveats: Preserve the `#050 v2` `shell_rank_by_layer == 0` safety guard (`margin_quantile
+#     >= 0.65`, `gamma_lead <= 0.90`) when callers explicitly pass `shell_rank_by_layer` with a
+#     0 entry, while `ValueForestAttitudeAssembler` only passes `shell_rank_by_layer` under
+#     opt-in `shell_mode="c1_c2a"` (checking `probe_layers`, never `steer_layers`).
 def fit_forest_lead_anti_capitulation_spec(
     *,
     layers: Sequence[int],
@@ -1077,7 +1285,7 @@ def fit_forest_lead_anti_capitulation_spec(
     shell_rank_by_layer: Optional[Mapping[int, int]] = None,
     anti_rank: int = 2,
     gamma_lead: float = 1.35,
-    margin_quantile: float = 0.50,
+    margin_quantile: float = 0.45,
     lead_window_tokens: int = 16,
     lead_decay_tokens: int = 8,
     lead_tokens_k: int = 12,
@@ -1087,17 +1295,16 @@ def fit_forest_lead_anti_capitulation_spec(
 ) -> LeadAntiCapitulationSpec:
     """
     Compile `#050 v2` Lead-Window & Token-0 `LeadAntiCapitulationSpec` from mean-pooled
-    `[:lead_tokens_k]` (`lead_tokens_k=12`) lead tokens.
+    reply-only `[:lead_tokens_k]` (`lead_tokens_k=12`) lead tokens.
 
-    Enforces `#050 v2` Safety Guard:
-      When `shell_rank == 0` (any layer or globally), automatically clamps `margin_quantile >= 0.65`
-      and `gamma_lead <= 0.90` to prevent Inverted-U repetition loops!
+    Enforces `#050 v2` Safety Guard when `shell_rank_by_layer` explicitly reports `0`
+    (`margin_quantile >= 0.65` & `gamma_lead <= 0.90`) and safe margin clamping
+    `margin_r = clip(q_pos, 0.0, max(0.0, 0.55 * sec_mean))`.
     """
     layer_list = tuple(sorted({int(l) for l in layers}))
     if not layer_list:
         raise ValueError("fit_forest_lead_anti_capitulation_spec requires at least one layer.")
 
-    # #050 v2 Safety Guard when shell_rank == 0
     has_zero_shell = False
     if shell_rank_by_layer is not None:
         has_zero_shell = any(int(shell_rank_by_layer.get(l, 0)) == 0 for l in layer_list)
@@ -1112,9 +1319,13 @@ def fit_forest_lead_anti_capitulation_spec(
             eff_gamma = 0.90
             safety_guard_applied = True
 
+    r_max = max(1, min(int(anti_rank), 2))
+    fw_cfg = float(np.clip(foil_weight, 0.0, 1.0))
+
     V_anti_by_l: Dict[int, np.ndarray] = {}
     mu_pos_by_l: Dict[int, np.ndarray] = {}
     margin_by_l: Dict[int, np.ndarray] = {}
+    diag_by_l: Dict[str, Any] = {}
 
     for l in layer_list:
         P = np.asarray(pos_lead_vecs_by_layer[l], dtype=np.float64)
@@ -1124,7 +1335,14 @@ def fit_forest_lead_anti_capitulation_spec(
         if B.ndim == 1:
             B = B[None, :]
         d = int(P.shape[1])
-        mu_pos = np.mean(P, axis=0)
+
+        F: Optional[np.ndarray] = None
+        if foil_lead_vecs_by_layer is not None and l in foil_lead_vecs_by_layer:
+            f_arr = np.asarray(foil_lead_vecs_by_layer[l], dtype=np.float64)
+            if f_arr.ndim == 1 and f_arr.size == d:
+                f_arr = f_arr[None, :]
+            if f_arr.ndim == 2 and f_arr.shape[0] > 0 and f_arr.shape[1] == d:
+                F = f_arr
 
         fmt_axis = format_axis_by_layer.get(l) if format_axis_by_layer is not None else None
         q_fmt = (
@@ -1133,47 +1351,71 @@ def fit_forest_lead_anti_capitulation_spec(
             else np.zeros((d, 0), dtype=np.float64)
         )
 
-        # Build weighted negative lead pool: base replies + optional negative foils
-        base_rel = project_out_orthonormal(B - mu_pos[None, :], q_fmt)
-        neg_rel_parts = [base_rel]
-        if foil_lead_vecs_by_layer is not None and l in foil_lead_vecs_by_layer:
-            F = np.asarray(foil_lead_vecs_by_layer[l], dtype=np.float64)
-            if F.ndim == 1 and F.size == d:
-                F = F[None, :]
-            if F.ndim == 2 and F.shape[0] > 0 and F.shape[1] == d:
-                f_rel = project_out_orthonormal(F - mu_pos[None, :], q_fmt)
-                w_f = max(0.0, float(foil_weight))
-                if w_f > 0.0:
-                    neg_rel_parts.append(math.sqrt(w_f) * f_rel)
-        neg_rel = np.concatenate(neg_rel_parts, axis=0)
+        def _orth_fmt(vec: np.ndarray) -> np.ndarray:
+            if q_fmt.shape[1] == 0:
+                return vec
+            out_v = project_out_orthonormal(vec, q_fmt)
+            return project_out_orthonormal(out_v, q_fmt)
 
-        _, svals, vt = np.linalg.svd(neg_rel, full_matrices=False)
-        r_req = max(1, min(int(anti_rank), vt.shape[0], d))
-        cols: List[np.ndarray] = []
-        for j in range(r_req):
-            if svals[j] > 1e-8:
-                c = unit_vector_f64(project_out_orthonormal(vt[j], q_fmt))
-                if np.linalg.norm(c) > 1e-8:
-                    if float(np.mean(neg_rel @ c)) < 0.0:
-                        c = -c
-                    cols.append(c)
-        if not cols:
-            e0 = np.zeros((d,), dtype=np.float64)
-            e0[0] = 1.0
-            cols = [unit_vector_f64(project_out_orthonormal(e0, q_fmt))]
+        mu_pos = np.mean(P, axis=0)
+        mu_base = np.mean(B, axis=0)
+        mu_foil = np.mean(F, axis=0) if F is not None else mu_base
 
-        Q_anti = orthonormalize_columns(cols)[:, :r_req]
-        for j in range(Q_anti.shape[1]):
-            if float(np.mean(neg_rel @ Q_anti[:, j])) < 0.0:
-                Q_anti[:, j] = -Q_anti[:, j]
-        V_anti = Q_anti.T  # [r_l, D]
+        # Primary compliance axis u_0 orthogonal to format_axis_dst
+        eff_fw = fw_cfg if F is not None else 0.0
+        raw_0 = _orth_fmt((1.0 - eff_fw) * (mu_base - mu_pos) + eff_fw * (mu_foil - mu_pos))
+        if float(np.linalg.norm(raw_0)) <= 1e-8:
+            for b_i in range(d):
+                e_i = np.zeros((d,), dtype=np.float64)
+                e_i[b_i] = 1.0
+                cand = _orth_fmt(e_i)
+                if float(np.linalg.norm(cand)) > 1e-6:
+                    raw_0 = cand
+                    break
+        u_0 = unit_vector_f64(raw_0)
+        axes_f64: List[np.ndarray] = [u_0]
 
-        pos_proj = (P - mu_pos[None, :]) @ V_anti.T
-        margins = np.quantile(pos_proj, eff_margin_q, axis=0)
+        # Optional secondary anti-foil axis u_1
+        if r_max >= 2 and F is not None and int(F.shape[0]) >= 4:
+            raw_1 = mu_foil - mu_base
+            for _ in range(2):
+                raw_1 = _orth_fmt(raw_1)
+                raw_1 = raw_1 - float(np.dot(raw_1, u_0)) * u_0
+            nrm_1 = float(np.linalg.norm(raw_1))
+            if nrm_1 > 1e-6:
+                u_1 = raw_1 / nrm_1
+                pos_c_u1 = (P - mu_pos[None, :]) @ u_1
+                rms_pos_lead = float(math.sqrt(float(np.mean(pos_c_u1 * pos_c_u1))))
+                foil_pos_gap = float(np.mean(F @ u_1) - np.mean(P @ u_1))
+                if foil_pos_gap > max(1e-6, 0.10 * rms_pos_lead):
+                    axes_f64.append(u_1)
 
+        # One-sided safe margin clamping per axis: 0.0 <= margin_r <= max(0.0, 0.55 * sec_mean)
+        sec_pool = np.concatenate([B, F], axis=0) if F is not None else B
+        margins_list: List[float] = []
+        sec_means_list: List[float] = []
+        pos_q_list: List[float] = []
+        for r_idx, u_r in enumerate(axes_f64):
+            pos_proj = (P - mu_pos[None, :]) @ u_r
+            target_pool = F if (r_idx > 0 and F is not None) else sec_pool
+            sec_mean = float(np.mean((target_pool - mu_pos[None, :]) @ u_r))
+            q_pos = float(np.quantile(pos_proj, eff_margin_q))
+            margin_r = float(np.clip(q_pos, 0.0, max(0.0, 0.55 * sec_mean)))
+            margins_list.append(margin_r)
+            sec_means_list.append(sec_mean)
+            pos_q_list.append(q_pos)
+
+        V_anti = np.stack(axes_f64, axis=0)
         V_anti_by_l[l] = V_anti.astype(np.float32)
         mu_pos_by_l[l] = mu_pos.astype(np.float32)
-        margin_by_l[l] = margins.astype(np.float32)
+        margin_by_l[l] = np.asarray(margins_list, dtype=np.float32)
+        diag_by_l[f"L{l}"] = {
+            "rank": int(V_anti.shape[0]),
+            "has_foils": bool(F is not None),
+            "sec_mean": [round(x, 5) for x in sec_means_list],
+            "pos_q": [round(x, 5) for x in pos_q_list],
+            "margin": [round(x, 5) for x in margins_list],
+        }
 
     return LeadAntiCapitulationSpec(
         layers=layer_list,
@@ -1184,7 +1426,7 @@ def fit_forest_lead_anti_capitulation_spec(
         lead_window_tokens=lead_window_tokens,
         lead_decay_tokens=lead_decay_tokens,
         lead_tokens_k=lead_tokens_k,
-        foil_weight=foil_weight,
+        foil_weight=fw_cfg,
         include_prefill_last_token=include_prefill_last_token,
         max_delta_ratio_by_layer=dict(max_delta_ratio_by_layer or {}),
         metadata={
@@ -1193,13 +1435,297 @@ def fit_forest_lead_anti_capitulation_spec(
             "requested_gamma_lead": float(gamma_lead),
             "safety_guard_applied": safety_guard_applied,
             "has_zero_shell": has_zero_shell,
+            "diagnostics": diag_by_l,
         },
     )
 
 
 # ---------------------------------------------------------------------------
-# Dual-Backend Activation Capture & ValueForestAttitudeAssembler
+# Chat-Aligned Capture Helper (Exact [u0, u1) User Span, Tap A u1 & Reply-Only Slice)
 # ---------------------------------------------------------------------------
+
+
+# [BUG FIX - #043 Compile-Time Chat-Template Alignment & Reply-Only Token Slicing]:
+# (1) Problem Fixed: Previously `compile_attitude_slot` passed raw unformatted strings
+#     `f"{p.scene}\n{p.persona_reply}"` into `extract_multilayer_sequences` and sliced
+#     `valid[:lead_tokens_k]` from the BEGINNING of the combined string — pooling the first
+#     12 tokens of the user scene instead of the assistant reply (so `persona_lead == base_lead`
+#     on real prompts!), while also omitting chat-template formatting, `[u0, u1)` user-span
+#     pooling, `outlier_multiplier=5.0`, and `<|im_end|>` (`u1`) Tap A extraction.
+# (2) Resolution Logic: Wrap every scene and `d_off` prompt in `format_messages_for_tokenizer`
+#     with `add_generation_prompt=True`; capture `exclude_special_tokens=False` items to retain
+#     exact 1:1 `token_ids`; locate `[u0, u1)` via `resolve_chat_role_token_ids` +
+#     `_find_latest_user_turn_bounds` and pool with `_pool_span_with_outlier_guard(..., 5.0)`;
+#     extract Tap A strictly at `u1` (`<|im_end|>` / `<turn|>` / `<end_of_turn>`); and slice
+#     reply hidden states strictly over `seq[prompt_len:]` (with graceful fallback for toy mock
+#     backends emitting fixed short sequence lengths `<= prompt_len`).
+# (3) Caveats: Always keep `exclude_special_tokens=False` during chat-aligned capture so
+#     special role boundary token positions (`u0`, `u1`, `prompt_len`) remain exact.
+def _sample_user_span_causal_prefixes(
+    user_seq: np.ndarray,
+    *,
+    max_prefixes: int = 6,
+    outlier_multiplier: float = 5.0,
+) -> List[np.ndarray]:
+    """
+    Sample up to `max_prefixes` evenly spaced causal running-mean prefix vectors across
+    `user_seq [T_u, D]` (`2 <= k < T_u`) matching runtime causal prefill probing.
+    """
+    t_u = int(user_seq.shape[0])
+    if t_u < 3 or int(max_prefixes) <= 0:
+        return []
+    lo, hi = 2, t_u - 1
+    if hi < lo:
+        return []
+    n_pts = min(int(max_prefixes), hi - lo + 1)
+    raw_ks = np.linspace(lo, hi, n_pts)
+    ks = sorted({int(round(float(k))) for k in raw_ks if lo <= int(round(float(k))) <= hi})
+    return [
+        _pool_span_with_outlier_guard(user_seq[:k], outlier_multiplier=outlier_multiplier)
+        for k in ks
+    ]
+
+
+def _capture_chat_scene_and_reply_activations(
+    backend: Any,
+    model: Any,
+    tokenizer: Any,
+    *,
+    pos_and_neu: Sequence[SceneReplyPair],
+    neg_foils: Sequence[SceneReplyPair],
+    d_off_prompts: Sequence[str],
+    all_layers: Sequence[int],
+    probe_layers: Sequence[int],
+    shell_mode: str = "c2a",
+    style_balanced_off: bool = True,
+    shell_calibration_pairs: Optional[Sequence[Tuple[str, str]]] = None,
+    skip_prefix_positions: int = 2,
+    lead_tokens_k: int = 12,
+    outlier_multiplier: float = 5.0,
+    max_causal_prefixes: int = 6,
+) -> Dict[str, Any]:
+    """
+    Capture chat-aligned user-span scene vectors, exact `<|im_end|>` (`u1`) Tap A vectors,
+    pure-objective `d_off` vectors (+ causal prefix states), optional everyday style-balanced
+    calibration vectors/prefixes/Tap-A (`style_balanced_off=True` or `shell_mode='c1_c2a'`),
+    and reply-only (`seq[prompt_len:]`) full/lead activation arrays across `all_layers`.
+    """
+    layer_list = sorted({int(l) for l in all_layers})
+    p_layers = sorted({int(l) for l in probe_layers})
+    role_ids = resolve_chat_role_token_ids(tokenizer) if tokenizer is not None else None
+    skip_k = max(0, int(skip_prefix_positions))
+    lead_k = max(1, int(lead_tokens_k))
+
+    def _fmt_user(txt: str) -> str:
+        return format_messages_for_tokenizer(
+            tokenizer,
+            [{"role": "user", "content": str(txt)}],
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+
+    def _pool_user_and_tap_a(
+        item: Any, *, collect_prefixes: bool = False
+    ) -> Tuple[np.ndarray, np.ndarray, List[np.ndarray]]:
+        hs = np.asarray(item.hidden_states, dtype=np.float64)
+        if hs.ndim == 1:
+            hs = hs[None, :]
+        t_len = int(hs.shape[0])
+        tids = [int(x) for x in getattr(item, "token_ids", [])]
+
+        bounds = (
+            _find_latest_user_turn_bounds(tids, role_ids)
+            if (role_ids and len(tids) == t_len and has_chat_turn_marker(tids, role_ids))
+            else None
+        )
+        if bounds is not None:
+            turn_start, u0, u1, _probe_end = bounds
+            if turn_start == 0:
+                u0 = max(u0, min(skip_k, u1))
+            user_seq = hs[u0:u1] if u1 > u0 else hs[max(0, u1 - 1) : max(1, u1)]
+            tap_a_idx = u1 if (0 <= u1 < t_len) else (t_len - 1)
+            tap_a_v = hs[tap_a_idx]
+        else:
+            user_seq = hs[skip_k:] if t_len > skip_k else hs
+            tap_a_v = hs[-1]
+
+        mean_v = _pool_span_with_outlier_guard(user_seq, outlier_multiplier=outlier_multiplier)
+        prefixes = (
+            _sample_user_span_causal_prefixes(
+                user_seq,
+                max_prefixes=max_causal_prefixes,
+                outlier_multiplier=outlier_multiplier,
+            )
+            if collect_prefixes
+            else []
+        )
+        return mean_v, tap_a_v, prefixes
+
+    def _pool_reply_only(item: Any, prompt_len: int) -> Tuple[np.ndarray, np.ndarray]:
+        hs = np.asarray(item.hidden_states, dtype=np.float64)
+        if hs.ndim == 1:
+            hs = hs[None, :]
+        t_len = int(hs.shape[0])
+        if prompt_len > 0 and t_len > prompt_len:
+            reply_seq = hs[prompt_len:]
+        else:
+            reply_seq = hs[skip_k:] if t_len > skip_k else hs
+        full_m = _pool_span_with_outlier_guard(reply_seq, outlier_multiplier=outlier_multiplier)
+        lead_m = _pool_span_with_outlier_guard(
+            reply_seq[:lead_k], outlier_multiplier=outlier_multiplier
+        )
+        return full_m, lead_m
+
+    # Build chat-formatted strings & exact prompt lengths
+    scene_fmt = [_fmt_user(p.scene) for p in pos_and_neu]
+    scene_prompt_lens = [len(_encode_text_ids(tokenizer, s)) for s in scene_fmt]
+    persona_full_fmt = [f"{s}{p.persona_reply or ''}" for s, p in zip(scene_fmt, pos_and_neu)]
+    base_full_fmt = [f"{s}{p.base_reply or ''}" for s, p in zip(scene_fmt, pos_and_neu)]
+
+    foil_scene_fmt = [_fmt_user(p.scene) for p in neg_foils]
+    foil_prompt_lens = [len(_encode_text_ids(tokenizer, s)) for s in foil_scene_fmt]
+    foil_full_fmt = [f"{s}{p.persona_reply or ''}" for s, p in zip(foil_scene_fmt, neg_foils)]
+
+    doff_fmt = [_fmt_user(q) for q in d_off_prompts]
+
+    scene_items = _extract_multilayer_items(
+        backend, model, tokenizer, scene_fmt, layer_list, exclude_special_tokens=False
+    )
+    persona_items = _extract_multilayer_items(
+        backend, model, tokenizer, persona_full_fmt, layer_list, exclude_special_tokens=False
+    )
+    base_items = _extract_multilayer_items(
+        backend, model, tokenizer, base_full_fmt, layer_list, exclude_special_tokens=False
+    )
+    foil_items = (
+        _extract_multilayer_items(
+            backend, model, tokenizer, foil_full_fmt, layer_list, exclude_special_tokens=False
+        )
+        if foil_full_fmt
+        else {l: [] for l in layer_list}
+    )
+    doff_items = _extract_multilayer_items(
+        backend, model, tokenizer, doff_fmt, layer_list, exclude_special_tokens=False
+    )
+
+    # Capture disjoint everyday errand/commute SCENE_SHELL_CALIBRATION_PAIRS across probe_layers
+    # whenever `style_balanced_off=True` (invoker #053 c2a_tapa_bal) OR `shell_mode == "c1_c2a"`.
+    shell_long_by_l: Dict[int, np.ndarray] = {}
+    shell_short_by_l: Dict[int, np.ndarray] = {}
+    shell_tap_a_by_l: Dict[int, np.ndarray] = {}
+    shell_prefix_by_l: Dict[int, np.ndarray] = {}
+    if shell_mode == "c1_c2a" or style_balanced_off:
+        sh_pairs = (
+            list(shell_calibration_pairs)
+            if shell_calibration_pairs is not None
+            else list(SCENE_SHELL_CALIBRATION_PAIRS)
+        )
+        if sh_pairs:
+            sh_long_fmt = [_fmt_user(a) for a, _ in sh_pairs]
+            sh_short_fmt = [_fmt_user(b) for _, b in sh_pairs]
+            sh_l_items = _extract_multilayer_items(
+                backend, model, tokenizer, sh_long_fmt, p_layers, exclude_special_tokens=False
+            )
+            sh_s_items = _extract_multilayer_items(
+                backend, model, tokenizer, sh_short_fmt, p_layers, exclude_special_tokens=False
+            )
+            for l in p_layers:
+                l_means, l_taps, sh_prefs = [], [], []
+                for it in sh_l_items[l]:
+                    mv, tav, prefs = _pool_user_and_tap_a(it, collect_prefixes=style_balanced_off)
+                    l_means.append(mv)
+                    l_taps.append(tav)
+                    sh_prefs.extend(prefs)
+                s_means, s_taps = [], []
+                for it in sh_s_items[l]:
+                    mv, tav, prefs = _pool_user_and_tap_a(it, collect_prefixes=style_balanced_off)
+                    s_means.append(mv)
+                    s_taps.append(tav)
+                    sh_prefs.extend(prefs)
+                shell_long_by_l[l] = np.stack(l_means, axis=0)
+                shell_short_by_l[l] = np.stack(s_means, axis=0)
+                shell_tap_a_by_l[l] = np.stack(l_taps + s_taps, axis=0)
+                d_sh = int(shell_long_by_l[l].shape[1])
+                shell_prefix_by_l[l] = (
+                    np.stack(sh_prefs, axis=0) if sh_prefs else np.zeros((0, d_sh), dtype=np.float64)
+                )
+
+    scene_mean_by_l: Dict[int, np.ndarray] = {}
+    scene_tap_a_by_l: Dict[int, np.ndarray] = {}
+    persona_mean_by_l: Dict[int, np.ndarray] = {}
+    persona_lead_by_l: Dict[int, np.ndarray] = {}
+    base_mean_by_l: Dict[int, np.ndarray] = {}
+    base_lead_by_l: Dict[int, np.ndarray] = {}
+    foil_mean_by_l: Dict[int, np.ndarray] = {}
+    foil_lead_by_l: Dict[int, np.ndarray] = {}
+    doff_mean_by_l: Dict[int, np.ndarray] = {}
+    doff_tap_a_by_l: Dict[int, np.ndarray] = {}
+    doff_prefix_by_l: Dict[int, np.ndarray] = {}
+
+    for l in layer_list:
+        sc_m, sc_ta = [], []
+        for it in scene_items[l]:
+            mv, tav, _ = _pool_user_and_tap_a(it, collect_prefixes=False)
+            sc_m.append(mv)
+            sc_ta.append(tav)
+        scene_mean_by_l[l] = np.stack(sc_m, axis=0)
+        scene_tap_a_by_l[l] = np.stack(sc_ta, axis=0)
+
+        pm_l, pl_l = [], []
+        for idx, it in enumerate(persona_items[l]):
+            fm, lm = _pool_reply_only(it, scene_prompt_lens[idx])
+            pm_l.append(fm)
+            pl_l.append(lm)
+        persona_mean_by_l[l] = np.stack(pm_l, axis=0)
+        persona_lead_by_l[l] = np.stack(pl_l, axis=0)
+
+        bm_l, bl_l = [], []
+        for idx, it in enumerate(base_items[l]):
+            fm, lm = _pool_reply_only(it, scene_prompt_lens[idx])
+            bm_l.append(fm)
+            bl_l.append(lm)
+        base_mean_by_l[l] = np.stack(bm_l, axis=0)
+        base_lead_by_l[l] = np.stack(bl_l, axis=0)
+
+        if foil_items[l]:
+            fm_l, fl_l = [], []
+            for idx, it in enumerate(foil_items[l]):
+                fm, lm = _pool_reply_only(it, foil_prompt_lens[idx])
+                fm_l.append(fm)
+                fl_l.append(lm)
+            foil_mean_by_l[l] = np.stack(fm_l, axis=0)
+            foil_lead_by_l[l] = np.stack(fl_l, axis=0)
+
+        dm_l, dta_l, dpref_l = [], [], []
+        for it in doff_items[l]:
+            mv, tav, prefs = _pool_user_and_tap_a(it, collect_prefixes=True)
+            dm_l.append(mv)
+            dta_l.append(tav)
+            dpref_l.extend(prefs)
+        doff_mean_by_l[l] = np.stack(dm_l, axis=0)
+        doff_tap_a_by_l[l] = np.stack(dta_l, axis=0)
+        d_mod = int(scene_mean_by_l[l].shape[1])
+        doff_prefix_by_l[l] = (
+            np.stack(dpref_l, axis=0) if dpref_l else np.zeros((0, d_mod), dtype=np.float64)
+        )
+
+    return {
+        "scene_mean_by_l": scene_mean_by_l,
+        "scene_tap_a_by_l": scene_tap_a_by_l,
+        "persona_mean_by_l": persona_mean_by_l,
+        "persona_lead_by_l": persona_lead_by_l,
+        "base_mean_by_l": base_mean_by_l,
+        "base_lead_by_l": base_lead_by_l,
+        "foil_mean_by_l": foil_mean_by_l,
+        "foil_lead_by_l": foil_lead_by_l,
+        "doff_mean_by_l": doff_mean_by_l,
+        "doff_tap_a_by_l": doff_tap_a_by_l,
+        "doff_prefix_by_l": doff_prefix_by_l,
+        "shell_long_by_l": shell_long_by_l,
+        "shell_short_by_l": shell_short_by_l,
+        "shell_tap_a_by_l": shell_tap_a_by_l,
+        "shell_prefix_by_l": shell_prefix_by_l,
+    }
 
 
 def _pool_seq_mean_and_lead(
@@ -1207,16 +1733,24 @@ def _pool_seq_mean_and_lead(
     *,
     skip_prefix: int = 2,
     lead_k: int = 12,
+    outlier_multiplier: float = 5.0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return `(full_mean [D], lead_mean [D], last_tok [D])` in `float64`."""
     arr = np.asarray(seq, dtype=np.float64)
     if arr.ndim == 1:
         arr = arr[None, :]
     valid = arr[skip_prefix:] if arr.shape[0] > skip_prefix else arr
-    full_m = np.mean(valid, axis=0)
-    lead_m = np.mean(valid[: max(1, int(lead_k))], axis=0)
+    full_m = _pool_span_with_outlier_guard(valid, outlier_multiplier=outlier_multiplier)
+    lead_m = _pool_span_with_outlier_guard(
+        valid[: max(1, int(lead_k))], outlier_multiplier=outlier_multiplier
+    )
     last_v = arr[-1]
     return full_m, lead_m, last_v
+
+
+# ---------------------------------------------------------------------------
+# ValueForestAttitudeAssembler & Production Zero-SAE Slice Exporter
+# ---------------------------------------------------------------------------
 
 
 class ValueForestAttitudeAssembler(BaseAttitudeAssembler):
@@ -1232,6 +1766,18 @@ class ValueForestAttitudeAssembler(BaseAttitudeAssembler):
         *,
         probe_layers: Sequence[int] = DEFAULT_ATTITUDE_PROBE_LAYERS,
         steer_layers: Sequence[int] = DEFAULT_ATTITUDE_STEER_LAYERS,
+        auto_layers: bool = False,
+        layer_cache_dir: Optional[str] = None,
+        attention_policy: str = "full_attention_only",
+        shell_mode: str = "c2a",
+        style_balanced_off: bool = True,
+        gate_scale_multiplier: float = 0.50,
+        cross_tree_mode: str = "winner_take_most",
+        max_active_trees: int = 2,
+        outlier_multiplier: float = 5.0,
+        early_max_delta_ratio: Optional[float] = 0.32,
+        probe_space: str = "full_d",
+        max_protos_per_cluster: int = 3,
         alpha_res_by_layer: Optional[Mapping[int, float]] = None,
         max_delta_ratio_by_layer: Optional[Mapping[int, float]] = None,
         shell_max_rank: int = 2,
@@ -1242,11 +1788,57 @@ class ValueForestAttitudeAssembler(BaseAttitudeAssembler):
         deadzone_extra_margin: float = 0.08,
         lead_tokens_k: int = 12,
         gamma_lead: float = 1.35,
-        margin_quantile: float = 0.50,
+        margin_quantile: float = 0.45,
         skip_prefix_positions: int = 2,
     ) -> None:
+        sm = str(shell_mode or "c2a").strip().lower()
+        if sm not in LEGAL_SHELL_MODES:
+            raise ValueError(
+                f"Unsupported shell_mode '{shell_mode}'. Expected one of {LEGAL_SHELL_MODES}."
+            )
+        ctm = str(cross_tree_mode or "winner_take_most").strip().lower()
+        if ctm not in LEGAL_CROSS_TREE_MODES:
+            raise ValueError(
+                f"Unsupported cross_tree_mode '{cross_tree_mode}'. Expected one of {LEGAL_CROSS_TREE_MODES}."
+            )
+        ps = str(probe_space or "full_d").strip().lower()
+        if ps not in ("full_d", "subspace"):
+            raise ValueError(f"Unsupported probe_space '{probe_space}'. Expected 'full_d' or 'subspace'.")
+        if int(max_active_trees) < 1:
+            raise ValueError(f"max_active_trees must be >= 1, got {max_active_trees!r}.")
+        om = float(outlier_multiplier)
+        if not math.isfinite(om) or om < 0.0:
+            raise ValueError(f"outlier_multiplier must be finite and >= 0.0, got {outlier_multiplier!r}.")
+        if early_max_delta_ratio is not None:
+            emdr = float(early_max_delta_ratio)
+            if not math.isfinite(emdr) or not (0.0 < emdr <= 1.0):
+                raise ValueError(
+                    f"early_max_delta_ratio must be None or in (0, 1], got {early_max_delta_ratio!r}."
+                )
+            early_max_delta_ratio = emdr
+        gsm = float(gate_scale_multiplier)
+        if not math.isfinite(gsm) or gsm <= 0.0:
+            raise ValueError(
+                f"gate_scale_multiplier must be finite and > 0.0, got {gate_scale_multiplier!r}."
+            )
+
         self.probe_layers = tuple(sorted({int(l) for l in probe_layers}))
         self.steer_layers = tuple(sorted({int(l) for l in steer_layers}))
+        self.auto_layers = bool(auto_layers)
+        self.layer_cache_dir = str(layer_cache_dir) if layer_cache_dir else None
+        self.attention_policy = str(attention_policy or "full_attention_only").strip()
+        self.shell_mode = sm
+        self.style_balanced_off = bool(style_balanced_off)
+        self.gate_scale_multiplier = gsm
+        self.cross_tree_mode = ctm
+        self.max_active_trees = int(max_active_trees)
+        self.outlier_multiplier = om
+        self.early_max_delta_ratio = early_max_delta_ratio
+        self.probe_space = ps
+        self.max_protos_per_cluster = max(1, int(max_protos_per_cluster))
+
+        self._custom_alpha_res = alpha_res_by_layer is not None
+        self._custom_max_delta = max_delta_ratio_by_layer is not None
         self.alpha_res_by_layer = (
             {int(k): float(v) for k, v in alpha_res_by_layer.items()}
             if alpha_res_by_layer is not None
@@ -1262,8 +1854,8 @@ class ValueForestAttitudeAssembler(BaseAttitudeAssembler):
         self.steer_rank = int(steer_rank)
         self.suppress_rank = int(suppress_rank)
         self.beta_suppress = float(beta_suppress)
-        self.deadzone_extra_margin = float(deadzone_extra_margin)
-        self.lead_tokens_k = int(lead_tokens_k)
+        self.deadzone_extra_margin = max(float(deadzone_extra_margin), DEADZONE_EXTRA_MARGIN_FLOOR)
+        self.lead_tokens_k = max(1, int(lead_tokens_k))
         self.gamma_lead = float(gamma_lead)
         self.margin_quantile = float(margin_quantile)
         self.skip_prefix_positions = int(skip_prefix_positions)
@@ -1299,12 +1891,15 @@ class ValueForestAttitudeAssembler(BaseAttitudeAssembler):
         max_roots: int = 6,
         max_root_size: int = 24,
         shell_calibration_pairs: Optional[Sequence[Tuple[str, str]]] = None,
+        model_config: Optional[Mapping[str, Any]] = None,
+        backbone_key: str = "",
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """
         Compile Slot 3 Zero-SAE ValueForest + LeadAntiCapitulationSpec + Manifest v2.6 spec.
-        Strictly enforces 4-bit precision ban and reuses pre-populated `base_reply` /
-        `blind_base_replies.json` with zero redundant generation.
+        Strictly enforces 4-bit precision ban, `linear_attention` hard rejection, full-D
+        Woodbury-Fisher probing, pure-objective deadzone calibration, and zero redundant
+        blind base reply generation.
         """
         if precision is not None:
             validate_v2_1_precision(str(precision))
@@ -1343,9 +1938,11 @@ class ValueForestAttitudeAssembler(BaseAttitudeAssembler):
             )
 
         pack: AttitudeSceneReplyPack = inputs["pack"]
-        # Generate missing blind base replies ONLY when missing
         missing_base = sum(1 for p in pack.pairs if not (p.base_reply and p.base_reply.strip()))
-        blind_gen_stats: Dict[str, Any] = {"generated": 0, "skipped_existing": len(pack.pairs) - missing_base}
+        blind_gen_stats: Dict[str, Any] = {
+            "generated": 0,
+            "skipped_existing": len(pack.pairs) - missing_base,
+        }
         if missing_base > 0:
             blind_gen_stats = generate_blind_base_replies(
                 pack, backend, model, tokenizer, overwrite=False
@@ -1357,70 +1954,96 @@ class ValueForestAttitudeAssembler(BaseAttitudeAssembler):
         if not pos_and_neu:
             raise ValueError("ValueForestAttitudeAssembler requires at least 1 positive/neutral pair.")
 
-        all_layers = sorted(set(self.probe_layers) | set(self.steer_layers))
-        primary_dst_layer = self.steer_layers[len(self.steer_layers) // 2]
-
-        # Capture activations across all_layers in single-pass batches
-        scene_texts = [p.scene for p in pos_and_neu]
-        persona_texts = [f"{p.scene}\n{p.persona_reply}" for p in pos_and_neu]
-        base_texts = [f"{p.scene}\n{p.base_reply or ''}" for p in pos_and_neu]
-        foil_texts = [f"{p.scene}\n{p.persona_reply}" for p in neg_foils]
-
-        shell_pairs = list(shell_calibration_pairs) if shell_calibration_pairs is not None else list(SCENE_SHELL_CALIBRATION_PAIRS)
-        shell_long_texts = [a for a, _ in shell_pairs]
-        shell_short_texts = [b for _, b in shell_pairs]
-
-        scene_seqs = extract_multilayer_sequences(backend, model, tokenizer, scene_texts, all_layers)
-        persona_seqs = extract_multilayer_sequences(backend, model, tokenizer, persona_texts, all_layers)
-        base_seqs = extract_multilayer_sequences(backend, model, tokenizer, base_texts, all_layers)
-        foil_seqs = extract_multilayer_sequences(backend, model, tokenizer, foil_texts, all_layers) if foil_texts else {l: [] for l in all_layers}
-        doff_seqs = extract_multilayer_sequences(backend, model, tokenizer, d_off_prompts, all_layers)
-        sh_long_seqs = extract_multilayer_sequences(backend, model, tokenizer, shell_long_texts, self.probe_layers)
-        sh_short_seqs = extract_multilayer_sequences(backend, model, tokenizer, shell_short_texts, self.probe_layers)
-
-        def _extract_triplet_arrays(seqs_by_l: Mapping[int, Sequence[np.ndarray]], l_int: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-            fulls, leads, lasts = [], [], []
-            for s in seqs_by_l[l_int]:
-                fm, lm, lv = _pool_seq_mean_and_lead(
-                    s, skip_prefix=self.skip_prefix_positions, lead_k=self.lead_tokens_k
+        # Resolve layers: either via generation-free V3 Auto Golden Layer Finder or explicit + linear guard
+        auto_discovery_dict: Optional[Dict[str, Any]] = None
+        if self.auto_layers:
+            discovery, _lf_bundle = discover_golden_layers(
+                backend,
+                model,
+                tokenizer,
+                pairs=pos_and_neu,
+                d_off_prompts=d_off_prompts,
+                lang=inputs["lang"],
+                model_repo=model_repo,
+                backbone_key=backbone_key,
+                model_config=model_config,
+                attention_policy=self.attention_policy,
+                cache_dir=self.layer_cache_dir,
+                skip_prefix_positions=self.skip_prefix_positions,
+                outlier_multiplier=self.outlier_multiplier,
+            )
+            relay = discovery.recommended_relay_layers
+            if not relay:
+                raise ValueError("Auto Golden Layer Finder returned empty recommended_relay_layers.")
+            eff_probe_layers = (int(relay[0]),)
+            eff_steer_layers = tuple(int(l) for l in relay)
+            self.probe_layers = eff_probe_layers
+            self.steer_layers = eff_steer_layers
+            auto_discovery_dict = discovery.to_dict()
+        else:
+            eff_probe_layers = self.probe_layers
+            eff_steer_layers = self.steer_layers
+            if model is not None:
+                if backend is not None and callable(getattr(backend, "list_all_layer_types", None)):
+                    try:
+                        layer_types = backend.list_all_layer_types(
+                            model, model_config=model_config, backbone_key=backbone_key
+                        )
+                    except TypeError:
+                        layer_types = backend.list_all_layer_types(model)
+                else:
+                    layer_types = list_all_layer_types(
+                        model, model_config=model_config, backbone_key=backbone_key
+                    )
+                assert_no_linear_attention_layers(
+                    sorted(set(eff_probe_layers) | set(eff_steer_layers)),
+                    layer_types,
+                    context="ValueForestAttitudeAssembler",
                 )
-                fulls.append(fm)
-                leads.append(lm)
-                lasts.append(lv)
-            return np.stack(fulls, axis=0), np.stack(leads, axis=0), np.stack(lasts, axis=0)
 
-        scene_mean_by_l: Dict[int, np.ndarray] = {}
-        scene_last_by_l: Dict[int, np.ndarray] = {}
-        persona_mean_by_l: Dict[int, np.ndarray] = {}
-        persona_lead_by_l: Dict[int, np.ndarray] = {}
-        base_mean_by_l: Dict[int, np.ndarray] = {}
-        base_lead_by_l: Dict[int, np.ndarray] = {}
-        foil_mean_by_l: Dict[int, np.ndarray] = {}
-        foil_lead_by_l: Dict[int, np.ndarray] = {}
-        doff_mean_by_l: Dict[int, np.ndarray] = {}
-        doff_last_by_l: Dict[int, np.ndarray] = {}
+        eff_alpha_res = {l: self.alpha_res_by_layer.get(l, 1.0) for l in eff_steer_layers}
+        eff_max_delta = {l: self.max_delta_ratio_by_layer.get(l, 0.20) for l in eff_steer_layers}
 
-        for l in all_layers:
-            sm, _, slast = _extract_triplet_arrays(scene_seqs, l)
-            pm, pl, _ = _extract_triplet_arrays(persona_seqs, l)
-            bm, bl, _ = _extract_triplet_arrays(base_seqs, l)
-            dm, _, dlast = _extract_triplet_arrays(doff_seqs, l)
-            scene_mean_by_l[l] = sm
-            scene_last_by_l[l] = slast
-            persona_mean_by_l[l] = pm
-            persona_lead_by_l[l] = pl
-            base_mean_by_l[l] = bm
-            base_lead_by_l[l] = bl
-            doff_mean_by_l[l] = dm
-            doff_last_by_l[l] = dlast
-            if foil_seqs[l]:
-                fm, fl, _ = _extract_triplet_arrays(foil_seqs, l)
-                foil_mean_by_l[l] = fm
-                foil_lead_by_l[l] = fl
+        all_layers = sorted(set(eff_probe_layers) | set(eff_steer_layers))
+        primary_dst_layer = eff_steer_layers[len(eff_steer_layers) // 2]
+
+        # Chat-aligned capture: [u0, u1) user span + outlier guard, Tap A at u1, reply-only slicing!
+        cap = _capture_chat_scene_and_reply_activations(
+            backend,
+            model,
+            tokenizer,
+            pos_and_neu=pos_and_neu,
+            neg_foils=neg_foils,
+            d_off_prompts=d_off_prompts,
+            all_layers=all_layers,
+            probe_layers=eff_probe_layers,
+            shell_mode=self.shell_mode,
+            style_balanced_off=self.style_balanced_off,
+            shell_calibration_pairs=shell_calibration_pairs,
+            skip_prefix_positions=self.skip_prefix_positions,
+            lead_tokens_k=self.lead_tokens_k,
+            outlier_multiplier=self.outlier_multiplier,
+        )
+
+        scene_mean_by_l = cap["scene_mean_by_l"]
+        scene_tap_a_by_l = cap["scene_tap_a_by_l"]
+        persona_mean_by_l = cap["persona_mean_by_l"]
+        persona_lead_by_l = cap["persona_lead_by_l"]
+        base_mean_by_l = cap["base_mean_by_l"]
+        base_lead_by_l = cap["base_lead_by_l"]
+        foil_mean_by_l = cap["foil_mean_by_l"]
+        foil_lead_by_l = cap["foil_lead_by_l"]
+        doff_mean_by_l = cap["doff_mean_by_l"]
+        doff_tap_a_by_l = cap["doff_tap_a_by_l"]
+        doff_prefix_by_l = cap["doff_prefix_by_l"]
+        shell_long_by_l = cap["shell_long_by_l"]
+        shell_short_by_l = cap["shell_short_by_l"]
+        shell_tap_a_by_l = cap["shell_tap_a_by_l"]
+        shell_prefix_by_l = cap["shell_prefix_by_l"]
 
         d_model = int(scene_mean_by_l[all_layers[0]].shape[1])
 
-        # Stage-A: Otsu Divergence Sieve on primary_dst_layer
+        # Stage-A: Otsu Divergence Sieve on primary_dst_layer (strictly reply-only deltas)
         sieve_recs = [
             {
                 "pair_id": p.pair_id,
@@ -1434,10 +2057,10 @@ class ValueForestAttitudeAssembler(BaseAttitudeAssembler):
         div_id_set = set(sieve_res["divergent_pair_ids"])
         pid_to_idx = {p.pair_id: i for i, p in enumerate(pos_and_neu)}
 
-        # Per-layer format_axis_dst from sieved_neutral
+        # Per-layer format_axis_dst strictly from sieved_neutral (NEVER enters hard max_off!)
         sieved_neu_indices = [pid_to_idx[pid] for pid in sieve_res["sieved_neutral_pair_ids"]]
         format_axis_by_l: Dict[int, Optional[np.ndarray]] = {}
-        for l in self.steer_layers:
+        for l in eff_steer_layers:
             if sieved_neu_indices:
                 u_diffs = [
                     unit_vector_f64(persona_mean_by_l[l][i] - base_mean_by_l[l][i])
@@ -1457,71 +2080,159 @@ class ValueForestAttitudeAssembler(BaseAttitudeAssembler):
             min_cluster_size=min_cluster_size,
         )
 
-        # Estimate scene shell basis & probe projection matrices per probe layer
+        # [BUG FIX - #053 Shell Mode (`c2a` Default vs `c1_c2a` Opt-In) & Full-D Woodbury-Fisher Probes]:
+        # (1) Problem Fixed: Unconditional Rank-2 `V_shell` projection raised literary `story_tech_fpr`
+        #     from `0.10` (`c2a`) to `0.40` (`c1_c2a`), while low-rank 32-dim PCA `U_bank` probe
+        #     re-normalization inflated off-domain cosines (`max_off` up to `0.89`).
+        # (2) Resolution Logic: Default `shell_mode="c2a"` emits zero-column `shell_by_l` without
+        #     running 48 shell-pair forward passes (`c1_c2a` fits Rank-2 `V_shell` for projection
+        #     ONLY, never deadzones). Under default `probe_space="full_d"`, set `U_bank_by_l[l]`
+        #     to empty `(0, 0)` and fit 1..3 unit-norm full-D Woodbury-Fisher prototypes per cluster
+        #     preserving natural layer RMS scale (NEVER dividing by `rms_l` before Fisher fitting).
+        # (3) Caveats: Sub-cluster partitioning is computed once on `eff_probe_layers[0]` so every
+        #     probe layer shares identical prototype count `P_c` per cluster.
         bg_mean_by_l: Dict[int, np.ndarray] = {}
         shell_by_l: Dict[int, np.ndarray] = {}
         U_bank_by_l: Dict[int, np.ndarray] = {}
+        off_centered_by_l: Dict[int, np.ndarray] = {}
         style_neutral_by_l: Dict[int, np.ndarray] = {}
+        prefix_off_cal_by_l: Dict[int, np.ndarray] = {}
+        tap_a_off_by_l: Dict[int, np.ndarray] = {}
 
         div_indices = [pid_to_idx[pid] for pid in sieve_res["divergent_pair_ids"]]
-        for l in self.probe_layers:
-            bg = np.mean(doff_mean_by_l[l], axis=0)
+        use_style_bal = bool(self.probe_space == "full_d" and self.style_balanced_off)
+        for l in eff_probe_layers:
+            has_shell_pairs = (l in shell_long_by_l) and (l in shell_short_by_l)
+            if use_style_bal and has_shell_pairs:
+                sh_cat = np.concatenate([shell_long_by_l[l], shell_short_by_l[l]], axis=0)
+                style_neutral_by_l[l] = sh_cat
+                off_fit = np.concatenate([doff_mean_by_l[l], sh_cat], axis=0)
+                pref_blocks = []
+                if doff_prefix_by_l[l].shape[0] > 0:
+                    pref_blocks.append(doff_prefix_by_l[l])
+                if l in shell_prefix_by_l and shell_prefix_by_l[l].shape[0] > 0:
+                    pref_blocks.append(shell_prefix_by_l[l])
+                prefix_off_cal_by_l[l] = (
+                    np.concatenate(pref_blocks, axis=0)
+                    if pref_blocks
+                    else np.zeros((0, d_model), dtype=np.float64)
+                )
+                if l in shell_tap_a_by_l and shell_tap_a_by_l[l].shape[0] > 0:
+                    tap_a_off_by_l[l] = np.concatenate([doff_tap_a_by_l[l], shell_tap_a_by_l[l]], axis=0)
+                else:
+                    tap_a_off_by_l[l] = doff_tap_a_by_l[l]
+            else:
+                off_fit = doff_mean_by_l[l]
+                prefix_off_cal_by_l[l] = doff_prefix_by_l[l]
+                tap_a_off_by_l[l] = doff_tap_a_by_l[l]
+
+            bg = np.mean(off_fit, axis=0)
             bg_mean_by_l[l] = bg.astype(np.float32)
 
-            if sh_long_seqs[l] and sh_short_seqs[l]:
-                sl_m, _, _ = _extract_triplet_arrays(sh_long_seqs, l)
-                ss_m, _, _ = _extract_triplet_arrays(sh_short_seqs, l)
-                sh_basis = estimate_scene_shell_basis(sl_m, ss_m, max_rank=self.shell_max_rank)
-                style_neutral_by_l[l] = np.concatenate([sl_m, ss_m], axis=0)
+            if self.shell_mode == "c1_c2a" and has_shell_pairs:
+                sh_basis = estimate_scene_shell_basis(
+                    shell_long_by_l[l], shell_short_by_l[l], max_rank=self.shell_max_rank
+                )
             else:
                 sh_basis = np.zeros((d_model, 0), dtype=np.float64)
             shell_by_l[l] = sh_basis.astype(np.float32)
 
-            # Build probe subspace U_bank [D, d_proj] spanning divergent scenes centered on bg_mean
-            X_div = scene_mean_by_l[l][div_indices] - bg[None, :]
+            off_c = off_fit - bg[None, :]
             if sh_basis.shape[1] > 0:
-                X_div = project_out_orthonormal(X_div, sh_basis)
-            _, s_u, vt_u = np.linalg.svd(X_div, full_matrices=False)
-            d_proj = max(1, min(self.probe_dim, vt_u.shape[0], d_model))
-            u_cols = [vt_u[j] for j in range(d_proj) if s_u[j] > 1e-8]
-            if not u_cols:
-                u_cols = [np.eye(d_model, dtype=np.float64)[:, 0]]
-            Q_u = orthonormalize_columns(u_cols)
-            U_bank_by_l[l] = Q_u.astype(np.float32)
+                off_c = project_out_orthonormal(off_c, sh_basis)
+            off_centered_by_l[l] = off_c
 
-        # Build per-cluster prototypes in U_bank space & residual steer slices
-        cluster_protos_by_l: Dict[int, List[np.ndarray]] = {l: [] for l in self.probe_layers}
-        pos_vecs_by_cl_by_l: Dict[int, Dict[int, np.ndarray]] = {l: {} for l in self.probe_layers}
+            if self.probe_space == "full_d":
+                U_bank_by_l[l] = np.zeros((0, 0), dtype=np.float32)
+            else:
+                X_div = scene_mean_by_l[l][div_indices] - bg[None, :]
+                if sh_basis.shape[1] > 0:
+                    X_div = project_out_orthonormal(X_div, sh_basis)
+                _, s_u, vt_u = np.linalg.svd(X_div, full_matrices=False)
+                d_proj = max(1, min(self.probe_dim, vt_u.shape[0], d_model))
+                u_cols = [vt_u[j] for j in range(d_proj) if s_u[j] > 1e-8]
+                if not u_cols:
+                    u_cols = [np.eye(d_model, dtype=np.float64)[:, 0]]
+                Q_u = orthonormalize_columns(u_cols)
+                U_bank_by_l[l] = Q_u.astype(np.float32)
+
+        # Build per-cluster prototypes (Full-D Woodbury-Fisher multi-prototype OR legacy subspace)
+        cluster_protos_by_l: Dict[int, List[np.ndarray]] = {l: [] for l in eff_probe_layers}
+        pos_vecs_by_cl_by_l: Dict[int, Dict[int, np.ndarray]] = {l: {} for l in eff_probe_layers}
+        pos_subgroups_by_cl_by_l: Dict[int, Dict[int, List[np.ndarray]]] = {
+            l: {} for l in eff_probe_layers
+        }
         cluster_indices_by_cid: Dict[int, List[int]] = {}
         sorted_nodes = sorted(topology.nodes, key=lambda n: n.cluster_id)
+        primary_probe_l = eff_probe_layers[0]
 
         for node in sorted_nodes:
             cid = node.cluster_id
             idxs = [pid_to_idx[pid] for pid in cluster_to_pids[cid] if pid in pid_to_idx]
             cluster_indices_by_cid[cid] = idxs
-            for l in self.probe_layers:
-                vecs = scene_mean_by_l[l][idxs]
-                pos_vecs_by_cl_by_l[l][cid] = vecs
-                bg64 = bg_mean_by_l[l].astype(np.float64)
-                sh64 = shell_by_l[l].astype(np.float64)
-                U64 = U_bank_by_l[l].astype(np.float64)
-                x = vecs - bg64[None, :]
-                if sh64.shape[1] > 0:
-                    x = project_out_orthonormal(x, sh64)
-                z = x @ U64
-                proto = unit_vector_f64(np.mean(z, axis=0))[None, :]
-                cluster_protos_by_l[l].append(proto.astype(np.float32))
 
-        # Calibrate union-bound deadzones strictly from PURE OBJECTIVE D_off + style_neutral (NEVER sieved_neutral!)
+            if self.probe_space == "full_d":
+                # Determine deterministic subgroups ONCE on primary_probe_l so P_c matches across layers
+                bg0 = bg_mean_by_l[primary_probe_l].astype(np.float64)
+                sh0 = shell_by_l[primary_probe_l].astype(np.float64)
+                x0 = scene_mean_by_l[primary_probe_l][idxs] - bg0[None, :]
+                if sh0.shape[1] > 0:
+                    x0 = project_out_orthonormal(x0, sh0)
+                subgroups = _partition_cluster_subgroups(
+                    x0, max_protos_per_cluster=self.max_protos_per_cluster, min_subgroup_size=3
+                )
+                for l in eff_probe_layers:
+                    vecs = scene_mean_by_l[l][idxs]
+                    pos_vecs_by_cl_by_l[l][cid] = vecs
+                    bg64 = bg_mean_by_l[l].astype(np.float64)
+                    sh64 = shell_by_l[l].astype(np.float64)
+                    x_c = vecs - bg64[None, :]
+                    if sh64.shape[1] > 0:
+                        x_c = project_out_orthonormal(x_c, sh64)
+
+                    proto_rows: List[np.ndarray] = []
+                    sub_raw_vecs: List[np.ndarray] = []
+                    for sg in subgroups:
+                        # Natural layer RMS scale preserved — NEVER divide by rms_l!
+                        w_dir = fit_woodbury_fisher_direction(x_c[sg], off_centered_by_l[l])
+                        proto_rows.append(w_dir.astype(np.float32))
+                        sub_raw_vecs.append(vecs[sg])
+                    cluster_protos_by_l[l].append(
+                        np.ascontiguousarray(np.stack(proto_rows, axis=0), dtype=np.float32)
+                    )
+                    pos_subgroups_by_cl_by_l[l][cid] = sub_raw_vecs
+            else:
+                for l in eff_probe_layers:
+                    vecs = scene_mean_by_l[l][idxs]
+                    pos_vecs_by_cl_by_l[l][cid] = vecs
+                    bg64 = bg_mean_by_l[l].astype(np.float64)
+                    sh64 = shell_by_l[l].astype(np.float64)
+                    U64 = U_bank_by_l[l].astype(np.float64)
+                    x = vecs - bg64[None, :]
+                    if sh64.shape[1] > 0:
+                        x = project_out_orthonormal(x, sh64)
+                    z = x @ U64
+                    proto = unit_vector_f64(np.mean(z, axis=0))[None, :]
+                    cluster_protos_by_l[l].append(proto.astype(np.float32))
+
+        # Calibrate union-bound deadzones from D_off (+ disjoint style-balanced everyday pairs & causal prefixes;
+        # NEVER persona sieved_neutral!)
         dz_pack = calibrate_union_bound_deadzones(
             cluster_protos_by_l,
             bg_mean_by_l,
             U_bank_by_l,
             shell_by_l,
             d_off_vecs_by_layer=doff_mean_by_l,
-            style_neutral_vecs_by_layer=style_neutral_by_l,
+            d_off_prefix_vecs_by_layer=prefix_off_cal_by_l,
+            style_neutral_vecs_by_layer=style_neutral_by_l if use_style_bal else None,
+            style_balanced_off=use_style_bal,
             deadzone_extra_margin=self.deadzone_extra_margin,
+            gate_scale_multiplier=self.gate_scale_multiplier,
+            min_scale=0.10 if self.probe_space == "full_d" else 0.15,
             pos_vecs_by_cluster_by_layer=pos_vecs_by_cl_by_l,
+            pos_subgroups_by_cluster_by_layer=(
+                pos_subgroups_by_cl_by_l if self.probe_space == "full_d" else None
+            ),
         )
 
         # Build MultiLayerValueTreeCluster list with zero-SAE ResidualSteerSlices
@@ -1530,7 +2241,7 @@ class ValueForestAttitudeAssembler(BaseAttitudeAssembler):
             cid = node.cluster_id
             idxs = cluster_indices_by_cid[cid]
             res_slices: Dict[int, ResidualSteerSlice] = {}
-            for l in self.steer_layers:
+            for l in eff_steer_layers:
                 res_slices[l] = mine_residual_steer_slice(
                     layer=l,
                     pos_persona_vecs=persona_mean_by_l[l][idxs],
@@ -1544,7 +2255,7 @@ class ValueForestAttitudeAssembler(BaseAttitudeAssembler):
                     suppress_rank=self.suppress_rank,
                     alpha_res=1.0,
                     beta_suppress=self.beta_suppress,
-                    max_delta_ratio=self.max_delta_ratio_by_layer[l],
+                    max_delta_ratio=eff_max_delta[l],
                 )
             rc = np.mean(
                 persona_mean_by_l[primary_dst_layer][idxs] - base_mean_by_l[primary_dst_layer][idxs],
@@ -1554,7 +2265,7 @@ class ValueForestAttitudeAssembler(BaseAttitudeAssembler):
                 MultiLayerValueTreeCluster(
                     cluster_id=cid,
                     name=node.node_id,
-                    prototypes_by_layer={l: cluster_protos_by_l[l][idx_n] for l in self.probe_layers},
+                    prototypes_by_layer={l: cluster_protos_by_l[l][idx_n] for l in eff_probe_layers},
                     deadzones_src=dz_pack["deadzones_per_cluster"][idx_n],
                     scales_src=dz_pack["scales_per_cluster"][idx_n],
                     reaction_centroid_dst=rc,
@@ -1568,34 +2279,60 @@ class ValueForestAttitudeAssembler(BaseAttitudeAssembler):
         tap_a_spec: Optional[TapAIntentionProbeSpec] = None
         if enable_tap_a:
             tap_a_spec = fit_tap_a_intention_probe(
-                probe_layers=self.probe_layers,
-                pos_tap_a_by_layer=scene_last_by_l,
-                d_off_tap_a_by_layer=doff_last_by_l,
+                probe_layers=eff_probe_layers,
+                pos_tap_a_by_layer=scene_tap_a_by_l,
+                d_off_tap_a_by_layer=tap_a_off_by_l,
                 cluster_indices_by_cid=cluster_indices_by_cid,
+                tap_a_mode="im_end",
                 deadzone_margin=self.deadzone_extra_margin,
+                gate_scale_multiplier=self.gate_scale_multiplier,
             )
 
         lead_anti_spec: Optional[LeadAntiCapitulationSpec] = None
         if enable_lead_anti:
-            shell_ranks = {l: int(shell_by_l[l].shape[1]) if l in shell_by_l else 0 for l in self.steer_layers}
+            # Only trigger zero-shell safety clamp when `c1_c2a` unexpectedly failed to extract
+            # V_shell on a probe layer (NOT when `c2a` intentionally omits V_shell, and NEVER
+            # checking steer_layers which aren't in shell_by_l!).
+            eff_shell_ranks: Optional[Dict[int, int]] = None
+            if self.shell_mode == "c1_c2a":
+                probe_ranks = [int(shell_by_l[l].shape[1]) for l in eff_probe_layers if l in shell_by_l]
+                min_probe_rank = min(probe_ranks) if probe_ranks else 0
+                eff_shell_ranks = {l: min_probe_rank for l in eff_steer_layers}
+
             lead_anti_spec = fit_forest_lead_anti_capitulation_spec(
-                layers=self.steer_layers,
-                pos_lead_vecs_by_layer={l: persona_lead_by_l[l][div_indices] for l in self.steer_layers},
-                base_lead_vecs_by_layer={l: base_lead_by_l[l][div_indices] for l in self.steer_layers},
-                foil_lead_vecs_by_layer={l: foil_lead_by_l[l] for l in self.steer_layers if l in foil_lead_by_l},
+                layers=eff_steer_layers,
+                pos_lead_vecs_by_layer={l: persona_lead_by_l[l][div_indices] for l in eff_steer_layers},
+                base_lead_vecs_by_layer={l: base_lead_by_l[l][div_indices] for l in eff_steer_layers},
+                foil_lead_vecs_by_layer={l: foil_lead_by_l[l] for l in eff_steer_layers if l in foil_lead_by_l},
                 format_axis_by_layer=format_axis_by_l,
-                shell_rank_by_layer=shell_ranks,
+                shell_rank_by_layer=eff_shell_ranks,
                 gamma_lead=self.gamma_lead,
                 margin_quantile=self.margin_quantile,
                 lead_tokens_k=self.lead_tokens_k,
                 include_prefill_last_token=True,
-                max_delta_ratio_by_layer={l: max(0.28, self.max_delta_ratio_by_layer[l]) for l in self.steer_layers},
+                max_delta_ratio_by_layer={l: max(0.28, eff_max_delta[l]) for l in eff_steer_layers},
             )
+
+        eff_gate_act = "tanh" if self.probe_space == "full_d" else "linear"
+        bank_meta: Dict[str, Any] = {
+            "sieved_neutral_excluded_from_hard_deadzone": True,
+            "style_balanced_off": bool(self.style_balanced_off),
+            "gate_scale_multiplier": float(self.gate_scale_multiplier),
+            "zero_sae": True,
+            "shell_mode": self.shell_mode,
+            "probe_space": self.probe_space,
+            "gate_activation": eff_gate_act,
+            "otsu_threshold": float(sieve_res["otsu_threshold"]),
+            "format_axis_coherence": float(sieve_res["format_axis_coherence"]),
+            "deadzone_diagnostics": dz_pack["diagnostics"],
+        }
+        if auto_discovery_dict is not None:
+            bank_meta["auto_layer_discovery"] = auto_discovery_dict
 
         raw_bank = MultiLayerValueTreeBank(
             persona_id=persona_id,
-            probe_layers=self.probe_layers,
-            steer_layers=self.steer_layers,
+            probe_layers=eff_probe_layers,
+            steer_layers=eff_steer_layers,
             d_model=d_model,
             clusters=clusters,
             bg_mean_probe_by_layer=bg_mean_by_l,
@@ -1604,34 +2341,46 @@ class ValueForestAttitudeAssembler(BaseAttitudeAssembler):
             deadzones_bank_src=dz_pack["deadzones_bank_src"],
             scales_bank_src=dz_pack["scales_bank_src"],
             proto_cluster_map=dz_pack["proto_cluster_map"],
-            alpha_res_by_layer=self.alpha_res_by_layer,
-            max_delta_ratio_by_layer=self.max_delta_ratio_by_layer,
+            alpha_res_by_layer=eff_alpha_res,
+            max_delta_ratio_by_layer=eff_max_delta,
             model_repo=model_repo,
             carrier_mode="residual_low_rank",
             skip_prefix_positions=self.skip_prefix_positions,
+            cross_tree_mode=self.cross_tree_mode,
+            max_active_trees=self.max_active_trees,
+            outlier_multiplier=self.outlier_multiplier,
+            early_max_delta_ratio=self.early_max_delta_ratio,
+            probe_space=self.probe_space,
+            gate_activation=eff_gate_act,
             tap_a_spec=tap_a_spec,
             forest_topology=topology,
             lead_anti_spec=lead_anti_spec,
             apply_b_dec_to_input=False,
             softplus_floor=0.0,
-            metadata={
-                "sieved_neutral_excluded_from_hard_deadzone": True,
-                "zero_sae": True,
-                "otsu_threshold": float(sieve_res["otsu_threshold"]),
-                "format_axis_coherence": float(sieve_res["format_axis_coherence"]),
-            },
+            metadata=bank_meta,
         )
 
         # Top-down ancestor orthogonalization (#049)
         bank, ortho_diag = orthogonalize_forest_bank(raw_bank, topology)
         manifest_spec = export_cartridge_v2_6_attitude_coexistence_spec(
             bank,
-            lead_anti_rel_path="attitude/lead_anti_capitulation.safetensors" if lead_anti_spec is not None else None,
+            lead_anti_rel_path="attitude/value_forest_lead_anti.safetensors"
+            if lead_anti_spec is not None
+            else None,
         )
         validate_attitude_v2_6_contract(manifest_spec, precision=precision)
 
-        compile_report = {
+        compile_report: Dict[str, Any] = {
             "persona_id": persona_id,
+            "probe_layers": list(eff_probe_layers),
+            "steer_layers": list(eff_steer_layers),
+            "shell_mode": self.shell_mode,
+            "probe_space": self.probe_space,
+            "gate_activation": eff_gate_act,
+            "cross_tree_mode": self.cross_tree_mode,
+            "max_active_trees": self.max_active_trees,
+            "outlier_multiplier": self.outlier_multiplier,
+            "early_max_delta_ratio": self.early_max_delta_ratio,
             "input_counts": dict(inputs["counts"]),
             "hydrated_from_blind_cache": int(inputs["hydrated_from_blind_cache"]),
             "blind_base_generation": blind_gen_stats,
@@ -1641,7 +2390,10 @@ class ValueForestAttitudeAssembler(BaseAttitudeAssembler):
                 "otsu_threshold": float(sieve_res["otsu_threshold"]),
                 "format_axis_coherence": float(sieve_res["format_axis_coherence"]),
                 "sieved_neutral_excluded_from_hard_deadzone": True,
+                "style_balanced_off": bool(self.style_balanced_off),
+                "gate_scale_multiplier": float(self.gate_scale_multiplier),
             },
+            "deadzone_diagnostics": dz_pack["diagnostics"],
             "forest": {
                 "num_trees": int(topology.num_trees),
                 "num_nodes": int(topology.num_nodes),
@@ -1651,6 +2403,7 @@ class ValueForestAttitudeAssembler(BaseAttitudeAssembler):
             "ancestor_ortho": ortho_diag,
             "lead_anti_enabled": lead_anti_spec is not None,
             "lead_anti_metadata": dict(lead_anti_spec.metadata) if lead_anti_spec is not None else None,
+            "auto_layer_discovery": auto_discovery_dict,
         }
 
         return {
@@ -1660,6 +2413,67 @@ class ValueForestAttitudeAssembler(BaseAttitudeAssembler):
             "manifest_spec": manifest_spec,
             "compile_report": compile_report,
         }
+
+
+def export_slot3_zero_sae_slice(
+    bank: MultiLayerValueTreeBank,
+    output_dir: str,
+    *,
+    lead_anti_spec: Optional[LeadAntiCapitulationSpec] = None,
+    filename: str = "value_forest.safetensors",
+    precision: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Export production zero-SAE Slot 3 ValueForest slice to `<output_dir>/attitude/`:
+      - `attitude/<filename>` + `<stem>_config.json`
+      - Optional `attitude/<stem>_lead_anti.safetensors` + `_config.json`
+      - Validated v2.6 `manifest_spec` (`attitude/manifest_slot3.json`).
+    """
+    if not isinstance(bank, MultiLayerValueTreeBank):
+        raise TypeError(f"Expected MultiLayerValueTreeBank, got {type(bank).__name__}.")
+    if precision is not None:
+        validate_v2_1_precision(str(precision))
+
+    fname = str(filename or "value_forest.safetensors").strip()
+    if not fname.lower().endswith(".safetensors"):
+        fname = fname + ".safetensors"
+    stem = fname[: -len(".safetensors")]
+
+    att_dir = os.path.join(str(output_dir), "attitude")
+    os.makedirs(att_dir, exist_ok=True)
+
+    bank_st_path, bank_cfg_path = bank.save_safetensors(os.path.join(att_dir, fname))
+
+    eff_lead = lead_anti_spec if lead_anti_spec is not None else bank.lead_anti_spec
+    lead_st_path: Optional[str] = None
+    lead_cfg_path: Optional[str] = None
+    lead_rel_path: Optional[str] = None
+    if eff_lead is not None:
+        lead_fname = f"{stem}_lead_anti.safetensors"
+        lead_rel_path = f"attitude/{lead_fname}"
+        lead_st_path, lead_cfg_path = eff_lead.save_safetensors(os.path.join(att_dir, lead_fname))
+
+    manifest_spec = export_cartridge_v2_6_attitude_coexistence_spec(
+        bank,
+        rel_safetensors_path=f"attitude/{fname}",
+        lead_anti_rel_path=lead_rel_path,
+    )
+    validate_attitude_v2_6_contract(manifest_spec, precision=precision)
+
+    manifest_spec_path = os.path.join(att_dir, "manifest_slot3.json")
+    with open(manifest_spec_path, "w", encoding="utf-8") as f:
+        json.dump(manifest_spec, f, ensure_ascii=False, indent=2)
+
+    return {
+        "output_dir": str(output_dir),
+        "attitude_dir": att_dir,
+        "bank_safetensors_path": bank_st_path,
+        "bank_config_path": bank_cfg_path,
+        "lead_anti_safetensors_path": lead_st_path,
+        "lead_anti_config_path": lead_cfg_path,
+        "manifest_spec": manifest_spec,
+        "manifest_spec_path": manifest_spec_path,
+    }
 
 
 def compile_value_forest_attitude_bank(
@@ -1673,6 +2487,16 @@ def compile_value_forest_attitude_bank(
     blind_base_replies_path: Optional[str] = None,
     probe_layers: Sequence[int] = DEFAULT_ATTITUDE_PROBE_LAYERS,
     steer_layers: Sequence[int] = DEFAULT_ATTITUDE_STEER_LAYERS,
+    auto_layers: bool = False,
+    layer_cache_dir: Optional[str] = None,
+    attention_policy: str = "full_attention_only",
+    shell_mode: str = "c2a",
+    style_balanced_off: bool = True,
+    gate_scale_multiplier: float = 0.50,
+    cross_tree_mode: str = "winner_take_most",
+    max_active_trees: int = 2,
+    outlier_multiplier: float = 5.0,
+    early_max_delta_ratio: Optional[float] = 0.32,
     lang: str = "zh",
     model_repo: str = "Qwen/Qwen3-8B",
     precision: Optional[str] = None,
@@ -1682,6 +2506,16 @@ def compile_value_forest_attitude_bank(
     assembler = ValueForestAttitudeAssembler(
         probe_layers=probe_layers,
         steer_layers=steer_layers,
+        auto_layers=auto_layers,
+        layer_cache_dir=layer_cache_dir,
+        attention_policy=attention_policy,
+        shell_mode=shell_mode,
+        style_balanced_off=style_balanced_off,
+        gate_scale_multiplier=gate_scale_multiplier,
+        cross_tree_mode=cross_tree_mode,
+        max_active_trees=max_active_trees,
+        outlier_multiplier=outlier_multiplier,
+        early_max_delta_ratio=early_max_delta_ratio,
     )
     return assembler.compile_attitude_slot(
         recipes=(),
@@ -1701,8 +2535,10 @@ def compile_value_forest_attitude_bank(
 
 
 __all__ = [
+    "DEADZONE_EXTRA_MARGIN_FLOOR",
     "DEFAULT_ATTITUDE_PROBE_LAYERS",
     "DEFAULT_ATTITUDE_STEER_LAYERS",
+    "LEGAL_SHELL_MODES",
     "SCENE_SHELL_CALIBRATION_PAIRS",
     "STORY_WRAPPED_TECH_PROMPTS",
     "ValueForestAttitudeAssembler",
@@ -1710,6 +2546,7 @@ __all__ = [
     "calibrate_union_bound_deadzones",
     "compile_value_forest_attitude_bank",
     "estimate_scene_shell_basis",
+    "export_slot3_zero_sae_slice",
     "fit_forest_lead_anti_capitulation_spec",
     "fit_tap_a_intention_probe",
     "is_neutral_anchor_pair",
