@@ -402,11 +402,34 @@ class TestConceptAtlasV2SerializationAndCharter(unittest.TestCase):
             cfg_dict = atlas.to_config_dict()
             cfg_dict.pop("tensor_layout", None)
             cfg_dict["absorption_policy"]["mode"] = "naive_topk_concat"  # upstream alias test
+            cfg_dict["gray_zone_policy"] = {
+                "curve_mode": "hard_gate",
+                "gray_zone_min": 0.35,
+                "full_zone_min": 0.50,
+                "length_norm_eta": 0.0,
+            }
+            cfg_dict["focus_policy"]["gray_zone_isolation_mode"] = "strict_no_write"
             cfg_path.write_text(json.dumps(cfg_dict, ensure_ascii=False, indent=2), encoding="utf-8")
 
             reloaded = load_concept_atlas_v2_safetensors(st_path)
             self.assertEqual(reloaded.num_capsules, 2)
             self.assertEqual(reloaded.absorption_policy.mode, "none")
+            self.assertEqual(reloaded.gray_zone_policy.get("curve_mode"), "hard_gate")
+            self.assertEqual(reloaded.gray_zone_policy.get("length_norm_eta"), 0.0)
+            self.assertEqual(reloaded.focus_policy.gray_zone_isolation_mode, "strict_no_write")
+            sec_up = export_concept_atlas_v2_manifest_section(reloaded)
+            self.assertEqual(sec_up["gray_zone_policy"]["curve_mode"], "hard_gate")
+            self.assertEqual(sec_up["focus_policy"]["gray_zone_isolation_mode"], "strict_no_write")
+
+            # Legacy v2.4 config lacking `#054` optional fields falls back cleanly to safe defaults
+            cfg_dict.pop("gray_zone_policy", None)
+            cfg_dict["focus_policy"].pop("gray_zone_isolation_mode", None)
+            cfg_path.write_text(json.dumps(cfg_dict, ensure_ascii=False, indent=2), encoding="utf-8")
+            reloaded_legacy = load_concept_atlas_v2_safetensors(st_path)
+            self.assertEqual(reloaded_legacy.gray_zone_policy.get("curve_mode"), "hard_gate")
+            self.assertEqual(reloaded_legacy.gray_zone_policy.get("length_norm_eta"), 0.0)
+            self.assertEqual(reloaded_legacy.focus_policy.gray_zone_isolation_mode, "strict_no_write")
+
             np.testing.assert_allclose(reloaded.proto_vecs, atlas.proto_vecs, atol=1e-6)
             np.testing.assert_allclose(
                 reloaded.dual_chunks_by_layer[18], atlas.dual_chunks_by_layer[18], atol=1e-6

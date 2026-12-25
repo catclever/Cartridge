@@ -1947,6 +1947,7 @@ class MultiSlotFocusPolicy:
     carryover_threshold: float = 0.35
     tech_veto_flush: bool = True
     topic_switch_flush: bool = True
+    gray_zone_isolation_mode: str = "strict_no_write"
     anaphora_cues: Tuple[str, ...] = (
         "他", "她", "他们", "她们", "他们俩", "两人", "俩人", "那件事", "那场",
         "那个", "它", "后来", "之后", "当时", "为什么", "怎么", "结果", "然后",
@@ -1960,6 +1961,7 @@ class MultiSlotFocusPolicy:
             "carryover_threshold": float(self.carryover_threshold),
             "tech_veto_flush": bool(self.tech_veto_flush),
             "topic_switch_flush": bool(self.topic_switch_flush),
+            "gray_zone_isolation_mode": str(self.gray_zone_isolation_mode or "strict_no_write"),
             "anaphora_cues": list(self.anaphora_cues),
         }
 
@@ -1971,6 +1973,9 @@ class MultiSlotFocusPolicy:
             carryover_threshold=float(payload.get("carryover_threshold", 0.35)),
             tech_veto_flush=bool(payload.get("tech_veto_flush", True)),
             topic_switch_flush=bool(payload.get("topic_switch_flush", True)),
+            gray_zone_isolation_mode=str(
+                payload.get("gray_zone_isolation_mode", "strict_no_write") or "strict_no_write"
+            ),
             anaphora_cues=tuple(payload.get("anaphora_cues") or cls().anaphora_cues),
         )
 
@@ -2188,6 +2193,9 @@ class ConceptAtlasV2Config:
     absorption_policy: DynamicAbsorptionPolicy = field(default_factory=DynamicAbsorptionPolicy)
     one_hop_policy: OneHopFollowPolicy = field(default_factory=OneHopFollowPolicy)
     focus_policy: MultiSlotFocusPolicy = field(default_factory=MultiSlotFocusPolicy)
+    gray_zone_policy: Dict[str, Any] = field(
+        default_factory=lambda: {"curve_mode": "hard_gate", "length_norm_eta": 0.0}
+    )
     fade_schedule: GearboxFadeSchedule = field(
         default_factory=lambda: GearboxFadeSchedule(fade_start_step=None)
     )
@@ -2354,6 +2362,9 @@ class ConceptAtlasV2Config:
             "absorption_policy": self.absorption_policy.to_dict(),
             "one_hop_policy": self.one_hop_policy.to_dict(),
             "focus_policy": self.focus_policy.to_dict(),
+            "gray_zone_policy": dict(
+                self.gray_zone_policy or {"curve_mode": "hard_gate", "length_norm_eta": 0.0}
+            ),
             "fade_schedule": {
                 "fade_start_step": self.fade_schedule.fade_start_step,
                 "fade_biases": [float(b) for b in self.fade_schedule.fade_biases],
@@ -2671,6 +2682,9 @@ def load_concept_atlas_v2_safetensors(path: Union[str, Path]) -> ConceptAtlasV2C
         absorption_policy=DynamicAbsorptionPolicy.from_dict(cfg.get("absorption_policy") or {}),
         one_hop_policy=OneHopFollowPolicy.from_dict(cfg.get("one_hop_policy") or {}),
         focus_policy=MultiSlotFocusPolicy.from_dict(cfg.get("focus_policy") or {}),
+        gray_zone_policy=dict(
+            cfg.get("gray_zone_policy") or {"curve_mode": "hard_gate", "length_norm_eta": 0.0}
+        ),
         fade_schedule=fade_sched,
         metadata=dict(cfg.get("metadata") or {}),
     )
@@ -3007,6 +3021,9 @@ def merge_concept_atlas_v2_configs(
         absorption_policy=DynamicAbsorptionPolicy.from_dict(anchor.absorption_policy.to_dict()),
         one_hop_policy=OneHopFollowPolicy.from_dict(anchor.one_hop_policy.to_dict()),
         focus_policy=MultiSlotFocusPolicy.from_dict(anchor.focus_policy.to_dict()),
+        gray_zone_policy=dict(
+            anchor.gray_zone_policy or {"curve_mode": "hard_gate", "length_norm_eta": 0.0}
+        ),
         fade_schedule=GearboxFadeSchedule(
             fade_start_step=anchor.fade_schedule.fade_start_step,
             fade_biases=anchor.fade_schedule.fade_biases,
@@ -3062,6 +3079,9 @@ def export_concept_atlas_v2_manifest_section(
         "absorption_policy": cfg.absorption_policy.to_dict(),
         "one_hop_policy": cfg.one_hop_policy.to_dict(),
         "focus_policy": cfg.focus_policy.to_dict(),
+        "gray_zone_policy": dict(
+            cfg.gray_zone_policy or {"curve_mode": "hard_gate", "length_norm_eta": 0.0}
+        ),
         "num_capsules": cfg.num_capsules,
         "source_pack_counts": cfg.source_pack_counts(),
         "auto_index_terms": len(cfg.auto_index.term_to_capsules),
