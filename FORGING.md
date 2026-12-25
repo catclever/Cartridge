@@ -1,22 +1,22 @@
-# Cartridge v2.6 制卡机制技术白皮书（Card-Forging Guide）
+# Cartridge v2.7 制卡机制技术白皮书（Card-Forging Guide）
 
 > **边界说明**  
-> 1. 本文档聚焦 **Cartridge v2.6 卡带侧四真槽制卡全链路机制**（总控编排、`BookSoulLedger` 双槽母库、槽 1 `Style`、槽 2 零合成 `Cognition`、槽 3 零-SAE `Attitude` 及 Mode A/B 共栖、槽 4 解耦炼囊与 `ConceptAtlas v2` 编译、Bundle 打包与出厂门禁）。  
-> 2. 对话器**通用机身层**（`chassis/` 与 `pipeline/runtime/` 中的交互引擎）仍在持续演进升级中，由机身侧独立维护，本文暂不展开机身内部实现。  
-> 3. 旧版 `v2.1` 静态 `Logic/Concept` 槽、`v2.2` 第 5 槽 `bridges` 及 `v2.3` `faceted_concepts` PoC 已退居历史兼容层，不再属于现行 `v2.6` 制卡体系。
+> 1. 本文档聚焦 **Cartridge v2.7 卡带侧四真槽制卡全链路机制**（总控编排、`BookSoulLedger` 双槽母库、槽 1 单 `L24` 低冲突 `Style`、槽 2 零摘要整书 `BookActivator` / 零合成多话题 `Cognition`、槽 3 零-SAE `Value Forest` + 自动寻层与 `c2a_tapa_bal` 标定及 Mode A 1D 动态正交 / Mode B 错层共栖、槽 4 解耦炼囊与 `ConceptAtlas v2` 编译、Bundle 打包与出厂门禁）。  
+> 2. 对话器**通用机身层**（`chassis/` 与 `pipeline/runtime/` 中的 `Gearbox v2` 纯格式差值离合器与 4 个人称预设）由机身侧独立维护（原 `#046` 实验性 `ISM` 视角阀已于 `#048` 彻底剥离），本文暂不展开机身内部实现。  
+> 3. 旧版 `v2.1` 静态 `Logic/Concept` 槽、`v2.2` 第 5 槽 `bridges` 及 `v2.3` `faceted_concepts` PoC 已退居历史兼容层，不再属于现行 `v2.7` 制卡体系。
 
 ---
 
-## 1. 四真槽卡带正交架构（`v2.6`）
+## 1. 四真槽卡带正交架构（`v2.7`）
 
-LSA-Cartridge v2.6 将一部文学作品或角色世界观的正交人格资产拆分至四个互不干扰的卡带槽位，统一由 [`pipeline/forge.py`](pipeline/forge.py) 编排锻造，产出跨平台（Apple MLX / PyTorch CUDA）`manifest.json`（`"version": "2.6"`）+ `.safetensors` + `.jsonl` 卡带包：
+LSA-Cartridge v2.7 将一部文学作品或角色世界观的正交人格资产拆分至四个互不干扰的卡带槽位，统一由 [`pipeline/forge.py`](pipeline/forge.py) 编排锻造，产出跨平台（Apple MLX / PyTorch CUDA）`manifest.json`（`"version": "2.7"` 或 `"2.6"`）+ `.safetensors` + `.jsonl` 卡带包：
 
 | 槽位 | 名称 | 核心职责 | 现行实现模块 | 核心载体与编译规范 | 状态 |
 | :--- | :--- | :--- | :--- | :--- | :---: |
-| **槽 1** | **`Style`**（语言风格） | **怎么说话**：修辞质感、句法节奏、用词惯性 | `pipeline/miners/style_miner.py` + `soul_assembler.py` | 中文 `PP-MSAE B_delta [d_content, d_sae)`（`L18` thought + `L24` style）；英文全分区 `Qwen-Scope W64K` | ✅ 已投产 |
-| **槽 2** | **`Cognition`**（日常认知透镜） | **平时怎么看世界**：日常观察视角、隐喻直觉与归因习惯 | `pipeline/miners/cognition_multitopic.py` + `pipeline/runtime/slot2_cognition.py` | **零合成多话题残差引擎**（`BookSoulLedger` 供货、剥离 `V_lit`、慢路由因果 EMA、`D_off + tier_a_wiki` 死区；旧 SAE 仅留 `--legacy_sae_cognition` 回退） | ✅ 已投产 |
-| **槽 3** | **`Attitude`**（条件价值态度） | **遇事怎么选、爱憎什么**：冲突与价值张力下的因果立场与抗妥协 | `pipeline/miners/attitude/` + `pipeline/runtime/slot3_attitude.py` + `cohab_decoupling.py` | **零-SAE `Value Forest + Lead-Anti + Token-0`**（`L20` 探针、`L20/22/24` 操纵；`Mode A` 正交精装 / `Mode B` 错层热插拔） | ✅ 已投产 |
-| **槽 4** | **`Concepts v2`**（原子概念胶囊与图谱） | **知道什么**：时间线锁定的全书世界观底包与角色限知主观覆写 | `pipeline/miners/capsules/` + `pipeline/runtime/concept_atlas_v2.py` | 两阶段解耦炼囊（`world_base` + `persona_overlay`，8 维 Linter）+ **`concept_atlas_v2_4`**（Aho-Corasick + `packed_csr_v1` BLAS GEMM） | ✅ 已投产 |
+| **槽 1** | **`Style`**（语言风格） | **怎么说话**：修辞质感、句法节奏、用词惯性 | `pipeline/miners/style_miner.py` + `soul_assembler.py` | **单 `L24` 低冲突轻增益反鸡汤 SAE 切片**（`#037`：退出 `L18`、`group_a_active_only`, `alpha=0.65`, `max_delta_ratio=0.09`, `k=12`；中文 `PP-MSAE B_delta`，英文 `Qwen-Scope W64K`） | ✅ 已升级 v2.7 |
+| **槽 2** | **`Cognition`**（日常认知透镜） | **平时怎么看世界**：日常观察视角、隐喻直觉与归因习惯 | `pipeline/miners/cognition_book_activator.py` + `pipeline/runtime/book_activator.py`（及 `cognition_multitopic.py` / `slot2_cognition.py`） | **`v2.7` 零摘要整书 `BookActivator`**（`#046`，`--slot2_source book_activator`：零 LLM 滑窗聚类 + 认知/情节切面分流，仅认知切面入 `L18/20/22`）或 `BookSoulLedger` 零合成多话题引擎；双中心归零 + `Chat User-Span` 因果均值锁存（`#045`） | ✅ 已升级 v2.7 |
+| **槽 3** | **`Attitude`**（条件价值态度） | **遇事怎么选、爱憎什么**：冲突与价值张力下的因果立场与抗妥协 | `pipeline/miners/attitude/`（含 `layer_finder.py`）+ `pipeline/runtime/slot3_attitude.py` + `cohab_decoupling.py` | **零-SAE `Value Forest + Lead-Anti + Token-0`**（`WTM-sum` 锁定、`full-D Woodbury-Fisher c2a_tapa_bal` 标定 `#044`、支持跨模型零生成自动寻层；`Mode A` 1D `active_delta` 动态正交 `#045` / `Mode B` 错层热插拔） | ✅ 已升级 v2.7 |
+| **槽 4** | **`Concepts v2`**（原子概念胶囊与图谱） | **知道什么**：时间线锁定的全书世界观底包与角色限知主观覆写 | `pipeline/miners/capsules/` + `pipeline/runtime/concept_atlas_v2.py` | 两阶段解耦炼囊（`world_base` + `persona_overlay`，8 维 Linter 单句单事拆句）+ **`concept_atlas_v2_4`**（Aho-Corasick + `packed_csr_v1` BLAS GEMM + 自动子词/IDF + MMR 覆盖豁免 + `hard_gate` & `strict_no_write` `#047`） | ✅ 已升级 v2.7 |
 
 ---
 
@@ -39,10 +39,10 @@ flowchart TD
     ExtractGate -->|"是"| OutWork["写出 _work/extraction_summary.json 后退出 (零 GPU 开销)"]
     ExtractGate -->|"否"| P2["Phase 2-3: 语种嗅探 -> 按需加载 SAE 与冻结基座 (8-bit MLX / bf16 Torch)"]
 
-    P2 --> P4["Phase 4: Style SAE 切片 / Slot 2 多话题残差编译 / Slot 3 Value Forest + Lead-Anti 编译"]
-    P4 --> P4B["Phase 4b: Slot 2 x Slot 3 解耦共栖 (Mode A L20/22 正交+0.75x / Mode B L15/18 错层)"]
-    P4B --> P4C["Phase 4c: Slot 4 ConceptAtlas v2 零 FAQ 自索引编译 (packed_csr_v1)"]
-    P4C --> P5["Phase 5: bundle_io 写出 manifest v2.6、各槽 .safetensors 与原始数据快照"]
+    P2 --> P4["Phase 4: 单 L24 Style SAE / Slot 2 BookActivator 或多话题残差 / Slot 3 Value Forest + 自动寻层"]
+    P4 --> P4B["Phase 4b: Slot 2 x Slot 3 解耦共栖 (Mode A 运行时 1D active_delta 动态正交 / Mode B L15/18 错层)"]
+    P4B --> P4C["Phase 4c: Slot 4 ConceptAtlas v2 零 FAQ 自索引编译 (packed_csr_v1 + hard_gate)"]
+    P4C --> P5["Phase 5: bundle_io 写出 manifest v2.7/v2.6、各槽 .safetensors 与原始数据快照"]
     P5 --> P6["Phase 6: 出厂门禁 (零专名泄漏 / rep4 <= 0.02 / 通用 PPL & Pre-Assistant 胶囊防误触 <= 1.25)"]
 ```
 
@@ -77,79 +77,84 @@ flowchart TD
 
 ## 4. 分槽机制详解
 
-### 4.1 槽 1：`Style`（语言风格）
+### 4.1 槽 1：`Style`（单 `L24` 低冲突轻增益与反鸡汤重构，`#037`）
 - **文件**：`pipeline/miners/style_miner.py`、`pipeline/miners/soul_assembler.py`
-- **默认母炉映射（`pipeline/config.yaml`）**：
-  - 中文（`style_zh`）：`PP-MSAE L18`（`thought`）+ `PP-MSAE L24`（`style`），硬性锁定在 `B_delta [d_content, d_sae)` 分区；
-  - 英文（`style_en`）：`Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50`（`L18` + `L24`，全分区）。
-- **两步挖掘与实体黑名单**：抽原著金句并抽取专名 `entity_terms` -> 同义去风格化重写；跳过每句前 `skip_prefix=2` 个 Attention Sink token，候选特征 Top-12 token 中 `> 30%` 命中专名即拉黑。
-- **特征打分与单位化切片**：
-  $$\text{selectivity} = \frac{p_{\text{pos}} + 10^{-4}}{p_{\text{neg}} + 10^{-4}}, \quad \text{score} = \frac{\mu_{\text{pos}} - \mu_{\text{neg}}}{\sigma_{\text{neg}} + 10^{-6}} \cdot \ln(1 + \text{selectivity})$$
-  `float64` 下归一化 `W_dec` 选中列并将列范数同步吸收进 `W_enc / b_enc / theta / target_levels / band_width`，写入 `clamp_mode = "group_b_threshold_band"`。*(注：与 `v2.6` 全栈共栖时若觉 256+ tok 长生成复读略高，可在运行时通过 `--style_coeff` 温和下调或采用单层 `L24` 切片。)*
+- **默认母炉与层位收口（`pipeline/config.yaml` `forge.slot1_style`）**：
+  - 彻底退出 `L18 thought`（避免与 Slot 2/3/4 撞车），中英文统一收口至单高层 **`L24`**（中文 `PP-MSAE B_delta [d_content, d_sae)`；英文 `Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50` 全分区）；
+  - 出厂默认门控与轻增益：`clamp_mode = "group_a_active_only"`（杜绝亚阈值渗透与隐性 `softplus_floor`）、`alpha_pos = 0.65`、`max_delta_ratio = 0.09`、`num_features = 12`、`target_quantile = 0.65`。
+- **五重筛选与卫生护栏**：
+  1. 正则化池化 SNR（`sqrt(std_fn^2 + 0.25 * std_fp^2) + 0.5`）消除稀疏 JumpReLU 零方差奇点；
+  2. **反鸡汤负语域过滤**：硬剔除现代鸡汤语料及 `BookSoulLedger` 底座 `base_reply` 高激活轴（`cliche_rate > 0.035` 或 `cliche_ratio > 0.40`），并施加 `1 / (1 + 3.0 * cliche_ratio)` 排序惩罚；
+  3. **标点与高频吸引子隔离**：`find_punctuation_dominated_features`（`max_punct_hit_ratio = 0.45`）与 `max_pos_rate = 0.08` 彻底根除长生成复读回环；
+  4. **离群目标截断与中位数温缩**：剔除 `q_active / max(theta, 0.5) > 3.5` 尖峰特征，并对 `target_levels` 做 `<= 1.65 * median` 封顶；
+  5. **零隐性托底带宽**：`band_sigma = 0.50` 且 `bw <= 0.45 * max(theta, 1e-3)`，保证 `theta - bw > 0`。
 
-### 4.2 槽 2：`Cognition`（零合成多话题残差引擎）
-- **文件**：`pipeline/miners/cognition_multitopic.py`、`pipeline/runtime/slot2_cognition.py`
-- **序列化格式**：`cartridge_v2_7_slot2_multitopic_cognition_v1`（`cognition/slot2_cognition.safetensors` + `_config.json`）
-- **核心编译规则**：
-  - 默认直接消费 `BookSoulLedger` 或 `--quotes_jsonl` 原著真迹，**零 `y_base` 合成**；
-  - 现代文学子空间 `V_lit`（`tier_a_modern_lit`）严格**仅用于特征去壳**，严禁压入 `tau` 域外死区；死区仅消费纯客观 `d_off_objective + tier_a_wiki + d_off_chat`；
-  - 锁定 `score_mode="raw_energy"`、`gate_mode="causal_ema"`（`ema_rho=0.25, ema_warmup_tokens=4`）、`router_mode="rel_energy_decoupled"` + 慢路由 EMA（`router_ema_rho=0.04`，短路前必推进保分块不变）、`bipolar_shrinkage=6.0`。
-  - *(旧版 `Qwen-Scope W64K L15+L18` 双向 SAE 仅在显式传入 `--legacy_sae_cognition` 时启用。)*
+### 4.2 槽 2：`Cognition`（`v2.7` 零摘要整书 `BookActivator` 与零合成多话题双通路，`#045 / #046`）
+- **通路 A（`v2.7` 推荐 · `--slot2_source book_activator`）**：
+  - **文件**：`pipeline/miners/cognition_book_activator.py`、`pipeline/runtime/book_activator.py`
+  - **格式**：`cartridge_v2_7_book_activator_slot2_v1`（`cognition/slot2_book_activator.safetensors` + `_config.json`，无损兼容上游 `invoker #055` `book_activator_stage2_steer_bank_v1`）；
+  - **核心机制**：**零 LLM 调用、零推理 SAE**——整章滑窗目标句池化（`window_tokens=1024, min_left_tokens=256`, `outlier_multiplier=5.0`）、拟合期前景单位归一化 + 推理期原生 `subspace_energy`、`K=32` 自动剪枝（`dead / single_chapter_local / duplicate`）并按 `cog_score = chapter_entropy_norm * pn_invariance_cos` 分流——**仅将认知切面编入深承诺层 `L18/20/22`（`alpha={18:0.14, 20:0.16, 22:0.16}`, `max_delta_ratio=0.14`）**，单章剧情/设定切面隔离于 `pruning_audit["plot_or_local_facets"]`；
+  - 配备双中心归零 + **`Chat User-Span` 因果均值锁存**（`[0, max(u1, s1))` 零增量，进入 `Token-0` 与 decode 冻结锁存，休眠轮 `O(1)` 短路）。
+- **通路 B（`--slot2_source book_ledger`，默认 `auto` 向后兼容）**：
+  - **文件**：`pipeline/miners/cognition_multitopic.py`、`pipeline/runtime/slot2_cognition.py`（`cartridge_v2_7_slot2_multitopic_cognition_v1`）；
+  - 直接消费 `BookSoulLedger` 或 `--quotes_jsonl` 原著真迹，零 `y_base` 合成，剥离 `V_lit`，同样支持双中心归零 + `Chat User-Span` 因果均值锁存。*(旧版 `Qwen-Scope W64K` 双向 SAE 仅留 `--legacy_sae_cognition` 回退。)*
 
-### 4.3 槽 3：`Attitude`（零-SAE Value Forest + Lead-Anti + Token-0）与 Slot 2×3 解耦共栖
-- **文件**：`pipeline/miners/attitude/{schema,d_off_bank,prompts,linter,book_miner,ledger_deriver,value_forest_compiler}.py`、`pipeline/runtime/slot3_attitude.py`、`pipeline/runtime/cohab_decoupling.py`
+### 4.3 槽 3：`Attitude`（零-SAE `Value Forest` + 自动寻层 + `c2a_tapa_bal` 标定）与 Slot 2×3 1D 动态正交共栖（`#044 / #045`）
+- **文件**：`pipeline/miners/attitude/{schema,d_off_bank,prompts,linter,book_miner,ledger_deriver,layer_finder,value_forest_compiler}.py`、`pipeline/runtime/slot3_attitude.py`、`pipeline/runtime/cohab_decoupling.py`
 - **数据层与 6 维门禁（Route 1 全书四体裁 × 正反双极）**：
-  - 通吃 `narrator_commentary` / `dialogue` / `inner_thought` / `decisive_action` + `neutral_daily`；保留原著专名，通过 `verify_quote_in_book` 与 `compute_verbatim_fidelity` 锁定 100% 原文真迹；
-  - 内置纯客观对照库 `builtin:d_off_objective_bank_v1`（中英各 60 条，零评测集重叠）；6 维 `AttitudeDataLinter` 覆盖真迹溯源、忠实度、禁 Markdown 壳、禁第四面墙、防场景剧透与数据集均衡校验。
-- **编译器与运行时（`cartridge_v2_5_multilayer_value_tree_v1`）**：
-  - 探针层 `L20`、操纵层 `L20/22/24`；Otsu 筛出的 `sieved_neutral` **仅用于估计 `format_axis_dst`，严禁进入硬 `max_off` 死区**；原著 `negative` 靶子定向馈入 `-V_suppress`；
-  - 自动涌现多根态度森林（`Value Forest`，祖先正交投影 `cos < 1e-8`）+ 伴随 `Lead-Window Anti-Capitulation`（`value_forest_lead_anti.safetensors`）+ `Token-0` 末位预填激活（基于 `_latched_last_token_max` 保证分块不变）。
-- **Slot 2 × Slot 3 解耦共栖双模式（`cohab_decoupling.py`）**：
-  - **Mode A（精装默认）**：Slot 2 驻 `L15/20/22`，共享层 `L20/22` 对 Slot 3 基执行 Gram-Schmidt 正交投影（`max_cos < 1e-16` fp64 / `< 1e-8` fp32）+ `Slot 3 res_scale = 0.75` + 逐位联合限幅（稳态 `0.18` / lead 窗 `0.28`）。
-  - **Mode B（热插拔零耦合）**：Slot 2 退出 `L20/22` 仅驻 `L15/18`、`shared_layers = []`、`Slot 3 res_scale = 1.0`，无需知晓对方权重即可任意跨书/跨角色混搭。
+  - 通吃 `narrator_commentary` / `dialogue` / `inner_thought` / `decisive_action` + `neutral_daily`；保留原著专名，通过 `verify_quote_in_book` 与 `compute_verbatim_fidelity` 锁定 100% 原文真迹；内置 `builtin:d_off_objective_bank_v1` 纯客观对照库。
+- **跨模型零生成自动寻层与硬护栏（`#044`）**：
+  - `layer_finder.py` 通过零标签泄漏 V3 公式 + Lance-Williams $O(N^2)$ 聚类自动搜索黄金层位（`--slot3_auto_layers` + `.npz` 磁盘缓存）；
+  - 硬性拦截 `linear_attention`（如 Qwen3.5 Gated DeltaNet），兼容 Qwen/Gemma 3&4/Llama 3 模板与 `system` 折叠，并在上游钩子内置 `outlier_multiplier = 5.0` 免疫 Massive Activation 尖峰。
+- **编译器与 `c2a_tapa_bal` 标定（`cartridge_v2_5_multilayer_value_tree_v1`）**：
+  - 默认探针 `L20`、操纵 `L20/22/24`，**强制默认 `cross_tree_mode = "winner_take_most"`（`WTM-sum`，`#053`）**；
+  - 切换至全维（`full_d`）Woodbury-Fisher 多原型探针 + `tanh` 激活 + `style_balanced_off=True` + `shell_mode="c2a"` + `deadzone_extra_margin >= 0.08`（`sieved_neutral` 严禁进入硬死区），配套 `Lead-Window Anti-Capitulation` 与 `Token-0` 激活。
+- **Slot 2 × Slot 3 解耦共栖双模式（`cohab_decoupling.py`，`#045`）**：
+  - **Mode A（精装默认 · 运行时 1D `active_delta` 动态正交）**：在共享层（`BookActivator` 与 Slot 3 共享 `L20/22`）执行**同层并行干净读出**，在运行时对活跃 `delta` 做 1D 按需正交投影（不静态截肢，休眠轮 100% 保留完整范数，共激活保留率达 **`99.01%`**），配联合限幅（稳态 `0.18` / lead 窗 `0.28`）。
+  - **Mode B（热插拔零耦合）**：Slot 2 仅驻 `L15/18`、`shared_layers = []`、`Slot 3 res_scale = 1.0`，无需知晓对方权重即可任意跨书/跨角色混搭。
   - 双后端固定层执行序：`("slot2", "style", "slot3")`（`L24` 严格满足 `style_before_attitude`）。
 
-### 4.4 槽 4：`Concepts v2`（解耦炼囊 + `concept_atlas_v2_4` 万胶囊图谱引擎）
+### 4.4 槽 4：`Concepts v2`（解耦炼囊 + `concept_atlas_v2_4` 万胶囊图谱引擎，`#035 / #038 / #039 / #047`）
 - **数据层模块（`pipeline/miners/capsules/`）**：`schema.py`（11 字段 `AtomicCapsuleSpec` 与三包热拼 `character_private > world_base > community_addon`）、`linter.py`（`CapsuleDataLinter` 含多实体超长复合句告警 `COMPOUND_MULTI_ENTITY_SENTENCE_ADVISORY`）、`stage_splitter.py`、`world_miner.py`、`overlay_miner.py`。
   - **四项构造硬红线**：零手工触发/FAQ 字段、零排除词黑名单（`exclude_aliases == ()`）、零第四面墙元禁令、零 Markdown 列表/标题。
-  - **两阶段解耦炼囊与单句单事约束**：Step 1 分期隔离挖掘全书 `world_base`（含跨期 `max_stage` 封顶与 Known-IP SVO 因果锁）；Step 2 直接消费 `world_base`（无需重读原著）提取角色限知 `persona_overlay`（纯正向受限信念，杜绝粉红大象剧透）。提示词明确约束“单句单事”短句叙述，并在 `world_miner` / `overlay_miner` 开启 `auto_repair=True` 时自动将 `COMPOUND_MULTI_ENTITY_SENTENCE_ADVISORY` 纳入定向拆句修复。
+  - **两阶段解耦炼囊与单句单事约束**：Step 1 分期隔离挖掘全书 `world_base`（含跨期 `max_stage` 封顶与 Known-IP SVO 因果锁）；Step 2 直接消费 `world_base`（无需重读原著）提取角色限知 `persona_overlay`（纯正向受限信念，杜绝粉红大象剧透），`auto_repair=True` 时自动拆句修复超长复合句。
 - **万胶囊图谱编译与运行时（`atlas_assembler.py` + `pipeline/runtime/concept_atlas_v2.py`）**：
-  - **零 FAQ 自索引编译与自动子词/IDF**：单前向捕获 `probe_layers = [12, 15, 18, 20, 22, 24]`，拟合 `MoodCalibrationBank` 与 Woodbury Fisher 世界域门控，以 `packed_csr_v1` 连续张量布局落盘至 `concepts/concept_atlas_v2.safetensors`（仅 $O(\text{layers})$ 键名）；加载期 `AutoTermIndex` 自动提取 4~6 字中文复合标题的 2~3 字实词子串（三路隔离、双 DF 门禁）并按语料 IDF 对非重叠字符覆盖加权，自然压低高频泛角色词权重（存量图谱零重编即生效）。
-  - **在线四项运行时定案（`#035` + `#038`）**：
-    1. **联合硬上限与 MMR 新词覆盖豁免**：Primary + 1-Hop 联合不超过 `max_active_capsules = 3` 且总 token `<= 240`；Stage 3b Greedy MMR 对覆盖已选卡未覆盖低频查询词的候选卡（含 Stage 1 主观覆写卡）豁免同场景冗余扣分；
-    2. **检索排序与 1-Hop 限知防漏泄**：对过门控的规范标题精确命中施加有界提权；`OneHopEntityFollower` 同时计入主卡自身主观 `perspective_topic_key` 并排除 Stage 1 `overridden_objective_ids`，杜绝 1-hop 拉回已被覆写的客观真相卡；
-    3. **同主题 Co-Pull & `/concepts explain`**：含 `perspective_topic_key` 的客观卡进池且激活 `active_persona` 时自动拉入同阶段主观覆写卡；`CartridgePlayer.format_concept_explain_panel()` 实时透出 `idf_boosted_ids` 与 `mmr_coverage_exempt_ids` 溯源诊断；
-    4. **单次共拼与零退火**：与机身离合器合并单次前向捕获并接入 `TurnProbeIsolationSpec.splice_span`，默认 `fade_start_step = None`、`fade_capsule = False`，并内置 `tech_veto` 保护代码/技术题零误触。
+  - **零 FAQ 自索引编译与自动子词/IDF**：单前向捕获 `probe_layers = [12, 15, 18, 20, 22, 24]`，以 `packed_csr_v1` 连续张量落盘至 `concepts/concept_atlas_v2.safetensors`；加载期 `AutoTermIndex` 自动提取 4~6 字中文复合标题的 2~3 字实词子串并按语料 IDF 对非重叠字符覆盖加权。
+  - **在线五项运行时定案（`#035 / #038 / #047`）**：
+    1. **硬门控与焦点隔离铁律（`#047` 承接 `invoker #054`）**：永久维持 `gray_zone_policy = {"curve_mode": "hard_gate", "length_norm_eta": 0.0}`（零注意力偏置 hook、休眠 `WMT21 = 1.000`、`100%` 陷阱洁净）与 `focus_policy.gray_zone_isolation_mode = "strict_no_write"`（拒绝/灰区轮严禁写焦点槽），无词面命中全局兜底死守 `world_prob >= 0.65`；
+    2. **联合硬上限与 MMR 新词覆盖豁免**：Primary + 1-Hop 联合不超过 `max_active_capsules = 3` 且总 token `<= 240`；Stage 3b Greedy MMR 对覆盖未覆盖低频查询词的候选卡豁免同场景冗余扣分；
+    3. **检索排序与 1-Hop 限知防漏泄**：规范标题精确命中施加有界提权；`OneHopEntityFollower` 计入主卡主观 `perspective_topic_key` 并排除被覆写的客观真相卡；
+    4. **同主题 Co-Pull & `/concepts explain`**：客观卡进池且激活 `active_persona` 时自动拉入同阶段主观覆写卡；`format_concept_explain_panel()` 透出 `idf_boosted_ids` 与 `mmr_coverage_exempt_ids` 溯源诊断；
+    5. **单次共拼与零退火**：与机身离合器合并单次前向捕获并接入 `TurnProbeIsolationSpec.splice_span`，默认 `fade_start_step = None`、`fade_capsule = False`，内置 `tech_veto` 保护代码/技术题零误触。
 
 ---
 
 ## 5. 常用制卡与质检 CLI 速查
 
 ```bash
-# 1. 基于 BookSoulLedger + 胶囊包，一键锻造四槽完全体 Mode A 卡带 + 出厂门禁
+# 1. 基于 BookSoulLedger + 胶囊包，一键锻造 v2.7 四槽完全体 Mode A 卡带（零摘要 BookActivator Slot 2）
 uv run --no-sync python pipeline/forge.py \
   --book 小王子/小王子.txt \
   --book_ledger pipeline/output/LittlePrince_book_soul_ledger_v2 \
   --capsule_pack pipeline/output/LittlePrince_v24_merged_all_v2 \
   --slots style,cognition,attitude,concepts \
+  --slot2_source book_activator \
   --cohab_mode mode_a \
   --backend auto \
   --precision auto \
   --model Qwen/Qwen3-8B \
   --ppl_texts_file pipeline/input/modern_transfer_30.txt \
-  --output_dir cartridges/Qwen3-8B_小王子_v2_6_full_mode_a
+  --output_dir cartridges/Qwen3-8B_小王子_v2_7_book_act_mode_a
 
-# 2. 继承既有卡带 Style，重编 Slot 2 + Slot 3 + Slot 4（Mode A 或 Mode B）
+# 2. 零 LLM 增量热换 Slot 2 为 v2.7 BookActivator（无损复用既有卡带 Slot 1/3/4）
 uv run --no-sync python pipeline/forge.py \
   --book 小王子/小王子.txt \
   --base_card cartridges/Qwen3-8B_小王子_v2_6_full_mode_a \
-  --book_ledger pipeline/output/LittlePrince_book_soul_ledger_v2 \
-  --capsule_pack pipeline/output/LittlePrince_v24_merged_all_v2 \
-  --slots cognition,attitude,concepts \
-  --cohab_mode mode_b \
+  --slots cognition \
+  --slot2_source book_activator \
+  --cohab_mode mode_a \
   --backend auto --precision auto --model Qwen/Qwen3-8B \
-  --ppl_texts_file pipeline/input/modern_transfer_30.txt \
-  --output_dir cartridges/Qwen3-8B_小王子_v2_6_full_mode_b
+  --output_dir cartridges/Qwen3-8B_小王子_v2_7_book_act_mode_a
 
 # 3. 仅运行离线 LLM 挖掘与胶囊 Linter 质检（零 GPU 开销）
 uv run python pipeline/forge.py \
@@ -174,27 +179,26 @@ uv run python -m pipeline.miners.capsules.overlay_miner \
 
 ---
 
-## 6. 出厂文件布局与质量门禁（`v2.6`）
+## 6. 出厂文件布局与质量门禁（`v2.7`）
 
 ### 6.1 四槽完全体卡带目录结构
 ```text
 <output_dir>/
-├── manifest.json                         # version: "2.6"，含四槽契约与 cohab_contract
-├── assembly_report.json                  # 各槽编译诊断、正交余弦指标与 factory_gate 评测
-├── thought_L18_sae_slice.safetensors     # 槽 1 L18 thought 子字典
-├── style_L24_sae_slice.safetensors       # 槽 1 L24 style 子字典
-├── cognition/                            # 槽 2 零合成多话题残差引擎
-│   ├── slot2_cognition.safetensors
-│   └── slot2_cognition_config.json
-├── attitude/                             # 槽 3 零-SAE Value Forest + Lead-Anti
+├── manifest.json                         # version: "2.7"，含四槽契约与 1D active_delta cohab_contract
+├── assembly_report.json                  # 各槽编译诊断、剪枝审计与 factory_gate 评测
+├── style_L24_sae_slice.safetensors       # 槽 1 单 L24 低冲突轻增益反鸡汤 SAE 子字典 (#037)
+├── cognition/                            # 槽 2 零摘要 BookActivator（或 slot2_cognition 多话题引擎）
+│   ├── slot2_book_activator.safetensors
+│   └── slot2_book_activator_config.json
+├── attitude/                             # 槽 3 零-SAE Value Forest + Lead-Anti (#044 c2a_tapa_bal)
 │   ├── value_forest.safetensors
 │   ├── value_forest_config.json
 │   ├── value_forest_lead_anti.safetensors
 │   ├── value_forest_lead_anti_config.json
 │   ├── scene_reply_pairs.jsonl
 │   └── attitude_pack_manifest.json
-└── concepts/                             # 槽 4 原子胶囊包 + 万胶囊图谱引擎
-    ├── concept_atlas_v2.safetensors      # packed_csr_v1 连续张量布局
+└── concepts/                             # 槽 4 原子胶囊包 + 万胶囊图谱引擎 (#035/#038/#047)
+    ├── concept_atlas_v2.safetensors      # packed_csr_v1 连续张量布局 (hard_gate + strict_no_write)
     ├── concept_atlas_v2_config.json
     ├── capsules.jsonl
     └── capsule_pack_manifest.json
