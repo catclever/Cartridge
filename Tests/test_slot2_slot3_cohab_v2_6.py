@@ -1516,7 +1516,7 @@ class TestManifestV26BundleIOCompositionAndRedlines(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            # --- Mode A cross-cartridge mix: auto-orthogonalizes shared L20/L22 ---
+            # --- Mode A cross-cartridge mix (#048 dynamic_active_delta): zero static amputation + runtime 1D ortho ---
             out_a = os.path.join(tmpdir, "composed_mode_a")
             export_composed_cartridge(
                 out_a,
@@ -1529,23 +1529,51 @@ class TestManifestV26BundleIOCompositionAndRedlines(unittest.TestCase):
             assert reloaded_a.slot2_cognition_bank is not None
             assert reloaded_a.slot3_attitude_bank is not None
             self.assertEqual(reloaded_a.cohab_contract["cohab_mode"], "mode_a")
+            self.assertEqual(reloaded_a.cohab_contract["ortho_strategy"], "dynamic_active_delta")
+            self.assertEqual(reloaded_a.cohab_contract["dynamic_ortho_mode"], "active_delta")
+            self.assertIs(reloaded_a.cohab_contract["parallel_clean_readout"], True)
             self.assertEqual(reloaded_a.cohab_contract["shared_layers"], [20, 22])
-            self.assertLess(reloaded_a.cohab_contract["ortho_diag"]["max_cos_after"], 1e-8)
-            self.assertLess(reloaded_a.cohab_contract["ortho_diag"]["max_cos_after_f32"], 1e-6)
+            self.assertIs(reloaded_a.cohab_contract["ortho_diag"]["static_amputation"], False)
             self.assertAlmostEqual(reloaded_a.cohab_contract["slot3_res_scale"], 0.75, places=6)
             self.assertAlmostEqual(reloaded_a.slot3_attitude_bank.alpha_res_by_layer[20], 1.2 * 0.75, places=5)
 
-            # Empirical float32 orthogonality check on reloaded weights (< 1e-6)
+            # Verify ZERO compile-time amputation on disk: 100% of Slot 2 u_stance preserved for arbitrary cross-card mixing!
             for l_shared in (20, 22):
-                B3_l = extract_slot3_layer_basis(reloaded_a.slot3_attitude_bank, l_shared)
-                for cl in reloaded_a.slot2_cognition_bank.layer_banks[l_shared].clusters:
-                    max_cos_f32 = float(np.max(np.abs(cl.u_stance.astype(np.float32) @ B3_l.astype(np.float32))))
-                    self.assertLess(max_cos_f32, 1e-6)
+                for cl_orig, cl_disk in zip(
+                    s2_mode_a.layer_banks[l_shared].clusters,
+                    reloaded_a.slot2_cognition_bank.layer_banks[l_shared].clusters,
+                ):
+                    np.testing.assert_allclose(cl_disk.u_stance, cl_orig.u_stance, atol=0.0)
+
+            # Empirical runtime dynamic_ortho telemetry check on active shared L20/L22 (< 1e-6)
+            tok_rt = ToyChatMLTokenizer()
+            emb_rt, lw_rt = _build_matched_attn_weights(d_model=16, num_layers=26, vocab_size=512, seed=2045)
+            model_rt = _make_torch_attn_toy(emb_rt, lw_rt)
+            backend_rt = TorchBackend(precision="bf16")
+            prompt_coact = tok_rt.apply_chat_template(
+                [{"role": "user", "content": "PPPPAAAA"}], tokenize=False, add_generation_prompt=True
+            )
+            ids_coact = tok_rt.encode(prompt_coact, add_special_tokens=False)
+            iso_coact = backend_rt.resolve_turn_probe_isolation_for_prompt(ids_coact, reloaded_a, tok_rt)
+            backend_rt.attach_cartridge(
+                model_rt, reloaded_a, tokenizer=tok_rt, prompt_text=prompt_coact, turn_probe_isolation=iso_coact
+            )
+            try:
+                backend_rt.reset_turn(isolation=iso_coact, token_ids=ids_coact)
+                with torch.no_grad():
+                    _ = model_rt(torch.tensor([ids_coact], dtype=torch.long))
+                cohab_rt = backend_rt.get_last_cohab_telemetry()
+                self.assertGreater(cohab_rt["dynamic_ortho"]["coactive_tokens"], 0)
+                self.assertLess(cohab_rt["dynamic_ortho"]["max_abs_cos_after"], 1e-6)
+            finally:
+                backend_rt.remove_hooks(model_rt)
 
             # Re-composing an already Mode-A scaled bundle MUST NOT double-scale Slot 3
             recomposed_a = compose_cartridges(reloaded_a, cohab_mode="mode_a")
             assert recomposed_a.slot3_attitude_bank is not None
+            assert recomposed_a.cohab_contract is not None
             self.assertAlmostEqual(recomposed_a.slot3_attitude_bank.alpha_res_by_layer[20], 1.2 * 0.75, places=5)
+            self.assertAlmostEqual(recomposed_a.cohab_contract["slot3_res_scale"], 0.75, places=5)
 
             # --- Mode B hot-plug: L15/L18 Slot 2 + L20/L22/L24 Slot 3 untouched ---
             out_b = os.path.join(tmpdir, "composed_mode_b")
@@ -2392,7 +2420,10 @@ class TestEndToEndForgeBookLedgerV26(unittest.TestCase):
                 self.assertEqual(manifest["concepts"]["format"], "concept_atlas_v2_4")
                 self.assertEqual(manifest["cohab_contract"]["cohab_mode"], cohab_mode)
                 if cohab_mode == "mode_a":
-                    self.assertLess(manifest["cohab_contract"]["ortho_diag"]["max_cos_after"], 1e-8)
+                    self.assertEqual(manifest["cohab_contract"]["ortho_strategy"], "dynamic_active_delta")
+                    self.assertEqual(manifest["cohab_contract"]["dynamic_ortho_mode"], "active_delta")
+                    self.assertIs(manifest["cohab_contract"]["parallel_clean_readout"], True)
+                    self.assertIs(manifest["cohab_contract"]["ortho_diag"]["static_amputation"], False)
 
                 # Load forged v2.6 bundle into CartridgePlayer and generate cleanly
                 loaded_cfg = load_cartridge_bundle(out_dir)
@@ -2419,6 +2450,9 @@ class TestEndToEndForgeBookLedgerV26(unittest.TestCase):
                     self.assertIsInstance(reply, str)
                     self.assertGreater(player.get_last_slot2_telemetry().get("total_calls", 0), 0)
                     self.assertGreater(player.get_last_slot3_telemetry().get("probe_calls", 0), 0)
+                    if cohab_mode == "mode_a":
+                        cohab_tel_p = player.get_last_cohab_telemetry()
+                        self.assertLess(cohab_tel_p["dynamic_ortho"]["max_abs_cos_after"], 1e-6)
                 finally:
                     player.remove_hooks()
 

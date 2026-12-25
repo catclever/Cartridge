@@ -96,6 +96,7 @@ from pipeline.miners.cognition_miner import (
     mine_cognition_slices_from_pairs,
     save_cognition_pairs_json,
 )
+from pipeline.miners.cognition_book_activator import mine_book_activator_slot2_bank
 from pipeline.miners.cognition_multitopic import (
     mine_slot2_multitopic_bank,
 )
@@ -133,6 +134,12 @@ from pipeline.runtime.concept_atlas_v2 import (
 )
 from pipeline.runtime.gearbox import GearboxFadeSchedule
 from pipeline.runtime.player import CartridgePlayer
+from pipeline.runtime.book_activator import (
+    DEFAULT_BOOK_ACTIVATOR_ALPHAS,
+    DEFAULT_BOOK_ACTIVATOR_LAYERS,
+    DEFAULT_BOOK_ACTIVATOR_MAX_DELTA_RATIO,
+    BookActivatorSlot2Bank,
+)
 from pipeline.runtime.slot2_cognition import Slot2CognitionBank
 from pipeline.runtime.slot3_attitude import (
     LEGAL_CROSS_TREE_MODES,
@@ -494,6 +501,37 @@ def _save_cached_style_pairs(path: str, payload: Mapping[str, Any], source: str)
         json.dump(out, f, ensure_ascii=False, indent=2)
 
 
+ALLOWED_SLOT2_SOURCES = ("auto", "book_ledger", "book_activator", "legacy_sae")
+
+
+def _parse_layer_alpha_csv(
+    raw: Optional[Union[str, Mapping[Any, Any]]],
+) -> Optional[Dict[int, float]]:
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        return {int(k): float(v) for k, v in raw.items()}
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.startswith("{"):
+        parsed = json.loads(s)
+        return {int(k): float(v) for k, v in parsed.items()}
+    out: Dict[int, float] = {}
+    for tok in s.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        sep = ":" if ":" in tok else "="
+        if sep not in tok:
+            raise ValueError(
+                f"Invalid --book_activator_alpha_by_layer entry '{tok}'; expected 'layer:alpha' (e.g. '18:0.14,20:0.16,22:0.16')."
+            )
+        k_s, v_s = tok.split(sep, 1)
+        out[int(k_s.strip())] = float(v_s.strip())
+    return out or None
+
+
 def forge_cartridge(
     *,
     book: str,
@@ -514,6 +552,12 @@ def forge_cartridge(
     cohab_mode: str = "mode_a",
     slot2_layers: Optional[Union[str, Sequence[int]]] = None,
     slot2_beta_neg: float = 0.0,
+    slot2_source: str = "auto",
+    book_activator_k: int = 32,
+    book_activator_cog_keep_ratio: float = 0.55,
+    book_activator_window_tokens: int = 1024,
+    book_activator_min_left_tokens: int = 256,
+    book_activator_alpha_by_layer: Optional[Union[str, Mapping[Any, Any]]] = None,
     slot3_res_scale: Optional[float] = None,
     slot3_probe_layers: Optional[Union[str, Sequence[int]]] = None,
     slot3_steer_layers: Optional[Union[str, Sequence[int]]] = None,
@@ -712,15 +756,36 @@ def forge_cartridge(
             _save_cached_style_pairs(style_cache_path, style_pairs_payload, source=book_path)
         discovered_entities.extend(style_pairs_payload.get("entity_terms") or ())
 
+    norm_slot2_source = str(slot2_source or "auto").strip().lower()
+    if norm_slot2_source not in ALLOWED_SLOT2_SOURCES:
+        raise ValueError(
+            f"Unsupported slot2_source='{slot2_source}'. Expected one of {ALLOWED_SLOT2_SOURCES}."
+        )
     has_slot2_quotes_source = (ledger_obj is not None) or bool(quotes_jsonl)
-    use_multitopic_slot2 = (
-        ("cognition" in requested_slots)
-        and (not bool(legacy_sae_cognition))
-        and has_slot2_quotes_source
-    )
+    if norm_slot2_source == "book_activator":
+        use_book_activator_slot2 = ("cognition" in requested_slots) and (not bool(legacy_sae_cognition))
+        use_multitopic_slot2 = False
+    elif norm_slot2_source == "book_ledger":
+        use_book_activator_slot2 = False
+        use_multitopic_slot2 = ("cognition" in requested_slots) and (not bool(legacy_sae_cognition))
+        if use_multitopic_slot2 and not has_slot2_quotes_source:
+            raise ValueError(
+                "slot2_source='book_ledger' requires --book_ledger or --quotes_jsonl."
+            )
+    elif norm_slot2_source == "legacy_sae":
+        use_book_activator_slot2 = False
+        use_multitopic_slot2 = False
+    else:
+        use_book_activator_slot2 = False
+        use_multitopic_slot2 = (
+            ("cognition" in requested_slots)
+            and (not bool(legacy_sae_cognition))
+            and has_slot2_quotes_source
+        )
+    use_compiled_slot2 = use_multitopic_slot2 or use_book_activator_slot2
 
     cognition_pairs_payload: Optional[Dict[str, Any]] = None
-    if "cognition" in requested_slots and not use_multitopic_slot2:
+    if "cognition" in requested_slots and not use_compiled_slot2:
         cog_cache_path = os.path.join(eff_work_dir, "cognition_pairs.json")
         if os.path.isfile(cog_cache_path):
             loaded_cog = load_cognition_pairs_json(cog_cache_path)
@@ -1071,6 +1136,8 @@ def forge_cartridge(
             "book_ledger_entries_count": len(ledger_obj.entries) if ledger_obj is not None else 0,
             "quotes_jsonl": quotes_jsonl,
             "use_multitopic_slot2": bool(use_multitopic_slot2),
+            "use_book_activator_slot2": bool(use_book_activator_slot2),
+            "slot2_source": norm_slot2_source,
             "cohab_mode": eff_cohab_mode,
             "slot2_projected_quotes_path": slot2_projected_quotes_path,
             "slot2_projected_quotes_count": slot2_projected_quotes_count,
@@ -1116,12 +1183,12 @@ def forge_cartridge(
         eff_style_sae_spec = forge_defaults["style_sae_map"]
 
     eff_cog_sae_spec: Optional[Union[str, Mapping[int, Any]]] = (
-        cognition_sae_map if not use_multitopic_slot2 else None
+        cognition_sae_map if not use_compiled_slot2 else None
     )
     if (
         eff_cog_sae_spec is None
         and "cognition" in requested_slots
-        and not use_multitopic_slot2
+        and not use_compiled_slot2
         and forge_defaults.get("cognition_sae_map")
     ):
         eff_cog_sae_spec = forge_defaults["cognition_sae_map"]
@@ -1129,14 +1196,14 @@ def forge_cartridge(
     style_sae_by_layer = _parse_sae_map_spec(eff_style_sae_spec, auto_download=auto_download)
     cog_sae_by_layer = (
         _parse_sae_map_spec(eff_cog_sae_spec, auto_download=auto_download)
-        if not use_multitopic_slot2
+        if not use_compiled_slot2
         else {}
     )
     att_sae_by_layer = _parse_sae_map_spec(attitude_sae_map, auto_download=auto_download)
 
     if "style" in requested_slots and not style_sae_by_layer:
         raise ValueError("Slot 'style' requested, but --style_sae_map was not provided.")
-    if "cognition" in requested_slots and not use_multitopic_slot2 and not cog_sae_by_layer:
+    if "cognition" in requested_slots and not use_compiled_slot2 and not cog_sae_by_layer:
         raise ValueError("Slot 'cognition' requested, but --cognition_sae_map was not provided.")
 
     # Determine whether Slot 3 should run default ValueForest compilation (#049 + #050 v2):
@@ -1209,7 +1276,7 @@ def forge_cartridge(
         active_backend = (
             backend if isinstance(backend, CartridgeBackend) else create_backend(backend, precision=precision)
         )
-        if use_multitopic_slot2 or should_compile_slot3_vf:
+        if use_compiled_slot2 or should_compile_slot3_vf:
             validate_v2_1_precision(str(getattr(active_backend, "precision", precision)))
         if active_model is None or active_tokenizer is None:
             active_model, active_tokenizer = active_backend.load_model_and_tokenizer(
@@ -1272,7 +1339,7 @@ def forge_cartridge(
         }
         eff_style_roles = matched_roles or None
     cognition_slices: Optional[Dict[int, Dict[str, np.ndarray]]] = None
-    slot2_cognition_bank: Optional[Slot2CognitionBank] = None
+    slot2_cognition_bank: Optional[Union[Slot2CognitionBank, BookActivatorSlot2Bank]] = None
     slot3_attitude_bank: Optional[MultiLayerValueTreeBank] = None
     slot3_lead_anti_spec: Optional[LeadAntiCapitulationSpec] = None
     cohab_contract: Optional[Dict[str, Any]] = None
@@ -1385,7 +1452,50 @@ def forge_cartridge(
     s2_defaults = forge_defaults.get("slot2_cognition") or {}
     s3_defaults = forge_defaults.get("slot3_attitude") or {}
 
-    if use_multitopic_slot2:
+    if use_book_activator_slot2:
+        eff_ba_layers = _parse_int_layers_arg(slot2_layers)
+        if eff_ba_layers is None:
+            if isinstance(s2_defaults.get("layers_book_activator"), (list, tuple)) and s2_defaults["layers_book_activator"]:
+                eff_ba_layers = [int(l) for l in s2_defaults["layers_book_activator"]]
+            else:
+                eff_ba_layers = list(DEFAULT_BOOK_ACTIVATOR_LAYERS)
+        eff_ba_alphas = _parse_layer_alpha_csv(book_activator_alpha_by_layer)
+        if eff_ba_alphas is None:
+            raw_ba_a = s2_defaults.get("alpha_by_layer_book_activator")
+            if isinstance(raw_ba_a, Mapping) and raw_ba_a:
+                eff_ba_alphas = {int(k): float(v) for k, v in raw_ba_a.items()}
+            else:
+                eff_ba_alphas = dict(DEFAULT_BOOK_ACTIVATOR_ALPHAS)
+        eff_ba_max_ratio = float(
+            s2_defaults.get("max_delta_ratio_book_activator", DEFAULT_BOOK_ACTIVATOR_MAX_DELTA_RATIO)
+        )
+        eff_tier_a_wiki = _resolve_optional_tier_a_path(tier_a_wiki_gz, DEFAULT_TIER_A_WIKI_GZ)
+        eff_tier_a_lit = _resolve_optional_tier_a_path(tier_a_lit_gz, DEFAULT_TIER_A_LIT_GZ)
+        slot2_cognition_bank, slot2_rep = mine_book_activator_slot2_bank(
+            active_backend,
+            active_model,
+            active_tokenizer,
+            book_text=book_text,
+            book_id=card_name,
+            layers=eff_ba_layers,
+            k=int(book_activator_k),
+            cog_keep_ratio=float(book_activator_cog_keep_ratio),
+            window_tokens=int(book_activator_window_tokens),
+            min_left_tokens=int(book_activator_min_left_tokens),
+            tier_a_wiki_gz=eff_tier_a_wiki,
+            tier_a_lit_gz=eff_tier_a_lit,
+            entity_terms=merged_entities or None,
+            alpha_by_layer=eff_ba_alphas,
+            max_delta_ratio=eff_ba_max_ratio,
+            lang=effective_lang,
+            model_repo=model_path,
+            precision=precision,
+        )
+        mining_reports["cognition"] = slot2_rep
+        s2_report_path = os.path.join(eff_work_dir, "slot2_book_activator_report.json")
+        with open(s2_report_path, "w", encoding="utf-8") as f:
+            json.dump(slot2_rep, f, ensure_ascii=False, indent=2)
+    elif use_multitopic_slot2:
         eff_slot2_layers = _parse_int_layers_arg(slot2_layers)
         if eff_slot2_layers is None:
             cfg_key = "layers_mode_a" if eff_cohab_mode == "mode_a" else "layers_mode_b"
@@ -1855,9 +1965,13 @@ def forge_cartridge(
         eff_max_delta_by_layer = None
 
     eff_manifest_version = (
-        "2.6"
-        if (slot2_cognition_bank is not None or slot3_attitude_bank is not None)
-        else ("2.4" if concept_atlas_obj is not None else "2.3")
+        "2.7"
+        if isinstance(slot2_cognition_bank, BookActivatorSlot2Bank)
+        else (
+            "2.6"
+            if (slot2_cognition_bank is not None or slot3_attitude_bank is not None)
+            else ("2.4" if concept_atlas_obj is not None else "2.3")
+        )
     )
     extra_report = {
         "forge_version": eff_manifest_version,
@@ -2108,6 +2222,41 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Slot 2 negative foil suppression weight beta_neg (default: 0.0)",
     )
     parser.add_argument(
+        "--slot2_source",
+        choices=list(ALLOWED_SLOT2_SOURCES),
+        default="auto",
+        help="Slot 2 source compiler: auto | book_ledger | book_activator | legacy_sae (default: auto)",
+    )
+    parser.add_argument(
+        "--book_activator_k",
+        type=int,
+        default=32,
+        help="Raw bipolar dictionary atom count K for --slot2_source book_activator (default: 32)",
+    )
+    parser.add_argument(
+        "--book_activator_cog_keep_ratio",
+        type=float,
+        default=0.55,
+        help="Cognitive-vs-plot keep ratio for --slot2_source book_activator (default: 0.55)",
+    )
+    parser.add_argument(
+        "--book_activator_window_tokens",
+        type=int,
+        default=1024,
+        help="Chapter sliding window size (tokens) for --slot2_source book_activator (default: 1024)",
+    )
+    parser.add_argument(
+        "--book_activator_min_left_tokens",
+        type=int,
+        default=256,
+        help="Minimum left chapter context tokens for --slot2_source book_activator (default: 256)",
+    )
+    parser.add_argument(
+        "--book_activator_alpha_by_layer",
+        default=None,
+        help="Optional per-layer alpha CSV for BookActivator (e.g. '18:0.14,20:0.16,22:0.16')",
+    )
+    parser.add_argument(
         "--slot3_res_scale",
         type=float,
         default=None,
@@ -2280,6 +2429,12 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         cohab_mode=args.cohab_mode,
         slot2_layers=args.slot2_layers,
         slot2_beta_neg=args.slot2_beta_neg,
+        slot2_source=args.slot2_source,
+        book_activator_k=args.book_activator_k,
+        book_activator_cog_keep_ratio=args.book_activator_cog_keep_ratio,
+        book_activator_window_tokens=args.book_activator_window_tokens,
+        book_activator_min_left_tokens=args.book_activator_min_left_tokens,
+        book_activator_alpha_by_layer=args.book_activator_alpha_by_layer,
         slot3_res_scale=args.slot3_res_scale,
         slot3_probe_layers=args.slot3_probe_layers,
         slot3_steer_layers=args.slot3_steer_layers,

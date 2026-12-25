@@ -1129,14 +1129,24 @@ class CartridgePlayer:
             s3_layers = set(cfg.slot3_attitude_bank.probe_layers) | set(
                 cfg.slot3_attitude_bank.steer_layers
             )
-            has_shared = bool(s2_layers & s3_layers)
+            if cfg.slot3_attitude_bank.lead_anti_spec is not None:
+                s3_layers |= set(cfg.slot3_attitude_bank.lead_anti_spec.layers)
+            shared_layers = sorted(s2_layers & s3_layers)
+            has_shared = bool(shared_layers)
             cur_mode = (
                 str(cfg.cohab_contract.get("cohab_mode", "")).strip().lower()
                 if isinstance(cfg.cohab_contract, Mapping)
                 else ""
             )
+            contract_covers_shared = (
+                isinstance(cfg.cohab_contract, Mapping)
+                and cur_mode == "mode_a"
+                and sorted(int(x) for x in (cfg.cohab_contract.get("shared_layers") or ()))
+                == shared_layers
+            )
             needs_reconcile = (
-                (has_shared and not cfg.slot2_cognition_bank.metadata.get("cohab_orthogonalized_against_slot3"))
+                (has_shared and not contract_covers_shared)
+                or (not has_shared and cur_mode not in ("mode_a", "mode_b"))
                 or (eff_cohab_mode is not None and eff_cohab_mode != cur_mode)
                 or (cfg.cohab_contract is None)
             )
@@ -1882,11 +1892,14 @@ class CartridgePlayer:
         return {"enabled": False}
 
     def get_last_cohab_telemetry(self) -> Dict[str, Any]:
-        """Return Slot 2 × Slot 3 cohabitation telemetry (slot2, slot3, joint_delta)."""
+        """Return Slot 2 × Slot 3 cohabitation telemetry (slot2, slot3, joint_delta, dynamic_ortho)."""
         if hasattr(self.backend, "get_last_cohab_telemetry"):
             return self.backend.get_last_cohab_telemetry()
         return {
             "enabled": False,
+            "shared_layers": [],
+            "parallel_clean_readout": False,
+            "dynamic_ortho_mode": None,
             "slot2": self.get_last_slot2_telemetry(),
             "slot3": self.get_last_slot3_telemetry(),
             "joint_delta": {
@@ -1894,6 +1907,17 @@ class CartridgePlayer:
                 "total_cap_hits": 0,
                 "max_raw_ratio": 0.0,
                 "max_effective_ratio": 0.0,
+                "per_layer": {},
+            },
+            "dynamic_ortho": {
+                "total_calls": 0,
+                "s2_active_tokens": 0,
+                "coactive_tokens": 0,
+                "dormant_s3_tokens": 0,
+                "max_abs_cos_before": 0.0,
+                "max_abs_cos_after": 0.0,
+                "min_retention_ratio": 1.0,
+                "mean_retention_ratio": 1.0,
                 "per_layer": {},
             },
         }
@@ -1980,10 +2004,11 @@ class CartridgePlayer:
         if self.cartridge is None or self.cartridge.slot2_cognition_bank is None:
             return None
         b = self.cartridge.slot2_cognition_bank
+        cg_mode = getattr(b, "chat_gate_mode", "user_span_causal_mean_latch")
         return (
             f"  - Slot 2 Cognition  : multi-topic ({b.persona_id}, layers={list(b.layers)}, "
             f"clusters={int(b.num_clusters)}, router={b.router_mode}, gate={b.gate_mode}, "
-            f"enabled={self.slot2_enabled}, coeff={self.slot2_coeff})"
+            f"chat_gate={cg_mode}, enabled={self.slot2_enabled}, coeff={self.slot2_coeff})"
         )
 
     def _format_slot3_line(self) -> Optional[str]:
@@ -2019,8 +2044,17 @@ class CartridgePlayer:
         if self.cartridge is None or not isinstance(self.cartridge.cohab_contract, Mapping):
             return None
         cc = self.cartridge.cohab_contract
+        o_diag = cc.get("ortho_diag") if isinstance(cc.get("ortho_diag"), Mapping) else {}
+        strat = cc.get("ortho_strategy") or o_diag.get("strategy") or (
+            "none" if cc.get("cohab_mode") == "mode_b" else "static_union"
+        )
+        dyn_m = cc.get("dynamic_ortho_mode") or (
+            "active_delta" if strat == "dynamic_active_delta" else "none"
+        )
+        pcr = bool(cc.get("parallel_clean_readout", strat == "dynamic_active_delta"))
         return (
             f"  - Cohabitation      : mode={cc.get('cohab_mode', 'mode_a')}, "
+            f"strategy={strat}, dyn_ortho={dyn_m}, parallel_clean={pcr}, "
             f"shared_layers={cc.get('shared_layers', [])}, "
             f"slot3_res_scale={cc.get('slot3_res_scale', 1.0)}, "
             f"joint_cap={cc.get('joint_max_delta_ratio', 0.18)}, "
@@ -2244,7 +2278,11 @@ class CartridgePlayer:
                 name=(
                     "GearboxOnly"
                     if has_gearbox
-                    else ("ConceptAtlasOnly" if has_atlas else "FacetedConceptsOnly")
+                    else (
+                        "ConceptAtlasOnly"
+                        if has_atlas
+                        else "FacetedConceptsOnly"
+                    )
                 ),
                 version="2.4" if has_atlas else ("2.3" if has_concepts else "2.2"),
                 base_model=self.model_path if self.model_path != "in-memory-model" else "",
@@ -2563,16 +2601,19 @@ class CartridgePlayer:
             return
         b = self.cartridge.slot2_cognition_bank
         tel = self.get_last_slot2_telemetry()
+        cg_mode = getattr(b, "chat_gate_mode", "user_span_causal_mean_latch")
         print(
             f"{Colors.WARNING}Slot 2 Cognition ({b.persona_id}, layers={list(b.layers)}, "
-            f"clusters={int(b.num_clusters)}, router={b.router_mode}, "
+            f"clusters={int(b.num_clusters)}, router={b.router_mode}, chat_gate={cg_mode}, "
             f"enabled={self.slot2_enabled}, coeff={self.slot2_coeff}):{Colors.ENDC}"
         )
         print(
-            f"  - calls={tel.get('total_calls', 0)} | active_tokens={tel.get('active_tokens', 0)} | "
-            f"short_circuited={tel.get('short_circuited', False)} | "
-            f"max_gate={tel.get('max_gate', 0.0):.4f} | "
-            f"max_delta_ratio={tel.get('max_effective_delta_ratio', 0.0):.4f}"
+            f"  - calls={tel.get('total_calls', 0)} | tokens_fired={tel.get('tokens_fired', tel.get('active_tokens', 0))} | "
+            f"sc_rate={float(tel.get('short_circuit_rate', 0.0)):.3f} | "
+            f"decode_sc_rate={float(tel.get('decode_short_circuit_rate', 0.0)):.3f} | "
+            f"latched_gate={float(tel.get('latched_max_gate', 0.0)):.4f} | "
+            f"max_gate={float(tel.get('max_gate', 0.0)):.4f} | "
+            f"max_delta_ratio={float(tel.get('max_delta_ratio', tel.get('max_effective_delta_ratio', 0.0))):.4f}"
         )
 
     def _print_slot3_status(self) -> None:
@@ -2609,22 +2650,50 @@ class CartridgePlayer:
         cc = self.cartridge.cohab_contract if self.cartridge is not None else None
         tel = self.get_last_cohab_telemetry()
         jd = tel.get("joint_delta", {}) if isinstance(tel, Mapping) else {}
+        do_tel = tel.get("dynamic_ortho", {}) if isinstance(tel, Mapping) else {}
         if cc is None:
             print(
                 f"{Colors.WARNING}Cohabitation: no contract active (override={self.cohab_mode or 'auto'}).{Colors.ENDC}"
             )
         else:
+            o_diag = cc.get("ortho_diag") if isinstance(cc.get("ortho_diag"), Mapping) else {}
+            strat = cc.get("ortho_strategy") or o_diag.get("strategy") or (
+                "none" if cc.get("cohab_mode") == "mode_b" else "static_union"
+            )
+            dyn_m = cc.get("dynamic_ortho_mode") or tel.get("dynamic_ortho_mode") or (
+                "active_delta" if strat == "dynamic_active_delta" else "none"
+            )
+            pcr = bool(
+                cc.get(
+                    "parallel_clean_readout",
+                    tel.get("parallel_clean_readout", strat == "dynamic_active_delta"),
+                )
+            )
             print(
                 f"{Colors.WARNING}Cohabitation (mode={cc.get('cohab_mode')}, "
+                f"strategy={strat}, dyn_ortho={dyn_m}, parallel_clean={pcr}, "
                 f"shared_layers={cc.get('shared_layers', [])}, "
                 f"slot3_res_scale={cc.get('slot3_res_scale')}, "
                 f"joint_cap={cc.get('joint_max_delta_ratio')}, "
                 f"early_cap={cc.get('early_joint_max_delta_ratio')}):{Colors.ENDC}"
             )
+            if strat == "static_union" and o_diag:
+                print(
+                    f"  - static_ortho_diag: max_cos_before={float(o_diag.get('max_cos_before', 0.0)):.4f} | "
+                    f"max_cos_after={float(o_diag.get('max_cos_after', 0.0)):.2e}"
+                )
         print(
             f"  - joint_calls={jd.get('total_calls', 0)} | cap_hits={jd.get('total_cap_hits', 0)} | "
-            f"max_raw_ratio={jd.get('max_raw_ratio', 0.0):.4f} | "
-            f"max_eff_ratio={jd.get('max_effective_ratio', 0.0):.4f}"
+            f"max_raw_ratio={float(jd.get('max_raw_ratio', 0.0)):.4f} | "
+            f"max_eff_ratio={float(jd.get('max_effective_ratio', 0.0)):.4f}"
+        )
+        print(
+            f"  - dyn_ortho_calls={do_tel.get('total_calls', 0)} | "
+            f"coactive_tokens={do_tel.get('coactive_tokens', 0)} | "
+            f"dormant_s3_tokens={do_tel.get('dormant_s3_tokens', 0)} | "
+            f"mean_retention={float(do_tel.get('mean_retention_ratio', 1.0)):.4f} | "
+            f"min_retention={float(do_tel.get('min_retention_ratio', 1.0)):.4f} | "
+            f"max_cos_after={float(do_tel.get('max_abs_cos_after', 0.0)):.2e}"
         )
 
     def chat_loop(self) -> None:

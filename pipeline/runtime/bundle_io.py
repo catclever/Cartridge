@@ -53,10 +53,19 @@ from pipeline.miners.faceted_concepts import (
     load_faceted_concepts_safetensors,
     save_faceted_concepts_safetensors,
 )
+from pipeline.runtime.book_activator import (
+    CARTRIDGE_BOOK_ACTIVATOR_FORMAT_ID,
+    SUPPORTED_BOOK_ACTIVATOR_FORMAT_IDS,
+    UPSTREAM_BOOK_ACTIVATOR_FORMAT_ID,
+    BookActivatorSlot2Bank,
+)
 from pipeline.runtime.chat_window import get_special_token_ids
 from pipeline.runtime.cohab_decoupling import (
     LEGAL_COHAB_MODES,
+    LEGAL_DYNAMIC_ORTHO_MODES,
+    LEGAL_ORTHO_STRATEGIES,
     apply_cohab_mode_to_banks,
+    validate_cohab_contract,
 )
 from pipeline.runtime.concept_atlas_v2 import (
     CONCEPT_ATLAS_V2_FORMAT_ID,
@@ -89,6 +98,7 @@ from pipeline.runtime.slices import (
 )
 from pipeline.runtime.slot2_cognition import (
     CARTRIDGE_SLOT2_COGNITION_FORMAT_ID,
+    LEGAL_CHAT_GATE_MODES,
     Slot2CognitionBank,
 )
 from pipeline.runtime.slot3_attitude import (
@@ -218,8 +228,8 @@ class CartridgeRuntimeConfig:
     attitude_pack_enabled: bool = True
     attitude_meta: Optional[Dict[str, Any]] = None
 
-    # Cartridge v2.6 Slot 2: Zero-Synthetic Multi-Topic Self-Gated Residual Cognition Bank (#043 / #046)
-    slot2_cognition_bank: Optional[Slot2CognitionBank] = None
+    # Cartridge v2.6 / v2.7 Slot 2: Zero-Synthetic Multi-Topic OR Zero-Summary BookActivator Bank
+    slot2_cognition_bank: Optional[Union[Slot2CognitionBank, BookActivatorSlot2Bank]] = None
     slot2_cognition_enabled: bool = True
     slot2_coeff: float = 1.0
 
@@ -229,10 +239,10 @@ class CartridgeRuntimeConfig:
     slot3_attitude_enabled: bool = True
     slot3_coeff: float = 1.0
 
-    # Cartridge v2.6 Decoupled Cohabitation Contract (#044 + #050 v2)
+    # Cartridge v2.6 / v2.7 Decoupled Cohabitation Contract (#044 + #050 v2 + #055)
     cohab_contract: Optional[Dict[str, Any]] = None
 
-    # Cartridge v2.6 Soft-Token Coexistence Guard (#036):
+    # Cartridge v2.6 / v2.7 Soft-Token Coexistence Guard (#036):
     # Default False preserves legacy v2.0 `logic_prompt` tests; True rejects pre-user soft tokens.
     forbid_pre_user_soft_tokens: bool = False
 
@@ -555,7 +565,15 @@ def _load_sae_slice_section(
     return loaded_layers, first_raw_slice
 
 
+def _is_book_activator_section(cognition_meta: Mapping[str, Any]) -> bool:
+    fmt = str(cognition_meta.get("format") or "").strip()
+    sec_type = str(cognition_meta.get("type") or "").strip().lower()
+    return sec_type == "book_activator_slot2" or fmt in SUPPORTED_BOOK_ACTIVATOR_FORMAT_IDS
+
+
 def _is_slot2_multitopic_section(cognition_meta: Mapping[str, Any]) -> bool:
+    if _is_book_activator_section(cognition_meta):
+        return False
     fmt = str(cognition_meta.get("format") or "").strip()
     sec_type = str(cognition_meta.get("type") or "").strip().lower()
     if fmt == CARTRIDGE_SLOT2_COGNITION_FORMAT_ID or sec_type == "slot2_multitopic_cognition":
@@ -747,10 +765,59 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
             f"Unsupported style.type='{style_type_raw}' in manifest.json. Expected 'sae_soft_clamp' or 'none'."
         )
 
-    # --- 2. Optional Cognition Section: v2.6 Multi-Topic Bank OR Legacy v2.1–v2.4 Static SAE Slices ---
+    # --- 2. Optional Cognition Section: v2.7 BookActivator, v2.6 Multi-Topic Bank, OR Legacy Static SAE Slices ---
     cognition_meta = manifest.get("cognition")
     if isinstance(cognition_meta, dict) and cognition_meta:
-        if _is_slot2_multitopic_section(cognition_meta):
+        if _is_book_activator_section(cognition_meta):
+            eff_prec = _pick_first_non_none(cognition_meta.get("precision"), manifest.get("precision"))
+            if eff_prec is not None:
+                validate_v2_1_precision(str(eff_prec))
+            sf = cognition_meta.get("softplus_floor", 0.0)
+            if sf is not None and float(sf) > 0.0:
+                raise ValueError(
+                    f"Slot 2 BookActivator strictly forbids softplus_floor > 0 (got {sf})."
+                )
+            cm = str(cognition_meta.get("clamp_mode") or "").strip().lower()
+            if cm in _FORBIDDEN_SOFTPLUS_MODES:
+                raise ValueError(
+                    f"Slot 2 BookActivator strictly forbids clamp_mode='{cm}'."
+                )
+            if bool(cognition_meta.get("apply_b_dec_to_input", False)):
+                raise ValueError(
+                    "Slot 2 BookActivator requires apply_b_dec_to_input=False."
+                )
+            if cognition_meta.get("forbid_pre_user_soft_tokens") is False:
+                raise ValueError(
+                    "Slot 2 BookActivator requires forbid_pre_user_soft_tokens=True."
+                )
+            raw_cgm = cognition_meta.get("chat_gate_mode")
+            norm_cgm: Optional[str] = None
+            if raw_cgm is not None:
+                norm_cgm = str(raw_cgm).strip().lower()
+                if norm_cgm not in LEGAL_CHAT_GATE_MODES:
+                    raise ValueError(
+                        f"Unsupported cognition.chat_gate_mode='{raw_cgm}'. "
+                        f"Expected one of {LEGAL_CHAT_GATE_MODES}."
+                    )
+            w_ref = _pick_first_non_none(
+                cognition_meta.get("weights_path"),
+                cognition_meta.get("file"),
+                cognition_meta.get("path"),
+            )
+            if not w_ref:
+                raise ValueError("manifest['cognition'] book_activator_slot2 section must specify 'weights_path'.")
+            w_path = str(w_ref) if os.path.isabs(str(w_ref)) else os.path.join(cartridge_dir, str(w_ref))
+            cfg.slot2_cognition_bank = BookActivatorSlot2Bank.load_safetensors(w_path)
+            if norm_cgm is not None:
+                cfg.slot2_cognition_bank.chat_gate_mode = norm_cgm
+            if cognition_meta.get("enabled") is not None:
+                cfg.slot2_cognition_enabled = bool(cognition_meta["enabled"])
+            if cognition_meta.get("default_coeff") is not None or cognition_meta.get("coeff") is not None:
+                cfg.slot2_coeff = float(
+                    _pick_first_non_none(cognition_meta.get("default_coeff"), cognition_meta.get("coeff"))
+                )
+            cfg.forbid_pre_user_soft_tokens = True
+        elif _is_slot2_multitopic_section(cognition_meta):
             eff_prec = _pick_first_non_none(cognition_meta.get("precision"), manifest.get("precision"))
             if eff_prec is not None:
                 validate_v2_1_precision(str(eff_prec))
@@ -772,6 +839,15 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
                 raise ValueError(
                     "Slot 2 multi-topic cognition requires forbid_pre_user_soft_tokens=True."
                 )
+            raw_cgm = cognition_meta.get("chat_gate_mode")
+            norm_cgm: Optional[str] = None
+            if raw_cgm is not None:
+                norm_cgm = str(raw_cgm).strip().lower()
+                if norm_cgm not in LEGAL_CHAT_GATE_MODES:
+                    raise ValueError(
+                        f"Unsupported cognition.chat_gate_mode='{raw_cgm}'. "
+                        f"Expected one of {LEGAL_CHAT_GATE_MODES}."
+                    )
             w_ref = _pick_first_non_none(
                 cognition_meta.get("weights_path"),
                 cognition_meta.get("file"),
@@ -781,6 +857,8 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
                 raise ValueError("manifest['cognition'] multi-topic section must specify 'weights_path'.")
             w_path = str(w_ref) if os.path.isabs(str(w_ref)) else os.path.join(cartridge_dir, str(w_ref))
             cfg.slot2_cognition_bank = Slot2CognitionBank.load_safetensors(w_path)
+            if norm_cgm is not None:
+                cfg.slot2_cognition_bank.chat_gate_mode = norm_cgm
             if cognition_meta.get("enabled") is not None:
                 cfg.slot2_cognition_enabled = bool(cognition_meta["enabled"])
             if cognition_meta.get("default_coeff") is not None or cognition_meta.get("coeff") is not None:
@@ -1257,8 +1335,12 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
 
     # --- 10. Optional Slot 2 × Slot 3 Decoupled Cohabitation Contract (v2.6) ---
     cohab_meta = manifest.get("cohab_contract")
-    if isinstance(cohab_meta, dict) and cohab_meta:
-        cfg.cohab_contract = copy.deepcopy(cohab_meta)
+    if cohab_meta is not None:
+        if not isinstance(cohab_meta, dict):
+            raise ValueError("manifest['cohab_contract'] must be a JSON object when provided.")
+        if cohab_meta:
+            validate_cohab_contract(cohab_meta)
+            cfg.cohab_contract = copy.deepcopy(cohab_meta)
 
     cfg.__post_init__()
     return cfg
@@ -1443,15 +1525,82 @@ def write_synaptic_bridge_files(
 
 
 def build_slot2_cognition_manifest_section(
-    bank: Slot2CognitionBank,
+    bank: Union[Slot2CognitionBank, BookActivatorSlot2Bank],
     *,
-    weights_path: str = "cognition/slot2_cognition.safetensors",
-    config_path: str = "cognition/slot2_cognition_config.json",
+    weights_path: Optional[str] = None,
+    config_path: Optional[str] = None,
     enabled: bool = True,
     default_coeff: float = 1.0,
     cohab_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build the canonical Manifest v2.6 `manifest['cognition']` section for Slot 2 multi-topic bank."""
+    """Build the canonical Manifest v2.6/v2.7 `manifest['cognition']` section for Slot 2."""
+    if isinstance(bank, BookActivatorSlot2Bank):
+        eff_mode = str(
+            cohab_mode
+            or bank.metadata.get("cohab_mode")
+            or ("mode_b" if set(bank.layers).isdisjoint({20, 22, 24}) else "mode_a")
+        ).strip().lower()
+        eff_w = str(weights_path or "cognition/slot2_book_activator.safetensors")
+        eff_c = str(config_path or "cognition/slot2_book_activator_config.json")
+        sec: Dict[str, Any] = {
+            "type": "book_activator_slot2",
+            "format": bank.format_id,
+            "persona_id": bank.persona_id,
+            "book_id": bank.book_id,
+            "weights_path": eff_w,
+            "config_path": eff_c,
+            "layers": [int(l) for l in bank.layers],
+            "alpha_by_layer": {str(l): float(bank.alpha_by_layer[l]) for l in bank.layers},
+            "max_delta_ratio": float(bank.max_delta_ratio),
+            "cohab_mode": eff_mode,
+            "source_kind": "book_activator_zero_summary",
+            "filter_mode": bank.filter_mode,
+            "score_mode": bank.score_mode,
+            "gate_mode": bank.gate_mode,
+            "chat_gate_mode": bank.chat_gate_mode,
+            "dual_center_zeroing": True,
+            "router_mode": bank.router_mode,
+            "router_ema_rho": float(bank.router_ema_rho),
+            "num_clusters": int(bank.num_clusters),
+            "forbid_pre_user_soft_tokens": True,
+            "apply_b_dec_to_input": False,
+            "softplus_floor": 0.0,
+            "enabled": bool(enabled),
+            "default_coeff": float(default_coeff),
+        }
+        raw_pa = bank.pruning_audit if isinstance(bank.pruning_audit, Mapping) else {}
+        if raw_pa:
+            pruned_map = (
+                raw_pa.get("rule3_pruned")
+                if isinstance(raw_pa.get("rule3_pruned"), Mapping)
+                else {}
+            )
+            plot_list = list(raw_pa.get("plot_or_local_facets") or ())
+            sel_list = [int(i) for i in (raw_pa.get("selected_unit_ids") or ())]
+            sec["pruning_audit"] = {
+                "filter_mode": str(raw_pa.get("filter_mode", bank.filter_mode)),
+                "k_total": int(
+                    raw_pa.get(
+                        "k_total",
+                        bank.metadata.get("num_units_raw", len(sel_list) + len(plot_list)),
+                    )
+                ),
+                "selected_unit_ids": sel_list,
+                "num_selected": len(sel_list),
+                "num_plot_or_local_facets": len(plot_list),
+                "plot_or_local_unit_ids": [
+                    int(row["unit_id"])
+                    for row in plot_list
+                    if isinstance(row, Mapping) and "unit_id" in row
+                ],
+                "rule3_pruned_counts": {
+                    "dead": len(pruned_map.get("dead") or ()),
+                    "local": len(pruned_map.get("local") or ()),
+                    "duplicate": len(pruned_map.get("duplicate") or ()),
+                },
+            }
+        return sec
+
     eff_mode = str(
         cohab_mode
         or bank.metadata.get("cohab_mode")
@@ -1461,12 +1610,14 @@ def build_slot2_cognition_manifest_section(
         "type": "slot2_multitopic_cognition",
         "format": CARTRIDGE_SLOT2_COGNITION_FORMAT_ID,
         "persona_id": bank.persona_id,
-        "weights_path": str(weights_path),
-        "config_path": str(config_path),
+        "weights_path": str(weights_path or "cognition/slot2_cognition.safetensors"),
+        "config_path": str(config_path or "cognition/slot2_cognition_config.json"),
         "layers": [int(l) for l in bank.layers],
         "cohab_mode": eff_mode,
         "score_mode": bank.score_mode,
         "gate_mode": bank.gate_mode,
+        "chat_gate_mode": bank.chat_gate_mode,
+        "dual_center_zeroing": True,
         "router_mode": bank.router_mode,
         "router_ema_rho": float(bank.router_ema_rho),
         "num_clusters": int(bank.num_clusters),
@@ -1740,12 +1891,15 @@ def build_cartridge_manifest_dict(
     files_map = section_files or {}
     overrides = raw_section_overrides or {}
 
+    has_v2_7_slots = isinstance(composed.slot2_cognition_bank, BookActivatorSlot2Bank)
     has_v2_6_slots = (
         composed.slot2_cognition_bank is not None
         or composed.slot3_attitude_bank is not None
     )
     eff_version = str(composed.version or "2.0")
-    if has_v2_6_slots and _version_tuple(eff_version) < (2, 6):
+    if has_v2_7_slots and _version_tuple(eff_version) < (2, 7):
+        eff_version = "2.7"
+    elif has_v2_6_slots and _version_tuple(eff_version) < (2, 6):
         eff_version = CARTRIDGE_ATTITUDE_V2_6_SCHEMA_VERSION
 
     manifest: Dict[str, Any] = {
@@ -1846,8 +2000,8 @@ def build_cartridge_manifest_dict(
         )
         manifest["cognition"] = build_slot2_cognition_manifest_section(
             composed.slot2_cognition_bank,
-            weights_path=slot2_weights_path or "cognition/slot2_cognition.safetensors",
-            config_path=slot2_config_path or "cognition/slot2_cognition_config.json",
+            weights_path=slot2_weights_path,
+            config_path=slot2_config_path,
             enabled=bool(composed.slot2_cognition_enabled),
             default_coeff=float(composed.slot2_coeff),
             cohab_mode=cohab_m,
@@ -2077,14 +2231,18 @@ def write_cartridge_bundle_files(
                 )
                 section_files[sec_name][l_idx] = cand_name
 
-    # Save optional Slot 2 Zero-Synthetic Multi-Topic Cognition Bank (v2.6)
+    # Save optional Slot 2 Zero-Summary BookActivator (v2.7) OR Zero-Synthetic Multi-Topic Cognition Bank (v2.6)
     slot2_weights_rel: Optional[str] = None
     slot2_config_rel: Optional[str] = None
     if cfg.slot2_cognition_bank is not None:
         cog_dir = os.path.join(output_dir, "cognition")
         os.makedirs(cog_dir, exist_ok=True)
-        slot2_weights_rel = "cognition/slot2_cognition.safetensors"
-        slot2_config_rel = "cognition/slot2_cognition_config.json"
+        if isinstance(cfg.slot2_cognition_bank, BookActivatorSlot2Bank):
+            slot2_weights_rel = "cognition/slot2_book_activator.safetensors"
+            slot2_config_rel = "cognition/slot2_book_activator_config.json"
+        else:
+            slot2_weights_rel = "cognition/slot2_cognition.safetensors"
+            slot2_config_rel = "cognition/slot2_cognition_config.json"
         cfg.slot2_cognition_bank.save_safetensors(os.path.join(output_dir, slot2_weights_rel))
         saved_summary["cognition"] = {
             "weights_path": slot2_weights_rel,
@@ -2533,9 +2691,9 @@ def compose_cartridges(
             eff_cohab_mode = "mode_a" if shared_layers else "mode_b"
 
         if eff_cohab_mode == "mode_a":
-            already_scaled = (
-                composed.slot3_attitude_bank.metadata.get("cohab_res_scale") is not None
-            )
+            prev_scale_raw = composed.slot3_attitude_bank.metadata.get("cohab_res_scale")
+            already_scaled = prev_scale_raw is not None
+            prev_res_scale = float(prev_scale_raw) if already_scaled else 0.75
             eff_res_scale = 1.0 if already_scaled else 0.75
             s2_out, s3_out, contract = apply_cohab_mode_to_banks(
                 composed.slot2_cognition_bank,
@@ -2550,9 +2708,8 @@ def compose_cartridges(
             elif composed.slot3_lead_anti_spec is not None:
                 composed.slot3_attitude_bank.lead_anti_spec = composed.slot3_lead_anti_spec
             if already_scaled:
-                contract["slot3_res_scale"] = float(
-                    composed.slot3_attitude_bank.metadata.get("cohab_res_scale", 0.75)
-                )
+                composed.slot3_attitude_bank.metadata["cohab_res_scale"] = prev_res_scale
+                contract["slot3_res_scale"] = prev_res_scale
             composed.cohab_contract = contract
         else:
             s2_out, s3_out, contract = apply_cohab_mode_to_banks(
@@ -2579,7 +2736,10 @@ def compose_cartridges(
             {int(k): float(v) for k, v in max_delta_ratio_by_layer.items()}
         )
 
-    if composed.slot2_cognition_bank is not None or composed.slot3_attitude_bank is not None:
+    if isinstance(composed.slot2_cognition_bank, BookActivatorSlot2Bank):
+        if _version_tuple(composed.version) < (2, 7):
+            composed.version = "2.7"
+    elif composed.slot2_cognition_bank is not None or composed.slot3_attitude_bank is not None:
         if _version_tuple(composed.version) < (2, 6):
             composed.version = CARTRIDGE_ATTITUDE_V2_6_SCHEMA_VERSION
 
@@ -2643,15 +2803,20 @@ def export_composed_cartridge(
 __all__ = [
     "ATTITUDE_PACK_FORMAT_ID",
     "CARTRIDGE_ATTITUDE_V2_6_SCHEMA_VERSION",
+    "CARTRIDGE_BOOK_ACTIVATOR_FORMAT_ID",
     "CARTRIDGE_MULTILAYER_VALUE_TREE_FORMAT_ID",
     "CARTRIDGE_SLOT2_COGNITION_FORMAT_ID",
     "CONCEPT_ATLAS_V2_FORMAT_ID",
     "CONCEPT_CAPSULE_PACK_FORMAT_ID",
     "FACETED_CONCEPTS_FORMAT_ID",
+    "LEGAL_DYNAMIC_ORTHO_MODES",
+    "LEGAL_ORTHO_STRATEGIES",
     "LEGAL_SOURCE_PACKS",
+    "UPSTREAM_BOOK_ACTIVATOR_FORMAT_ID",
     "VALID_FACET_TYPES",
     "AtomicCapsuleSpec",
     "AttitudeSceneReplyPack",
+    "BookActivatorSlot2Bank",
     "CartridgeRuntimeConfig",
     "ConceptAtlasV2Config",
     "ConceptCapsulePack",
@@ -2700,6 +2865,7 @@ __all__ = [
     "save_concept_atlas_v2_safetensors",
     "save_faceted_concepts_safetensors",
     "save_sae_slice_safetensors",
+    "validate_cohab_contract",
     "validate_v2_1_precision",
     "write_cartridge_bundle_files",
     "write_synaptic_bridge_files",

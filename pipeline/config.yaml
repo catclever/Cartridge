@@ -55,9 +55,17 @@ forge:
     max_cliche_ratio: 0.40
     cliche_penalty: 3.0
   slot2_cognition:
+    default_source: "book_ledger"
     cohab_mode: "mode_a"
     layers_mode_a: [15, 20, 22]
     layers_mode_b: [15, 18]
+    layers_book_activator: [18, 20, 22]
+    alpha_by_layer_book_activator: {18: 0.14, 20: 0.16, 22: 0.16}
+    max_delta_ratio_book_activator: 0.14
+    book_activator_k: 32
+    book_activator_cog_keep_ratio: 0.55
+    book_activator_window_tokens: 1024
+    book_activator_min_left_tokens: 256
     cluster_layer: 18
     score_mode: "raw_energy"
     gate_mode: "causal_ema"

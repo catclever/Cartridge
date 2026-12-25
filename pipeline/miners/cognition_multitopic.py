@@ -5,8 +5,14 @@ Zero-Synthetic Multi-Topic Slot 2 (`Cognition`) Activation Capture & Compiler Pi
 Consumes verbatim book quotes from either `BookSoulLedger` (`project_slot2_quotes`) or
 `--quotes_jsonl` (`slot2_quotes.py` / `scene_reply_pairs.jsonl`), strictly NEVER leaking
 Slot 3 synthetic fields (`scene`, `base_reply`, `persona_reply`), and compiles a
-`#043/#046` `Slot2CognitionBank` across dual backends (`MLX` 8-bit / `Torch` bf16;
-4-bit strictly forbidden).
+`#043/#046/#048/#055` `Slot2CognitionBank` across dual backends (`MLX` 8-bit / `Torch` bf16;
+4-bit strictly forbidden):
+  - `#048` Natural Low-Dose Regression Law: Mode A defaults strictly to `{15: 0.10, 20: 0.12, 22: 0.12}`
+    even when `beta_neg > 0.0` (eliminating static-ortho compensation inflation).
+  - `#055` Dual-Center Zeroing & Assistant Token-0 Isolation: extracts chat calibration sequences
+    strictly over `user_probe_span = [u0, u1)` (`extract_chat_user_span_sequences`), completely
+    eliminating `<|im_end|>\\n<|im_start|>assistant\\n` Token-0 spikes from `mu_chat_obj` and `tau_chat`
+    while keeping `off_token_seqs_by_layer` strictly pure raw (`D_off + Wiki`) for `mu_raw_obj` and `tau`.
 """
 
 from __future__ import annotations
@@ -28,12 +34,17 @@ from pipeline.miners.slot2_quotes import (
     load_slot2_quotes_jsonl,
 )
 from pipeline.runtime.backend_abc import get_transformer_layers
-from pipeline.runtime.chat_window import get_special_token_ids
-
+from pipeline.runtime.chat_window import (
+    find_assistant_header_index,
+    get_special_token_ids,
+    resolve_chat_role_token_ids,
+)
+from pipeline.runtime.gearbox import compute_latest_user_probe_isolation
 from pipeline.runtime.slot2_cognition import (
     DEFAULT_CLUSTER_LAYER,
     DEFAULT_MODE_A_LAYERS,
     DEFAULT_MODE_B_LAYERS,
+    LEGAL_CHAT_GATE_MODES,
     Slot2CognitionBank,
     compile_slot2_cognition_bank,
 )
@@ -50,6 +61,70 @@ STORY_WRAPPED_TECH_PROMPTS: Tuple[str, ...] = (
     "昨晚部署完新版本后，有台应用服务器的连接数一直降不下去，netstat 看到上千条 CLOSE_WAIT，这一般说明代码里漏了什么？",
     "早高峰期间 Kafka 消费组突然陷入频繁 Rebalance 且消息积压严重，排查时应先核对哪几个超时和心跳参数？",
     "刚才用 curl 调内网接口返回完全正常，但前端页面一发请求就被浏览器拦截报 CORS 预检失败，服务端需要补齐哪些响应头？",
+)
+
+# Deterministic narrative/scene-framed objective chat calibration pools (#055):
+# Strictly disjoint from STORY_WRAPPED_TECH_PROMPTS, modern_transfer_30.txt, test_sentences.txt, and persona books.
+_FALLBACK_SCENE_SHELL_OBJECTIVE_CHAT_ZH: Tuple[str, ...] = (
+    "清晨面包房刚开机预热，商用层炉的温控表读数比红外测温枪偏低了二十五摄氏度，该如何校准热电偶探头？",
+    "在学院地下实验室调测模拟电路时，示波器底噪总是叠着五十赫兹工频毛刺，接地环路一般怎么定位？",
+    "周日巡检家用存储柜，ZFS 定期校验报告有三个数据块出现校验和纠正计数，需要先检查线缆还是内存？",
+    "雨天骑车去车站的路上，油压碟刹一捏就发出尖锐啸叫且制动力下降，通常是碟片沾油还是来令片釉化？",
+    "顶楼温室的滴灌电磁阀在定时控制器断电后仍微微渗水，拆洗膜片时需要检查哪几个密封部件？",
+    "在海拔三千米的营地煮水时，丁烷气罐火力越来越弱且罐壁结霜，从饱和蒸气压角度有什么物理缓解办法？",
+    "暗房冲洗黑白胶卷时定影液用了十几个卷后变浑浊，该用什么简单试验判断硫代硫酸盐是否已经耗尽？",
+    "刚开缸两周的淡水鱼缸测出亚硝酸盐浓度突然升高，硝化细菌群落建立期间应该如何控制换水与喂食量？",
+    "梅雨季在书房用桌面三维打印机打 PETG 零件，喷嘴拉丝且表面全是小气泡，耗材烘干温度和时间怎么设？",
+    "录音棚里电容麦克风开启四十八伏幻象电源后底噪突然多出沙沙声，排查卡农线与话放防潮该按什么步骤？",
+    "老宅阁楼加装无线路由器后，五吉赫频段隔了一堵承重砖墙信号就掉到负八十毫瓦分贝，信道与摆放怎么调？",
+    "寒潮降温后的早晨汽车拧钥匙启动吃力，万用表测铅酸蓄电池静态电压只有十一伏八，如何区分亏电与极板硫化？",
+    "天然酵种放在室温二十八度的厨房发酵，四小时就涨到最高点并开始回落发酸，喂养水粉比例该如何调整？",
+    "新买的生铁平底锅开锅涂油烘烤后表面发黏且局部起皮，通常是油层太厚还是聚合温度没达到烟点？",
+    "整理防潮箱时发现一支老定焦镜头前组边缘长了蛛网状霉丝，在送修清洗前怎样隔离防止孢子传染其他器材？",
+    "干燥冬天用平刀磨豆机研磨浅烘豆时银皮到处飞散且出粉口结块，RDT 微量喷水除静电的原理和用量是什么？",
+    "屋顶光伏逆变器在午后树影掠过单块组件时整串输出功率骤降一半，旁路二极管与最大功率点跟踪是如何配合的？",
+    "实验室超声波清洗机换上新配的纯水后空化清洗效果明显偏弱，为什么开机前需要先做十分钟脱气处理？",
+    "冬季门诊给手指冰凉的受试者夹指脉氧仪时读数频繁跳变偏低，外周灌注不足是如何影响双波长吸光度比值的？",
+    "小型数控铣床连续加工两小时铝合金后，Z 轴基准面比冷机时下沉了零点零三毫米，主轴热伸长补偿一般怎么做？",
+    "值班交接时发现历史归档库的 MySQL 二级索引页分裂严重导致写入吞吐腰斩，主键改成自增或有序 UUIDv7 能缓解哪些页拷贝开销？",
+    "同事下班前改了一版定时批处理任务，结果 systemd timer 在跨夏令时切换后连续漏跑了一轮，Persistent 与 AccuracySec 参数该怎么配？",
+    "凌晨巡检预发集群时某个微服务反复因探针超时触发容器重启，怎样区分是 JVM 垃圾回收停顿过长还是下游连接池耗尽？",
+    "帮实习生调一段异步爬虫脚本时发现事件循环延迟高达两秒，常见同步阻塞调用混进 asyncio 协程后该用什么调试开关快速揪出来？",
+    "前端构建流水线在开启全量源码映射后打包节点内存直接飙破上限，除了调高堆上限还有哪些分块产出的构建配置可以降内存？",
+    "跨机房调用的长连接客户端每隔十分钟就被中间负载均衡器静默掐断并收到复位包，HTTP/2 心跳探测周期通常该设在什么范围？",
+    "桌面客户端在多显示器高分屏与普通屏之间来回拖拽窗口时字体边缘发虚，渲染层按物理像素比动态重算视口矩阵的标准流程是什么？",
+    "接手维护一套老的编译工作流时每次改一行头文件都会触发全量重编，预编译头与编译缓存命中率低一般从哪些依赖宏开始查？",
+)
+
+_FALLBACK_SCENE_SHELL_OBJECTIVE_CHAT_EN: Tuple[str, ...] = (
+    "At dawn in the neighborhood bakery, the deck oven thermocouple reads twenty-five Celsius below an infrared thermometer; how should we check probe calibration?",
+    "While testing an analog filter in the basement electronics lab, a fifty-hertz hum keeps riding on the oscilloscope trace; how do you isolate a ground loop?",
+    "During a Sunday check on a home file server, a scheduled ZFS scrub reported three repaired checksum errors on one drive; should cables or RAM be tested first?",
+    "Riding through steady rain toward the train platform, my hydraulic disc brakes started howling loudly; how do you tell rotor oil contamination from glazed pads?",
+    "In our rooftop greenhouse, a 24-volt irrigation solenoid valve keeps dripping slowly after power shuts off; which diaphragm or seat parts usually cause this?",
+    "At a high-altitude mountain camp near freezing, our butane canister stove lost flame pressure as frost formed on the shell; why does vapor pressure drop so fast?",
+    "In the community darkroom, a batch of black-and-white film fixer turned cloudy after a dozen rolls; how does a clip clearing test verify hypo exhaustion?",
+    "Two weeks after setting up a freshwater aquarium, nitrite readings spiked sharply overnight; how should water changes be managed while nitrifying bacteria mature?",
+    "Printing PETG brackets during a humid week left heavy stringing and tiny popping bubbles from the nozzle; what drying temperature and duration restore the spool?",
+    "Inside a small vocal booth, turning on 48-volt phantom power introduced a faint crackling hiss on a condenser mic; how do we rule out capsule moisture vs XLR faults?",
+    "After placing a Wi-Fi access point in an attic studio, the 5 GHz signal drops below -80 dBm behind one brick wall; how do frequency attenuation and channel width interact?",
+    "On a frosty morning the car starter cranked sluggishly and the lead-acid battery measured 11.8 volts at rest; how do you distinguish cold CCA sag from sulfation?",
+    "Left in a warm 28-degree kitchen, my sourdough levain peaked and collapsed within four hours; how should inoculation ratio and hydration be adjusted to slow fermentation?",
+    "After seasoning a bare cast-iron skillet in the oven, the surface came out tacky and blotchy instead of dry; was the oil coat too thick or below smoke point?",
+    "Opening a dry cabinet revealed spiderweb fungus along the front element of an old prime lens; how should it be quarantined before optical disassembly and cleaning?",
+    "In dry winter air, single-dosing light-roast beans on a flat-burr grinder sprays chaff everywhere; how does a tiny water droplet dissipate triboelectric static?",
+    "When an afternoon chimney shadow crosses one panel of a rooftop solar string, inverter wattage drops disproportionately; how do bypass diodes and MPPT handle partial shade?",
+    " right after refilling an ultrasonic bath with fresh tap water, cavitation cleaning feels noticeably weak; why is a degassing cycle needed to strip dissolved gases?",
+    "In a chilly clinic room, a fingertip pulse oximeter gives erratic readings on cold hands; how does low peripheral perfusion distort red-to-infrared absorbance ratios?",
+    "Two hours into machining aluminum plates on a benchtop CNC mill, the Z reference drifted thirty microns deeper; how do shops compensate for spindle thermal growth?",
+    "During shift handoff on our archival MySQL instance, random UUID primary keys caused severe B-tree page splits; how does time-ordered UUIDv7 reduce page fragmentation?",
+    "After a teammate updated a nightly batch job, our systemd timer missed a run across a clock change; how do Persistent and AccuracySec control catch-up scheduling?",
+    "On the overnight staging cluster, one worker pod keeps failing its liveness check under load; how do we separate stop-the-world GC pauses from thread-pool starvation?",
+    "While helping an intern profile an asyncio scraper, event-loop lag spiked past two seconds; which debug flags pinpoint accidental synchronous blocking calls?",
+    "Enabling full source maps on our CI bundler pushed worker memory past the container limit; which chunk-splitting or external map options cut peak heap usage?",
+    "Long-lived gRPC channels across two data centers drop every ten minutes through an idle NAT gateway; how should HTTP/2 keepalive ping intervals be tuned?",
+    "Dragging our desktop app window between a Retina display and a 1080p monitor leaves blurry glyph edges; how should backing-store scale factors rebind the viewport?",
+    "Touching a single shared header in a legacy C++ repo triggers a twenty-minute rebuild; how do you audit include graphs and ccache preprocessor misses?",
 )
 
 # Clean deterministic fallback pools (strictly disjoint from eval suites & persona books)
@@ -175,7 +250,6 @@ def load_slot2_quotes_from_source(
             rows = [_normalize_row_from_quote(q) for q in quotes]
             source_kind = "slot2_quotes_jsonl"
         except Exception:
-            # Fallback reader for raw JSONL / scene_reply_pairs.jsonl extracting ONLY raw_quote & tags
             with open(path, "r", encoding="utf-8") as f:
                 for line_no, raw_line in enumerate(f, start=1):
                     s = raw_line.strip()
@@ -259,7 +333,8 @@ def _filter_disjoint_from_eval(texts: Sequence[str], forbidden_compacts: Set[str
     kept: List[str] = []
     dropped = 0
     for t in texts:
-        c = compact_alnum_cjk(t)
+        s_clean = str(t).strip()
+        c = compact_alnum_cjk(s_clean)
         if not c:
             continue
         is_hit = c in forbidden_compacts or any(
@@ -269,7 +344,7 @@ def _filter_disjoint_from_eval(texts: Sequence[str], forbidden_compacts: Set[str
         if is_hit:
             dropped += 1
         else:
-            kept.append(t)
+            kept.append(s_clean)
     return kept, dropped
 
 
@@ -284,9 +359,10 @@ def load_slot2_off_domain_pools(
     exclude_eval_texts: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """
-    Load off-domain calibration pools (`d_off_objective`, `tier_a_wiki`, `tier_a_modern_lit`)
-    with strict eval-leakage filtering against `modern_transfer_30`, `test_sentences`,
-    `STORY_WRAPPED_TECH_PROMPTS`, and any caller-provided `exclude_eval_texts`.
+    Load off-domain calibration pools (`d_off_objective`, `d_off_scene_shell_chat`,
+    `tier_a_wiki`, `tier_a_modern_lit`) with strict eval-leakage filtering against
+    `modern_transfer_30`, `test_sentences`, `STORY_WRAPPED_TECH_PROMPTS`, and any
+    caller-provided `exclude_eval_texts`.
     """
     eff_lang = str(lang or "zh").strip().lower()
     if eff_lang not in ("zh", "en"):
@@ -299,6 +375,13 @@ def load_slot2_off_domain_pools(
     d_off_texts, d_off_dropped = _filter_disjoint_from_eval(
         [r["prompt"] for r in d_off_recs], forbidden_compacts
     )
+
+    fb_scene_chat = (
+        _FALLBACK_SCENE_SHELL_OBJECTIVE_CHAT_ZH
+        if eff_lang == "zh"
+        else _FALLBACK_SCENE_SHELL_OBJECTIVE_CHAT_EN
+    )
+    scene_chat_texts, scene_chat_dropped = _filter_disjoint_from_eval(fb_scene_chat, forbidden_compacts)
 
     if tier_a_wiki_gz and os.path.isfile(str(tier_a_wiki_gz)):
         wiki_raw = _read_text_pool_from_file(str(tier_a_wiki_gz), max_items=n_wiki, seed=seed)
@@ -321,11 +404,17 @@ def load_slot2_off_domain_pools(
     return {
         "lang": eff_lang,
         "d_off_objective": d_off_texts,
+        "d_off_scene_shell_chat": scene_chat_texts,
         "tier_a_wiki": wiki_texts,
         "tier_a_modern_lit": lit_texts,
-        "sources": {"tier_a_wiki": wiki_src, "tier_a_modern_lit": lit_src},
+        "sources": {
+            "tier_a_wiki": wiki_src,
+            "tier_a_modern_lit": lit_src,
+            "d_off_scene_shell_chat": "builtin_fallback",
+        },
         "eval_dropped": {
             "d_off_objective": d_off_dropped,
+            "d_off_scene_shell_chat": scene_chat_dropped,
             "tier_a_wiki": wiki_dropped,
             "tier_a_modern_lit": lit_dropped,
         },
@@ -361,6 +450,35 @@ def _format_user_chat_prompt(tokenizer: Any, user_text: str) -> str:
         except Exception:
             pass
     return f"<|im_start|>user\n{user_text}<|im_end|>\n<|im_start|>assistant\n"
+
+
+def _normalize_encoded_ids(raw_ids: Any) -> List[int]:
+    if isinstance(raw_ids, np.ndarray):
+        return [int(x) for x in raw_ids.reshape(-1).tolist()]
+    if isinstance(raw_ids, (list, tuple)):
+        if raw_ids and isinstance(raw_ids[0], (list, tuple, np.ndarray)):
+            return [int(x) for x in list(raw_ids[0])]
+        return [int(x) for x in raw_ids]
+    return [int(x) for x in list(raw_ids)]
+
+
+def _encode_chat_text_candidates(tokenizer: Any, chat_text: str) -> Tuple[List[int], List[int]]:
+    """Return `(default_encode_ids, no_special_encode_ids)` to match any backend's exact tokenization."""
+    if hasattr(tokenizer, "encode") and callable(tokenizer.encode):
+        t_def = _normalize_encoded_ids(tokenizer.encode(chat_text))
+        try:
+            t_nospec = _normalize_encoded_ids(tokenizer.encode(chat_text, add_special_tokens=False))
+        except TypeError:
+            t_nospec = t_def
+        return t_def, t_nospec
+    if callable(tokenizer):
+        t_def = _normalize_encoded_ids(tokenizer(chat_text)["input_ids"])
+        try:
+            t_nospec = _normalize_encoded_ids(tokenizer(chat_text, add_special_tokens=False)["input_ids"])
+        except TypeError:
+            t_nospec = t_def
+        return t_def, t_nospec
+    return [], []
 
 
 def extract_multilayer_sequences(
@@ -444,13 +562,9 @@ def extract_multilayer_sequences(
                     for l in layer_list:
                         captured[l] = None
                     if hasattr(tokenizer, "encode"):
-                        tids = tokenizer.encode(txt)
+                        tids = _normalize_encoded_ids(tokenizer.encode(txt))
                     else:
-                        tids = tokenizer(txt)["input_ids"]
-                    if isinstance(tids, np.ndarray):
-                        tids = tids.reshape(-1).tolist()
-                    elif isinstance(tids, list) and tids and isinstance(tids[0], list):
-                        tids = tids[0]
+                        tids = _normalize_encoded_ids(tokenizer(txt)["input_ids"])
                     inp_t = torch.tensor([tids], dtype=torch.long, device=dev)
                     model(inp_t)
                     keep = [i for i, tid in enumerate(tids) if int(tid) not in special_ids]
@@ -485,6 +599,96 @@ def extract_multilayer_sequences(
             for it in items
         ]
     return out_fb
+
+
+# [BUG FIX #055 - Exact Chat User-Span `[u0:u1)` Calibration Slicing]
+# (1) Problem Fixed: Extracting full chat-templated prompts (`<|im_start|>user\n...\n<|im_start|>assistant\n`)
+#     with `exclude_special_tokens=True` retained the non-special role words (`user`, `\n`, `assistant`, `\n`)
+#     including the final Assistant Token-0 (`\n` after `assistant`), whose massive pre-generation hidden-state
+#     spike (`835-1008` on Qwen3-8B) poisoned `doff_chat_seqs` and inflated `tau` by 100x.
+# (2) Method / Logic Used: Run forward capture with `exclude_special_tokens=False` so hidden-state indices
+#     align 1:1 with `tids`, resolve `user_probe_span = (u0, u1)` via `compute_latest_user_probe_isolation`,
+#     and slice STRICTLY `[i for i in range(u0, u1) if tids[i] not in special_ids]` (gracefully falling back
+#     to `seq[skip_k:]` only for synthetic fixed-length mock backends where `seq.shape[0] != len(tids)`).
+# (3) Caveats: Returned sequences are already user-span sliced (prefix & headers removed), so downstream
+#     mean pooling and `compile_slot2_cognition_bank` MUST NOT drop an additional `skip_prefix_positions` tokens.
+
+
+def extract_chat_user_span_sequences(
+    backend: Any,
+    model: Any,
+    tokenizer: Any,
+    user_prompts: Sequence[str],
+    layers: Sequence[int],
+    *,
+    skip_prefix_positions: int = 2,
+) -> Dict[int, List[np.ndarray]]:
+    """
+    Format `user_prompts` with the active chat template, run un-pooled multi-layer activation
+    capture (`exclude_special_tokens=False`), and slice each sequence STRICTLY to its clean
+    `user_probe_span = [u0, u1)` (excluding `<|im_start|>user\\n`, `<|im_end|>`, and
+    `<|im_start|>assistant\\n` Token-0!).
+    """
+    layer_list = sorted({int(l) for l in layers})
+    prompt_list = [str(p) for p in user_prompts]
+    if not prompt_list:
+        return {l: [] for l in layer_list}
+
+    chat_texts = [_format_user_chat_prompt(tokenizer, p) for p in prompt_list]
+    full_seqs_by_l = extract_multilayer_sequences(
+        backend,
+        model,
+        tokenizer,
+        chat_texts,
+        layer_list,
+        exclude_special_tokens=False,
+    )
+
+    role_ids = resolve_chat_role_token_ids(tokenizer) if tokenizer is not None else None
+    special_ids = get_special_token_ids(tokenizer) if tokenizer is not None else set()
+    skip_k = max(0, int(skip_prefix_positions))
+
+    tids_candidates = [_encode_chat_text_candidates(tokenizer, ct) for ct in chat_texts]
+    sliced_by_l: Dict[int, List[np.ndarray]] = {l: [] for l in layer_list}
+
+    for idx_p, (t_def, t_nospec) in enumerate(tids_candidates):
+        for l in layer_list:
+            seq = np.asarray(full_seqs_by_l[l][idx_p], dtype=np.float32)
+            if seq.ndim == 1:
+                seq = seq[None, :]
+            seq_len = int(seq.shape[0])
+
+            matched_tids: Optional[List[int]] = None
+            if len(t_def) == seq_len and seq_len > 0:
+                matched_tids = t_def
+            elif len(t_nospec) == seq_len and seq_len > 0:
+                matched_tids = t_nospec
+
+            if matched_tids is not None:
+                split_idx = find_assistant_header_index(matched_tids, role_ids)
+                iso = compute_latest_user_probe_isolation(
+                    matched_tids,
+                    role_ids,
+                    split_idx=split_idx,
+                    skip_prefix_positions=skip_k,
+                )
+                u0, u1 = iso.user_probe_span
+                keep = [
+                    i
+                    for i in range(u0, u1)
+                    if 0 <= i < seq_len and int(matched_tids[i]) not in special_ids
+                ]
+                if keep:
+                    sliced_by_l[l].append(np.ascontiguousarray(seq[keep], dtype=np.float32))
+                else:
+                    fallback = seq[skip_k:] if seq_len > skip_k else seq
+                    sliced_by_l[l].append(np.ascontiguousarray(fallback, dtype=np.float32))
+            else:
+                # Synthetic / toy mock backend returning fixed-length activations (e.g. seq_len=8)
+                fallback = seq[skip_k:] if seq_len > skip_k else seq
+                sliced_by_l[l].append(np.ascontiguousarray(fallback, dtype=np.float32))
+
+    return sliced_by_l
 
 
 def _pool_sequence_means(
@@ -530,30 +734,55 @@ def capture_slot2_multilayer_pools(
     layers: Sequence[int],
     lang: str = "zh",
     skip_prefix_positions: int = 2,
+    d_off_scene_shell_chat: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """
     Capture multi-layer hidden-state pools across `layers` for Slot 2 compilation:
       - Passage means for `positive`, `negative`, `book_neutral`, `d_off_objective`,
-        `d_off_chat` (chat-template formatted `d_off_objective`), `tier_a_wiki`, and
-        `tier_a_modern_lit`.
-      - Per-token sequences (`off_token_seqs_by_layer`) STRICTLY from `d_off_objective`,
-        `d_off_chat`, and `tier_a_wiki` (NEVER `tier_a_modern_lit`!).
+        `tier_a_wiki`, and `tier_a_modern_lit`.
+      - Pure raw objective token sequences (`off_token_seqs_by_layer`) STRICTLY from
+        `d_off_objective` + `tier_a_wiki` (NEVER `tier_a_modern_lit` and NEVER chat seqs!).
+      - Clean user-span `[u0:u1)` chat objective means & sequences (`d_off_chat_by_layer` /
+        `chat_off_means_by_layer` and `chat_off_token_seqs_by_layer`) from `d_off_objective` +
+        narrative/scene-shell objective chat prompts (`_FALLBACK_SCENE_SHELL_OBJECTIVE_CHAT_*`).
       - Neutral token RMS & token counts (`neutral_rms_by_layer`, `neutral_ntoks_by_layer`).
     """
     layer_list = sorted({int(l) for l in layers})
+    eff_lang = str(lang or "zh").strip().lower()
     pos_texts = [str(r["raw_quote"]) for r in pos_rows]
     neg_texts = [str(r["raw_quote"]) for r in neg_rows]
     neu_texts = [str(r["raw_quote"]) for r in neu_rows]
     d_off_texts = [str(t) for t in d_off_objective]
-    d_off_chat_texts = [_format_user_chat_prompt(tokenizer, t) for t in d_off_texts]
     wiki_texts = [str(t) for t in tier_a_wiki]
     lit_texts = [str(t) for t in tier_a_modern_lit]
+
+    if d_off_scene_shell_chat is not None:
+        scene_chat_list = [str(t) for t in d_off_scene_shell_chat if str(t).strip()]
+    else:
+        forbidden_compacts = {
+            compact_alnum_cjk(t) for t in _load_repo_eval_texts() if compact_alnum_cjk(t)
+        }
+        fb_scene = (
+            _FALLBACK_SCENE_SHELL_OBJECTIVE_CHAT_ZH
+            if eff_lang == "zh"
+            else _FALLBACK_SCENE_SHELL_OBJECTIVE_CHAT_EN
+        )
+        scene_chat_list, _ = _filter_disjoint_from_eval(fb_scene, forbidden_compacts)
+
+    chat_user_prompts = list(d_off_texts) + scene_chat_list
 
     pos_seqs = extract_multilayer_sequences(backend, model, tokenizer, pos_texts, layer_list)
     neg_seqs = extract_multilayer_sequences(backend, model, tokenizer, neg_texts, layer_list)
     neu_seqs = extract_multilayer_sequences(backend, model, tokenizer, neu_texts, layer_list)
     doff_seqs = extract_multilayer_sequences(backend, model, tokenizer, d_off_texts, layer_list)
-    doff_chat_seqs = extract_multilayer_sequences(backend, model, tokenizer, d_off_chat_texts, layer_list)
+    chat_off_seqs = extract_chat_user_span_sequences(
+        backend,
+        model,
+        tokenizer,
+        chat_user_prompts,
+        layer_list,
+        skip_prefix_positions=skip_prefix_positions,
+    )
     wiki_seqs = extract_multilayer_sequences(backend, model, tokenizer, wiki_texts, layer_list)
     lit_seqs = extract_multilayer_sequences(backend, model, tokenizer, lit_texts, layer_list)
 
@@ -565,6 +794,7 @@ def capture_slot2_multilayer_pools(
     wiki_means_by_l: Dict[int, np.ndarray] = {}
     lit_means_by_l: Dict[int, np.ndarray] = {}
     off_token_seqs_by_l: Dict[int, List[np.ndarray]] = {}
+    chat_off_token_seqs_by_l: Dict[int, List[np.ndarray]] = {}
     neutral_rms_by_l: Dict[int, float] = {}
     neutral_ntoks_by_l: Dict[int, int] = {}
 
@@ -576,7 +806,8 @@ def capture_slot2_multilayer_pools(
             n_m = np.zeros((0, d), dtype=np.float64)
         bn_m, bn_rms, bn_ntoks = _pool_sequence_means(neu_seqs[l], skip_prefix_positions)
         do_m, do_rms, do_ntoks = _pool_sequence_means(doff_seqs[l], skip_prefix_positions)
-        dc_m, _, _ = _pool_sequence_means(doff_chat_seqs[l], skip_prefix_positions)
+        # chat_off_seqs[l] is ALREADY sliced strictly to [u0:u1), so skip_prefix_positions=0!
+        dc_m, _, _ = _pool_sequence_means(chat_off_seqs[l], skip_prefix_positions=0)
         wk_m, _, _ = _pool_sequence_means(wiki_seqs[l], skip_prefix_positions)
         lt_m, _, _ = _pool_sequence_means(lit_seqs[l], skip_prefix_positions)
 
@@ -587,8 +818,11 @@ def capture_slot2_multilayer_pools(
         doff_chat_means_by_l[l] = dc_m
         wiki_means_by_l[l] = wk_m
         lit_means_by_l[l] = lt_m
-        # HARD REDLINE: tier_a_modern_lit is NEVER included in off_token_seqs_by_layer!
-        off_token_seqs_by_l[l] = list(doff_seqs[l]) + list(doff_chat_seqs[l]) + list(wiki_seqs[l])
+        # HARD REDLINES (#043 + #055):
+        # 1) tier_a_modern_lit NEVER enters off_token_seqs_by_layer or chat_off_token_seqs_by_layer!
+        # 2) off_token_seqs_by_layer is strictly PURE RAW objective sequences (D_off + Wiki)!
+        off_token_seqs_by_l[l] = list(doff_seqs[l]) + list(wiki_seqs[l])
+        chat_off_token_seqs_by_l[l] = list(chat_off_seqs[l])
         neutral_rms_by_l[l] = bn_rms if bn_ntoks > 0 else do_rms
         neutral_ntoks_by_l[l] = bn_ntoks if bn_ntoks > 0 else do_ntoks
 
@@ -599,9 +833,11 @@ def capture_slot2_multilayer_pools(
         "book_neutral_by_layer": neu_means_by_l,
         "d_off_objective_by_layer": doff_means_by_l,
         "d_off_chat_by_layer": doff_chat_means_by_l,
+        "chat_off_means_by_layer": doff_chat_means_by_l,
         "tier_a_wiki_by_layer": wiki_means_by_l,
         "tier_a_modern_lit_by_layer": lit_means_by_l,
         "off_token_seqs_by_layer": off_token_seqs_by_l,
+        "chat_off_token_seqs_by_layer": chat_off_token_seqs_by_l,
         "neutral_rms_by_layer": neutral_rms_by_l,
         "neutral_ntoks_by_layer": neutral_ntoks_by_l,
     }
@@ -620,6 +856,7 @@ def mine_slot2_multitopic_bank(
     layers: Optional[Sequence[int]] = None,
     alpha_by_layer: Optional[Mapping[int, float]] = None,
     beta_neg: float = 0.0,
+    chat_gate_mode: str = "user_span_causal_mean_latch",
     lang: str = "zh",
     model_repo: str = "Qwen/Qwen3-8B",
     precision: Optional[str] = None,
@@ -641,20 +878,19 @@ def mine_slot2_multitopic_bank(
     seed: int = 42,
 ) -> Tuple[Slot2CognitionBank, Dict[str, Any]]:
     """
-    End-to-end Zero-Synthetic Multi-Topic Slot 2 (`#043/#046`) activation capture and
-    compilation pipeline.
+    End-to-end Zero-Synthetic Multi-Topic Slot 2 (`#043/#046/#048/#055`) activation capture
+    and compilation pipeline.
 
     Enforces:
       - 4-bit precision ban (`validate_v2_1_precision`),
-      - Mode A default layers `(15, 20, 22)` (`alpha={15:0.10, 20:0.12, 22:0.12}`, or
-        `{15:0.14, 20:0.16, 22:0.16}` when `beta_neg > 0`); Mode B default layers `(15, 18)`
-        (`alpha={15:0.09, 18:0.11}`, `beta_neg=0.0`),
-      - Locked `#043/#046` defaults (`score_mode="raw_energy"`, `gate_mode="causal_ema"`,
-        `ema_rho=0.25`, `ema_warmup_tokens=4`, `router_mode="rel_energy_decoupled"`,
-        `router_ema_rho=0.04`, `bipolar_shrinkage=6.0`),
-      - Hard redline excluding `tier_a_modern_lit` from `tau`.
+      - `#048` Natural Low-Dose Regression Law: Mode A default layers `(15, 20, 22)` use
+        `alpha={15: 0.10, 20: 0.12, 22: 0.12}` EVEN WHEN `beta_neg > 0.0` (never inflated to
+        `0.14/0.16/0.16`); Mode B default layers `(15, 18)` use `alpha={15: 0.09, 18: 0.11}`,
+        `beta_neg=0.0`,
+      - `#055` Dual-Center Zeroing (`mu_raw_obj` vs `mu_chat_obj`) + clean `[u0:u1)` chat
+        user-span calibration + `chat_gate_mode="user_span_causal_mean_latch"`,
+      - Hard redline excluding `tier_a_modern_lit` from `tau` and `tau_chat`.
     """
-    # Enforce 4-bit precision prohibition
     if precision is not None:
         validate_v2_1_precision(str(precision))
     if backend is not None and getattr(backend, "precision", None):
@@ -664,6 +900,9 @@ def mine_slot2_multitopic_bank(
     mode = str(cohab_mode or "mode_a").strip().lower()
     if mode not in ("mode_a", "mode_b"):
         raise ValueError(f"Unsupported cohab_mode '{cohab_mode}'. Expected 'mode_a' or 'mode_b'.")
+    cg_mode = str(chat_gate_mode or "user_span_causal_mean_latch").strip().lower()
+    if cg_mode not in LEGAL_CHAT_GATE_MODES:
+        raise ValueError(f"Unsupported chat_gate_mode '{chat_gate_mode}'. Expected one of {LEGAL_CHAT_GATE_MODES}.")
 
     if layers is None:
         eff_layers = list(DEFAULT_MODE_A_LAYERS if mode == "mode_a" else DEFAULT_MODE_B_LAYERS)
@@ -677,14 +916,14 @@ def mine_slot2_multitopic_bank(
             if tuple(eff_layers) == DEFAULT_MODE_B_LAYERS:
                 eff_alpha = {15: 0.09, 18: 0.11}
         else:
-            if eff_beta_neg > 0.0:
-                eff_alpha = {15: 0.14, 20: 0.16, 22: 0.16} if tuple(eff_layers) == DEFAULT_MODE_A_LAYERS else {l: 0.15 for l in eff_layers}
+            # #048 Natural Low-Dose Regression Law: ALWAYS {15: 0.10, 20: 0.12, 22: 0.12} in Mode A!
+            if tuple(eff_layers) == DEFAULT_MODE_A_LAYERS:
+                eff_alpha = {15: 0.10, 20: 0.12, 22: 0.12}
             else:
-                eff_alpha = {15: 0.10, 20: 0.12, 22: 0.12} if tuple(eff_layers) == DEFAULT_MODE_A_LAYERS else {l: 0.12 for l in eff_layers}
+                eff_alpha = {l: (0.10 if i == 0 else 0.12) for i, l in enumerate(eff_layers)}
     else:
         eff_alpha = {int(k): float(v) for k, v in alpha_by_layer.items()}
 
-    # Ensure cluster_layer is captured
     if cluster_layer is None:
         eff_cl_layer = DEFAULT_CLUSTER_LAYER if DEFAULT_CLUSTER_LAYER in eff_layers else eff_layers[len(eff_layers) // 2]
     else:
@@ -722,6 +961,7 @@ def mine_slot2_multitopic_bank(
         d_off_objective=off_pools["d_off_objective"],
         tier_a_wiki=off_pools["tier_a_wiki"],
         tier_a_modern_lit=off_pools["tier_a_modern_lit"],
+        d_off_scene_shell_chat=off_pools["d_off_scene_shell_chat"],
         layers=capture_layers,
         lang=lang,
         skip_prefix_positions=skip_prefix_positions,
@@ -736,8 +976,11 @@ def mine_slot2_multitopic_bank(
         d_off_objective_by_layer=captured["d_off_objective_by_layer"],
         tier_a_wiki_by_layer=captured["tier_a_wiki_by_layer"],
         tier_a_modern_lit_by_layer=captured["tier_a_modern_lit_by_layer"],
-        extra_off_means_by_layer=captured["d_off_chat_by_layer"],
         off_token_seqs_by_layer=captured["off_token_seqs_by_layer"],
+        chat_off_means_by_layer=captured["d_off_chat_by_layer"],
+        chat_off_token_seqs_by_layer=captured["chat_off_token_seqs_by_layer"],
+        chat_gate_mode=cg_mode,
+        chat_seqs_already_user_sliced=True,
         neutral_rms_by_layer=captured["neutral_rms_by_layer"],
         pos_is_dialogue=[bool(r["is_dialogue"]) for r in pos_rows],
         neg_is_dialogue=[bool(r["is_dialogue"]) for r in neg_rows],
@@ -766,6 +1009,7 @@ def mine_slot2_multitopic_bank(
         model_repo=model_repo,
         metadata={
             "cohab_mode": mode,
+            "dose_profile": "natural_low_dose_048" if mode == "mode_a" else "mode_b_separated",
             "source_kind": quotes_bundle["source_kind"],
             "slot2_profile": slot2_profile,
             "eval_disjoint_verified": bool(off_pools["eval_disjoint_verified"]),
@@ -778,10 +1022,14 @@ def mine_slot2_multitopic_bank(
         "layers": list(bank.layers),
         "alpha_by_layer": dict(bank.alpha_by_layer),
         "beta_neg": float(bank.beta_neg),
+        "chat_gate_mode": bank.chat_gate_mode,
+        "chat_ref_tokens": float(bank.chat_ref_tokens),
+        "dual_center_zeroing": True,
         "num_clusters": int(bank.num_clusters),
         "quote_counts": dict(quotes_bundle["counts"]),
         "off_pool_counts": {
             "d_off_objective": len(off_pools["d_off_objective"]),
+            "d_off_scene_shell_chat": len(off_pools["d_off_scene_shell_chat"]),
             "tier_a_wiki": len(off_pools["tier_a_wiki"]),
             "tier_a_modern_lit": len(off_pools["tier_a_modern_lit"]),
         },
@@ -795,7 +1043,10 @@ def mine_slot2_multitopic_bank(
 
 __all__ = [
     "STORY_WRAPPED_TECH_PROMPTS",
+    "_FALLBACK_SCENE_SHELL_OBJECTIVE_CHAT_EN",
+    "_FALLBACK_SCENE_SHELL_OBJECTIVE_CHAT_ZH",
     "capture_slot2_multilayer_pools",
+    "extract_chat_user_span_sequences",
     "extract_multilayer_sequences",
     "load_slot2_off_domain_pools",
     "load_slot2_quotes_from_source",

@@ -183,6 +183,9 @@ class _FakeMLXArray:
     def __eq__(self, other: Any) -> "_FakeMLXArray":  # type: ignore[override]
         return _FakeMLXArray(self._data == self._unwrap(other), self._mx_shim)
 
+    def __invert__(self) -> "_FakeMLXArray":
+        return _FakeMLXArray(~self._data, self._mx_shim)
+
 
 class _FakeMLXModule:
     float32 = np.float32
@@ -729,11 +732,12 @@ class TestSlot2CognitionEngine(unittest.TestCase):
         hook_full.reset_turn(isolation=iso, token_ids=raw_tids)
         out_full = hook_full.apply_layer(20, h_seq)
 
-        # Verify Attention Sinks [0, 1] and splice_span [9, 12) have exact 0.0 delta!
+        # Verify [0, max(u1, s1)) = [0, 12) (Attention Sinks [0,2), user [2,9), splice [9,12)) has exact 0.0 delta!
         self.assertEqual(float(np.max(np.abs(out_full[0, :2] - h_seq[0, :2]))), 0.0)
+        self.assertEqual(float(np.max(np.abs(out_full[0, 2:9] - h_seq[0, 2:9]))), 0.0)
         self.assertEqual(float(np.max(np.abs(out_full[0, 9:12] - h_seq[0, 9:12]))), 0.0)
-        # Verify active tokens actually steered
-        self.assertGreater(float(np.max(np.abs(out_full[0, 5:9] - h_seq[0, 5:9]))), 1e-3)
+        # Verify post-user-span assistant tokens [12, 16) actually steered via latched user-span gate!
+        self.assertGreater(float(np.max(np.abs(out_full[0, 12:16] - h_seq[0, 12:16]))), 1e-3)
 
         # Chunked prefill: split into [0..3) (entirely inside warmup -> short-circuits!), [3..10), [10..15), [15..16)
         hook_chunk = Slot2CognitionHook(bank, special_token_ids={1, 2})
@@ -1065,15 +1069,13 @@ class TestCohabDecoupling(unittest.TestCase):
         # Originals untouched
         np.testing.assert_allclose(s2_bank.layer_banks[20].clusters[0].u_stance, orig_u20, atol=0.0)
         self.assertEqual(s3_bank.alpha_res_by_layer[20], orig_a20)
-        # Mode A invariants
+        # Mode A (#048 default: dynamic_active_delta) preserves 100% of Slot 2 u_stance on disk!
         self.assertEqual(contract["shared_layers"], [20, 22])
-        self.assertLess(contract["ortho_diag"]["max_cos_after"], 1e-8)
-        self.assertLess(contract["ortho_diag"]["max_cos_after_f32"], 1e-6)
-        # Direct float64 basis check on stored float32 vectors (< 1e-6)
-        for l in (20, 22):
-            B3 = extract_slot3_layer_basis(s3_bank, l)
-            for c in s2_co.layer_banks[l].clusters:
-                self.assertLess(float(np.max(np.abs(c.u_stance.astype(np.float64) @ B3))), 1e-6)
+        self.assertEqual(contract["ortho_strategy"], "dynamic_active_delta")
+        self.assertIs(contract["parallel_clean_readout"], True)
+        self.assertEqual(contract["dynamic_ortho_mode"], "active_delta")
+        self.assertIs(contract["ortho_diag"]["static_amputation"], False)
+        np.testing.assert_allclose(s2_co.layer_banks[20].clusters[0].u_stance, orig_u20, atol=0.0)
         # P_T, tau, router_mode, router_ema_rho strictly preserved!
         np.testing.assert_allclose(s2_co.layer_banks[20].clusters[0].P_T, orig_pt20, atol=0.0)
         self.assertEqual(s2_co.layer_banks[20].clusters[0].tau, orig_tau20)
@@ -1081,6 +1083,22 @@ class TestCohabDecoupling(unittest.TestCase):
         self.assertAlmostEqual(s2_co.router_ema_rho, 0.04, places=6)
         # Slot 3 dose scaled by 0.75
         self.assertAlmostEqual(s3_co.alpha_res_by_layer[20], orig_a20 * 0.75, places=6)
+
+        # Explicit opt-in ortho_strategy="static_union" still achieves < 1e-8 static basis orthogonality
+        s2_static, _, contract_static = apply_cohab_mode_to_banks(
+            s2_bank,
+            s3_bank,
+            cohab_mode="mode_a",
+            ortho_strategy="static_union",
+            slot3_res_scale=0.75,
+        )
+        self.assertEqual(contract_static["ortho_strategy"], "static_union")
+        self.assertLess(contract_static["ortho_diag"]["max_cos_after"], 1e-8)
+        self.assertLess(contract_static["ortho_diag"]["max_cos_after_f32"], 1e-6)
+        for l in (20, 22):
+            B3 = extract_slot3_layer_basis(s3_bank, l)
+            for c in s2_static.layer_banks[l].clusters:
+                self.assertLess(float(np.max(np.abs(c.u_stance.astype(np.float64) @ B3))), 1e-6)
 
         # Composed hook order check: slot3 before style MUST raise ValueError
         with self.assertRaises(ValueError):

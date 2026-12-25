@@ -108,6 +108,7 @@ from pipeline.runtime.chat_window import (  # noqa: E402
 )
 from pipeline.runtime.cohab_decoupling import (  # noqa: E402
     apply_cohab_mode_to_banks,
+    project_out_active_delta_1d,
 )
 from pipeline.runtime.gearbox import (  # noqa: E402
     TurnProbeIsolationSpec,
@@ -1428,13 +1429,49 @@ class TestCompilerRegressionGuardsAndForgeIntegration(unittest.TestCase):
             s2_bank, s3_bank, cohab_mode="mode_a", slot3_res_scale=0.75
         )
         self.assertEqual(contract["cohab_mode"], "mode_a")
+        self.assertEqual(contract["ortho_strategy"], "dynamic_active_delta")
+        self.assertEqual(contract["dynamic_ortho_mode"], "active_delta")
+        self.assertTrue(contract["parallel_clean_readout"])
         self.assertEqual(contract["shared_layers"], [17])
         self.assertEqual(contract["slot3_layers"], [14, 17, 20])
-        self.assertLess(contract["ortho_diag"]["max_cos_after"], 1e-8)
+        self.assertEqual(contract["ortho_diag"]["strategy"], "dynamic_active_delta")
+        self.assertIs(contract["ortho_diag"]["static_amputation"], False)
+        self.assertAlmostEqual(float(contract["ortho_diag"]["dormant_surviving_norm"]), 1.0, places=6)
+        # Zero compile-time amputation on L17: 100% of u_stance norm preserved on disk
+        self.assertIs(s2_out.metadata.get("cohab_orthogonalized_against_slot3"), False)
+        np.testing.assert_allclose(
+            s2_out.layer_banks[17].clusters[0].u_stance,
+            s2_bank.layer_banks[17].clusters[0].u_stance,
+            atol=1e-7,
+        )
         self.assertAlmostEqual(s3_out.alpha_res_by_layer[14], 0.75, places=6)
         self.assertAlmostEqual(s3_out.alpha_res_by_layer[17], 0.75, places=6)
         self.assertAlmostEqual(s3_out.alpha_res_by_layer[20], 0.75, places=6)
         self.assertIsNotNone(s2_out)
+
+        # Runtime 1D active_delta projection on auto-discovered shared L17:
+        # strips active eye[6] component (< 1e-6 residual cosine) while keeping 100% when S3 is dormant.
+        d2_l17 = s2_out.layer_banks[17].clusters[0].u_stance[None, None, :]
+        d3_coactive = eye[6][None, None, :]
+        d3_dormant = np.zeros_like(d2_l17)
+        aud_l17: Dict[int, Dict[str, Any]] = {}
+        d2_perp_active = project_out_active_delta_1d(d2_l17, d3_coactive, layer=17, audit_by_layer=aud_l17)
+        self.assertLess(float(aud_l17[17]["max_abs_cos_after"]), 1e-6)
+        self.assertAlmostEqual(float(np.linalg.norm(d2_perp_active)), 0.8, places=6)
+        d2_perp_dormant = project_out_active_delta_1d(d2_l17, d3_dormant, layer=17, audit_by_layer=aud_l17)
+        np.testing.assert_array_equal(d2_perp_dormant, d2_l17)
+
+        # Explicit static_union backward compatibility still achieves < 1e-8 compile-time basis ortho
+        s2_static, _s3_static, contract_static = apply_cohab_mode_to_banks(
+            s2_bank,
+            s3_bank,
+            cohab_mode="mode_a",
+            slot3_res_scale=0.75,
+            ortho_strategy="static_union",
+        )
+        self.assertEqual(contract_static["ortho_strategy"], "static_union")
+        self.assertLess(contract_static["ortho_diag"]["max_cos_after"], 1e-8)
+        self.assertIs(s2_static.metadata.get("cohab_orthogonalized_against_slot3"), True)
 
     def test_end_to_end_forge_cartridge_auto_layers_and_explicit_override_v2_6_roundtrip(self) -> None:
         env = build_dry_run_smoke_environment(num_layers=28, d_model=48, golden_layer=16)

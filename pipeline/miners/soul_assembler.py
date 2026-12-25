@@ -23,7 +23,7 @@ Provides clean, off-the-shelf `PretrainedSAE` mining and assembly utilities:
 import json
 import os
 import unicodedata
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -49,6 +49,7 @@ from pipeline.runtime.slices import (
     SynapticBridgeItem,
     validate_clamp_mode,
 )
+from pipeline.runtime.book_activator import BookActivatorSlot2Bank
 from pipeline.runtime.slot2_cognition import Slot2CognitionBank
 from pipeline.runtime.slot3_attitude import (
     CARTRIDGE_ATTITUDE_V2_6_SCHEMA_VERSION,
@@ -916,7 +917,7 @@ def assemble_v2_1_soul_cartridge(
     concept_atlas: Optional[ConceptAtlasV2Config] = None,
     attitude_pack: Optional[AttitudeSceneReplyPack] = None,
     attitude_meta: Optional[Dict[str, Any]] = None,
-    slot2_cognition_bank: Optional[Slot2CognitionBank] = None,
+    slot2_cognition_bank: Optional[Union[Slot2CognitionBank, BookActivatorSlot2Bank]] = None,
     slot3_attitude_bank: Optional[MultiLayerValueTreeBank] = None,
     slot3_lead_anti_spec: Optional[LeadAntiCapitulationSpec] = None,
     cohab_contract: Optional[Dict[str, Any]] = None,
@@ -952,9 +953,12 @@ def assemble_v2_1_soul_cartridge(
         raise ValueError(
             f"Unsupported manifest_version '{manifest_version}'. Cartridge v2.x requires '2.x'."
         )
-    if slot2_cognition_bank is not None and not isinstance(slot2_cognition_bank, Slot2CognitionBank):
+    if slot2_cognition_bank is not None and not isinstance(
+        slot2_cognition_bank, (Slot2CognitionBank, BookActivatorSlot2Bank)
+    ):
         raise TypeError(
-            f"Expected Slot2CognitionBank for slot2_cognition_bank, got {type(slot2_cognition_bank).__name__}."
+            "Expected Slot2CognitionBank or BookActivatorSlot2Bank for slot2_cognition_bank, "
+            f"got {type(slot2_cognition_bank).__name__}."
         )
     if slot3_attitude_bank is not None and not isinstance(slot3_attitude_bank, MultiLayerValueTreeBank):
         raise TypeError(
@@ -964,7 +968,9 @@ def assemble_v2_1_soul_cartridge(
         raise TypeError(
             f"Expected LeadAntiCapitulationSpec for slot3_lead_anti_spec, got {type(slot3_lead_anti_spec).__name__}."
         )
-    if slot2_cognition_bank is not None or slot3_attitude_bank is not None:
+    if isinstance(slot2_cognition_bank, BookActivatorSlot2Bank):
+        ver_str = "2.7"
+    elif slot2_cognition_bank is not None or slot3_attitude_bank is not None:
         ver_str = CARTRIDGE_ATTITUDE_V2_6_SCHEMA_VERSION
 
     valid_mode = validate_clamp_mode(clamp_mode, allow_legacy_v2_0=False)

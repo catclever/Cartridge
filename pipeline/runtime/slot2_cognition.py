@@ -2,20 +2,25 @@
 Zero-Synthetic Multi-Topic Self-Gated Residual Slot 2 (`Cognition`) Engine
 (`pipeline/runtime/slot2_cognition.py`).
 
-Implements the `#043 / #046` Zero-Synthetic Multi-Topic Slot 2 compiler & dual-backend
+Implements the `#043 / #046 / #048 / #055` Zero-Synthetic Multi-Topic Slot 2 compiler & dual-backend
 (`NumPy` / `MLX` / `PyTorch`) runtime hook, 100% lossless wire-format compatible with
 upstream `invoker/orrery/slot2_cognition.py`:
   - Format ID: `cartridge_v2_7_slot2_multitopic_cognition_v1`
   - Pure `float64` mathematical primitives (zero SciPy): two-pass Modified Gram-Schmidt,
-    average-linkage cosine clustering, exact lower-triangular causal EMA weight matrices.
+    average-linkage cosine clustering, exact lower-triangular causal EMA & causal `uniform_mean` matrices.
   - Strict `#043` literary shell stripping (`V_lit`) where `tier_a_modern_lit` is ONLY used
-    to estimate `V_lit` and NEVER enters `tau` deadzone calibration.
+    to estimate `V_lit` and NEVER enters `mu_raw_obj`, `mu_chat_obj`, `tau`, or `tau_chat`.
   - Strict `#046` decoupled routing (`router_mode="rel_energy_decoupled"`,
     `router_ema_rho=0.04`) + Empirical Bayes bipolar shrinkage (`bipolar_shrinkage=6.0`).
+  - Strict `#055` Dual-Center Zeroing (`mu_raw_obj` for raw `WMT21` vs `mu_chat_obj` for chat)
+    + **Chat User-Span Causal Mean Latch** (`chat_gate_mode="user_span_causal_mean_latch"`):
+    accumulates strictly inside `user_probe_span = [u0, u1)`, latches at `u1`, NEVER lets
+    `<|im_end|>`, `splice_span`, `<|im_start|>assistant\\n` Token-0, or Assistant decode tokens
+    enter the gate/router accumulator (0% decode EMA drift), and provides instant `O(1)`
+    zero-matmul dormant decode short-circuiting.
   - Zero `y_base` synthesis, zero global `softplus_floor`, zero `b_dec` subtraction when
     `apply_b_dec_to_input == False`.
-  - Exact chunked-prefill invariance (`max_diff <= 1e-5`) by advancing slow router EMA
-    BEFORE the `O(1)` dormant short-circuit.
+  - Exact chunked-prefill invariance (`max_diff <= 1e-5`) across both Raw Mode and Chat Mode.
 """
 
 from __future__ import annotations
@@ -39,6 +44,7 @@ LEGAL_PARTITION_MODES: Tuple[str, ...] = ("multicluster", "global_single")
 LEGAL_GATE_MODES: Tuple[str, ...] = ("causal_ema", "token_local")
 LEGAL_SCORE_MODES: Tuple[str, ...] = ("rel_energy", "raw_energy")
 LEGAL_ROUTER_MODES: Tuple[str, ...] = ("legacy_gate", "rel_energy_decoupled")
+LEGAL_CHAT_GATE_MODES: Tuple[str, ...] = ("user_span_causal_mean_latch", "legacy_continuous_ema")
 
 DEFAULT_MODE_A_LAYERS: Tuple[int, ...] = (15, 20, 22)
 DEFAULT_MODE_B_LAYERS: Tuple[int, ...] = (15, 18)
@@ -462,7 +468,7 @@ class TopicClusterPartition:
 
 @dataclass
 class Slot2LayerClusterParam:
-    """Per-layer, per-topic-cluster subspace detector and bipolar stance parameters."""
+    """Per-layer, per-topic-cluster subspace detector and bipolar stance parameters (`#043/#046/#055`)."""
 
     cluster_id: int
     P_T: np.ndarray        # [d_model, r_k] float32
@@ -473,6 +479,8 @@ class Slot2LayerClusterParam:
     target_shift: float
     neg_deadzone: float
     diagnostics: Dict[str, Any] = field(default_factory=dict)
+    tau_chat: Optional[float] = None
+    sat_chat: Optional[float] = None
 
     def __post_init__(self) -> None:
         self.cluster_id = int(self.cluster_id)
@@ -493,6 +501,11 @@ class Slot2LayerClusterParam:
         self.sat = float(self.sat)
         if self.sat <= self.tau:
             self.sat = self.tau + 1e-3
+        raw_span = max(self.sat - self.tau, 1e-3)
+        self.tau_chat = float(self.tau) if self.tau_chat is None else float(self.tau_chat)
+        self.sat_chat = (self.tau_chat + raw_span) if self.sat_chat is None else float(self.sat_chat)
+        if self.sat_chat <= self.tau_chat:
+            self.sat_chat = self.tau_chat + 1e-3
         self.target_shift = float(self.target_shift)
         self.neg_deadzone = float(self.neg_deadzone)
         self.diagnostics = dict(self.diagnostics or {})
@@ -508,7 +521,7 @@ class Slot2LayerClusterParam:
 
 @dataclass
 class Slot2LayerBank:
-    """All Slot 2 multi-topic parameters at a single transformer layer."""
+    """All Slot 2 multi-topic parameters at a single transformer layer (`#043/#046/#055`)."""
 
     layer: int
     mu_neu: np.ndarray      # [d_model] float32
@@ -516,6 +529,8 @@ class Slot2LayerBank:
     V_lit: np.ndarray       # [d_model, r_lit] float32
     b_dir: np.ndarray       # [d_model] float32
     clusters: List[Slot2LayerClusterParam]
+    mu_raw_obj: Optional[np.ndarray] = None   # [d_model] float32 (raw objective baseline center)
+    mu_chat_obj: Optional[np.ndarray] = None  # [d_model] float32 (chat user-span baseline center)
 
     def __post_init__(self) -> None:
         self.layer = int(self.layer)
@@ -523,6 +538,22 @@ class Slot2LayerBank:
         d = int(self.mu_neu.shape[0])
         if d <= 0:
             raise ValueError(f"Slot2LayerBank(L{self.layer}).mu_neu must be non-empty.")
+        if self.mu_raw_obj is None:
+            self.mu_raw_obj = self.mu_neu.copy()
+        else:
+            self.mu_raw_obj = np.ascontiguousarray(self.mu_raw_obj, dtype=np.float32).reshape(-1)
+            if self.mu_raw_obj.shape != (d,):
+                raise ValueError(
+                    f"Slot2LayerBank(L{self.layer}).mu_raw_obj shape {self.mu_raw_obj.shape} != ({d},)."
+                )
+        if self.mu_chat_obj is None:
+            self.mu_chat_obj = self.mu_raw_obj.copy()
+        else:
+            self.mu_chat_obj = np.ascontiguousarray(self.mu_chat_obj, dtype=np.float32).reshape(-1)
+            if self.mu_chat_obj.shape != (d,):
+                raise ValueError(
+                    f"Slot2LayerBank(L{self.layer}).mu_chat_obj shape {self.mu_chat_obj.shape} != ({d},)."
+                )
         self.rms = float(self.rms)
         if not (math.isfinite(self.rms) and self.rms > 0.0):
             raise ValueError(f"Slot2LayerBank(L{self.layer}).rms must be finite and > 0, got {self.rms}.")
@@ -557,11 +588,12 @@ class Slot2LayerBank:
 @dataclass
 class Slot2CognitionBank:
     """
-    Complete multi-layer `#043/#046` Zero-Synthetic Multi-Topic Slot 2 Cognition Bank.
+    Complete multi-layer `#043/#046/#048/#055` Zero-Synthetic Multi-Topic Slot 2 Cognition Bank.
 
-    Locked `#043/#046` winner defaults:
+    Locked defaults:
       - `score_mode="raw_energy"`
       - `gate_mode="causal_ema"`, `ema_rho=0.25`, `ema_warmup_tokens=4`
+      - `chat_gate_mode="user_span_causal_mean_latch"` (`#055` dual-center + user-span latch)
       - `router_mode="rel_energy_decoupled"`, `router_ema_rho=0.04`
       - `top_k=2`, `beta_neg=0.0`, `max_delta_ratio=0.18`, `deficit_regulated=True`
       - Zero `softplus_floor` (`0.0`), `apply_b_dec_to_input=False`.
@@ -576,6 +608,8 @@ class Slot2CognitionBank:
     cluster_layer: int = DEFAULT_CLUSTER_LAYER
     score_mode: str = "raw_energy"
     gate_mode: str = "causal_ema"
+    chat_gate_mode: str = "user_span_causal_mean_latch"
+    chat_ref_tokens: float = 1.0
     ema_rho: float = 0.25
     ema_warmup_tokens: int = 4
     router_mode: str = "rel_energy_decoupled"
@@ -609,6 +643,11 @@ class Slot2CognitionBank:
         self.gate_mode = str(self.gate_mode or "causal_ema").strip().lower()
         if self.gate_mode not in LEGAL_GATE_MODES:
             raise ValueError(f"Unsupported gate_mode '{self.gate_mode}'.")
+        self.chat_gate_mode = str(self.chat_gate_mode or "user_span_causal_mean_latch").strip().lower()
+        if self.chat_gate_mode not in LEGAL_CHAT_GATE_MODES:
+            raise ValueError(
+                f"Unsupported chat_gate_mode '{self.chat_gate_mode}'. Expected one of {LEGAL_CHAT_GATE_MODES}."
+            )
         self.router_mode = str(self.router_mode or "rel_energy_decoupled").strip().lower()
         if self.router_mode not in LEGAL_ROUTER_MODES:
             raise ValueError(f"Unsupported router_mode '{self.router_mode}'.")
@@ -619,6 +658,9 @@ class Slot2CognitionBank:
             raise ValueError(f"ema_rho must be in (0, 1], got {self.ema_rho}.")
         if not (0.0 < self.router_ema_rho <= 1.0):
             raise ValueError(f"router_ema_rho must be in (0, 1], got {self.router_ema_rho}.")
+        self.chat_ref_tokens = float(self.chat_ref_tokens)
+        if not (math.isfinite(self.chat_ref_tokens) and self.chat_ref_tokens >= 1.0):
+            raise ValueError(f"chat_ref_tokens must be finite and >= 1.0, got {self.chat_ref_tokens}.")
         self.ema_warmup_tokens = max(0, int(self.ema_warmup_tokens))
         self.top_k = max(1, int(self.top_k))
         self.beta_neg = float(self.beta_neg)
@@ -696,6 +738,8 @@ class Slot2CognitionBank:
                         "topic_rank": int(c.topic_rank),
                         "tau": float(c.tau),
                         "sat": float(c.sat),
+                        "tau_chat": float(c.tau_chat if c.tau_chat is not None else c.tau),
+                        "sat_chat": float(c.sat_chat if c.sat_chat is not None else c.sat),
                         "target_shift": float(c.target_shift),
                         "neg_deadzone": float(c.neg_deadzone),
                         "diagnostics": dict(c.diagnostics),
@@ -715,6 +759,9 @@ class Slot2CognitionBank:
             "alpha_by_layer": {str(l): float(a) for l, a in self.alpha_by_layer.items()},
             "score_mode": self.score_mode,
             "gate_mode": self.gate_mode,
+            "chat_gate_mode": self.chat_gate_mode,
+            "chat_ref_tokens": float(self.chat_ref_tokens),
+            "dual_center_zeroing": True,
             "ema_rho": float(self.ema_rho),
             "ema_warmup_tokens": int(self.ema_warmup_tokens),
             "router_mode": self.router_mode,
@@ -734,7 +781,7 @@ class Slot2CognitionBank:
     def save_safetensors(self, path: str) -> Tuple[str, str]:
         """
         Save weights to `<path>` (`.safetensors`) with exact upstream tensor keys:
-          `L{l}.mu_neu`, `L{l}.b_dir`, `L{l}.V_lit` (if rank>0),
+          `L{l}.mu_neu`, `L{l}.mu_raw_obj`, `L{l}.mu_chat_obj`, `L{l}.b_dir`, `L{l}.V_lit` (if rank>0),
           `L{l}.c{i}.P_T` (if rank>0), `L{l}.c{i}.u_stance`, `L{l}.c{i}.v_neg`
         plus sibling `<stem>_config.json` and safetensors header metadata fallback.
         """
@@ -750,6 +797,12 @@ class Slot2CognitionBank:
         tensors: Dict[str, np.ndarray] = {}
         for l_int, lb in self.layer_banks.items():
             tensors[f"L{l_int}.mu_neu"] = np.ascontiguousarray(lb.mu_neu, dtype=np.float32)
+            tensors[f"L{l_int}.mu_raw_obj"] = np.ascontiguousarray(
+                lb.mu_raw_obj if lb.mu_raw_obj is not None else lb.mu_neu, dtype=np.float32
+            )
+            tensors[f"L{l_int}.mu_chat_obj"] = np.ascontiguousarray(
+                lb.mu_chat_obj if lb.mu_chat_obj is not None else lb.mu_raw_obj, dtype=np.float32
+            )
             tensors[f"L{l_int}.b_dir"] = np.ascontiguousarray(lb.b_dir, dtype=np.float32)
             if lb.V_lit.shape[1] > 0:
                 tensors[f"L{l_int}.V_lit"] = np.ascontiguousarray(lb.V_lit, dtype=np.float32)
@@ -808,6 +861,13 @@ class Slot2CognitionBank:
             )
         _validate_no_softplus_or_bdec_config(cfg, owner="Slot2CognitionBank")
 
+        raw_cgm = str(cfg.get("chat_gate_mode", "user_span_causal_mean_latch")).strip().lower()
+        if raw_cgm not in LEGAL_CHAT_GATE_MODES:
+            raise ValueError(
+                f"Unsupported Slot2CognitionBank chat_gate_mode '{raw_cgm}'. "
+                f"Expected one of {LEGAL_CHAT_GATE_MODES}."
+            )
+
         d_model = int(cfg["d_model"])
         layer_banks: Dict[int, Slot2LayerBank] = {}
         raw_lbs = cfg.get("layer_banks") or {}
@@ -815,6 +875,10 @@ class Slot2CognitionBank:
             l_int = int(l_raw)
             l_cfg = raw_lbs[str(l_int)]
             mu_neu = tensors[f"L{l_int}.mu_neu"]
+            mu_raw_key = f"L{l_int}.mu_raw_obj"
+            mu_raw_obj = tensors[mu_raw_key] if mu_raw_key in tensors else mu_neu.copy()
+            mu_chat_key = f"L{l_int}.mu_chat_obj"
+            mu_chat_obj = tensors[mu_chat_key] if mu_chat_key in tensors else mu_raw_obj.copy()
             b_dir = tensors[f"L{l_int}.b_dir"]
             v_lit_key = f"L{l_int}.V_lit"
             V_lit = tensors[v_lit_key] if v_lit_key in tensors else np.zeros((d_model, 0), dtype=np.float32)
@@ -825,14 +889,20 @@ class Slot2CognitionBank:
                 P_T = tensors[pt_key] if pt_key in tensors else np.zeros((d_model, 0), dtype=np.float32)
                 u_stance = tensors[f"L{l_int}.c{c_idx}.u_stance"]
                 v_neg = tensors[f"L{l_int}.c{c_idx}.v_neg"]
+                tau_v = float(c_cfg["tau"])
+                sat_v = float(c_cfg["sat"])
+                tau_c = float(c_cfg["tau_chat"]) if c_cfg.get("tau_chat") is not None else tau_v
+                sat_c = float(c_cfg["sat_chat"]) if c_cfg.get("sat_chat") is not None else sat_v
                 clusters.append(
                     Slot2LayerClusterParam(
                         cluster_id=int(c_cfg["cluster_id"]),
                         P_T=P_T,
                         u_stance=u_stance,
                         v_neg=v_neg,
-                        tau=float(c_cfg["tau"]),
-                        sat=float(c_cfg["sat"]),
+                        tau=tau_v,
+                        sat=sat_v,
+                        tau_chat=tau_c,
+                        sat_chat=sat_c,
                         target_shift=float(c_cfg["target_shift"]),
                         neg_deadzone=float(c_cfg["neg_deadzone"]),
                         diagnostics=dict(c_cfg.get("diagnostics") or {}),
@@ -845,6 +915,8 @@ class Slot2CognitionBank:
                 V_lit=V_lit,
                 b_dir=b_dir,
                 clusters=clusters,
+                mu_raw_obj=mu_raw_obj,
+                mu_chat_obj=mu_chat_obj,
             )
 
         alpha_by_layer = {int(k): float(v) for k, v in (cfg.get("alpha_by_layer") or {}).items()}
@@ -861,6 +933,8 @@ class Slot2CognitionBank:
             cluster_layer=int(cfg.get("cluster_layer", DEFAULT_CLUSTER_LAYER)),
             score_mode=str(cfg.get("score_mode", "raw_energy")),
             gate_mode=str(cfg.get("gate_mode", "causal_ema")),
+            chat_gate_mode=raw_cgm,
+            chat_ref_tokens=float(cfg.get("chat_ref_tokens", 1.0)),
             ema_rho=float(cfg.get("ema_rho", 0.25)),
             ema_warmup_tokens=int(cfg.get("ema_warmup_tokens", 4)),
             router_mode=str(cfg.get("router_mode", "rel_energy_decoupled")),
@@ -1003,12 +1077,28 @@ def compute_global_axis_b(
     return unit_vector_f64(project_out_orthonormal(raw, V_lit))
 
 
+# [BUG FIX #045/#055 - `mu_neu` Pre-Centering & Adaptive `K` Anti-Mega-Blob Partitioning]
+# (1) Problem Fixed: On real `Qwen/Qwen3-8B` (`||mu_neu|| ≈ 87.0` at L20), passing un-centered quote means
+#     into `partition_value_quotes_multitopic` with `center_strength=0.5` left `+0.5 * mu_neu` (`||·|| ≈ 43.5`)
+#     in every quote vector, inflating all pairwise cosines above `0.75` and collapsing `191 / 213` quotes
+#     into a single `K=3` monolith (`191 + 19 + 3`). One rank-4 `P_T` over 191 multi-topic quotes discarded
+#     ~73% of topic variance (`mean_pos_score` dropped from `38.9` to `19.7`), and `max_clusters=10` lacked
+#     the `#045` `n_all > 120` adaptive ceiling `max(10, min(28, round(n_all / 12)))`.
+# (2) Method / Logic Used: Subtract `mu_neu` (when provided) from `P` and `N` prior to `[V_lit, b_dir]`
+#     stripping and `center_strength` soft-centering; when `n_all = n_pos + n_neg > 120` and default
+#     `max_clusters == 10`, scale `[eff_min_k, eff_max_k]` to `[min(10, round(n_all/30)), min(28, round(n_all/12))]`
+#     with `eff_min_size ∈ [3, 5]` and smooth anti-mega-blob scoring (`>35%` cluster dominance penalized).
+# (3) Caveats: For `n_all <= 120` or explicit non-default `max_clusters != 10`, the exact legacy bounds and
+#     lexicographic score `(in_range, orph_pen, mid_pen, cand_t)` are preserved for 100% unit-test parity.
+
+
 def partition_value_quotes_multitopic(
     P: np.ndarray,
     N: np.ndarray,
     *,
     V_lit: Optional[np.ndarray],
     b_dir: Optional[np.ndarray],
+    mu_neu: Optional[np.ndarray] = None,
     pos_pair_ids: Optional[Sequence[str]] = None,
     neg_pair_ids: Optional[Sequence[str]] = None,
     partition_mode: str = "multicluster",
@@ -1021,10 +1111,11 @@ def partition_value_quotes_multitopic(
 ) -> TopicClusterPartition:
     """
     Partition positive & negative verbatim book quotes into topic clusters by:
-      1. Stripping `[V_lit, b_dir]`,
+      1. Centering around `mu_neu` (if provided) and stripping `[V_lit, b_dir]`,
       2. Soft-centering by `center_strength` (default `0.5`),
       3. Running deterministic `agglomerative_average_linkage_cosine` with automatic
-         threshold sweep into `[min_clusters, max_clusters]` and orphan attachment,
+         threshold sweep into `[min_clusters, max_clusters]` (with `#045` adaptive `K`
+         scaling when `n_pos + n_neg > 120`) and orphan attachment,
       4. Assigning each negative quote to its highest-cosine topic cluster centroid.
     """
     mode = str(partition_mode or "multicluster").strip().lower()
@@ -1035,6 +1126,13 @@ def partition_value_quotes_multitopic(
     n_pos, d = int(P64.shape[0]), int(P64.shape[1])
     N64 = _as_2d_f64(N, d_model=d)
     n_neg = int(N64.shape[0])
+    n_all = n_pos + n_neg
+
+    if mu_neu is not None:
+        mu64 = np.asarray(mu_neu, dtype=np.float64).reshape(1, d)
+        P64 = P64 - mu64
+        if n_neg > 0:
+            N64 = N64 - mu64
 
     p_ids = list(pos_pair_ids) if pos_pair_ids is not None else [f"pos_{i}" for i in range(n_pos)]
     n_ids = list(neg_pair_ids) if neg_pair_ids is not None else [f"neg_{i}" for i in range(n_neg)]
@@ -1068,13 +1166,42 @@ def partition_value_quotes_multitopic(
     p_norms = np.linalg.norm(P_sc, axis=1, keepdims=True)
     P_unit = np.where(p_norms > 1e-12, P_sc / np.maximum(p_norms, 1e-12), 0.0)
 
-    eff_min_size = max(1, min(int(min_cluster_size), max(1, n_pos // max(1, int(min_clusters)))))
-    eff_min_k = max(1, int(min_clusters))
-    eff_max_k = max(eff_min_k, int(max_clusters))
+    adaptive_large_scale = (n_all > 120) and (int(max_clusters) == 10)
+    if adaptive_large_scale:
+        eff_max_k = max(10, min(28, int(round(n_all / 12.0))))
+        eff_min_k = max(int(min_clusters), min(10, int(round(n_all / 30.0))))
+        eff_max_k = max(eff_min_k, eff_max_k)
+        scaled_min_sz = max(int(min_cluster_size), min(5, int(round(n_pos / 50.0))))
+        eff_min_size = max(1, min(scaled_min_sz, max(1, n_pos // max(1, eff_min_k))))
+    else:
+        eff_min_k = max(1, int(min_clusters))
+        eff_max_k = max(eff_min_k, int(max_clusters))
+        eff_min_size = max(1, min(int(min_cluster_size), max(1, n_pos // max(1, eff_min_k))))
 
     if merge_cosine is not None:
         chosen_thresh = float(merge_cosine)
         raw_groups = agglomerative_average_linkage_cosine(P_unit, chosen_thresh)
+    elif adaptive_large_scale:
+        target_mid = 0.5 * (eff_min_k + eff_max_k)
+        best_large: Optional[Tuple[int, float, float, List[List[int]]]] = None
+        for cand_t in np.linspace(0.85, 0.05, 81):
+            groups = agglomerative_average_linkage_cosine(P_unit, float(cand_t))
+            valid = [g for g in groups if len(g) >= eff_min_size]
+            n_val = len(valid)
+            n_orph = sum(len(g) for g in groups if len(g) < eff_min_size)
+            in_range = 1 if (eff_min_k <= n_val <= eff_max_k) else 0
+            max_grp_frac = float(max((len(g) for g in valid), default=n_pos)) / max(1, n_pos)
+            balance_score = (
+                -abs(float(n_val) - target_mid) / max(1.0, target_mid)
+                - 1.5 * (float(n_orph) / max(1, n_pos))
+                - 3.0 * max(0.0, max_grp_frac - 0.35)
+            )
+            cand_large = (in_range, round(balance_score, 6), float(cand_t))
+            if best_large is None or cand_large > best_large[:3]:
+                best_large = (in_range, round(balance_score, 6), float(cand_t), groups)
+        assert best_large is not None
+        chosen_thresh = best_large[2]
+        raw_groups = best_large[3]
     else:
         target_mid = 0.5 * (eff_min_k + eff_max_k)
         best_choice: Optional[Tuple[int, float, float, float, List[List[int]]]] = None
@@ -1084,7 +1211,6 @@ def partition_value_quotes_multitopic(
             n_val = len(valid)
             n_orph = sum(len(g) for g in groups if len(g) < eff_min_size)
             in_range = 1 if (eff_min_k <= n_val <= eff_max_k) else 0
-            # Higher score is better: prioritize in_range, then low orphan ratio, then closeness to mid
             orph_pen = -float(n_orph) / max(1, n_pos)
             mid_pen = -abs(float(n_val) - target_mid)
             cand_score = (in_range, orph_pen, mid_pen, float(cand_t))
@@ -1101,7 +1227,6 @@ def partition_value_quotes_multitopic(
         valid_groups = [list(range(n_pos))]
         orphan_indices = []
 
-    # Cap to eff_max_k by merging smallest overflow groups into nearest surviving group
     if len(valid_groups) > eff_max_k:
         valid_groups.sort(key=lambda g: (-len(g), g[0]))
         overflow = valid_groups[eff_max_k:]
@@ -1133,7 +1258,7 @@ def partition_value_quotes_multitopic(
         N_sc = N_clean - cs * mu_p
         n_norms = np.linalg.norm(N_sc, axis=1, keepdims=True)
         N_unit = np.where(n_norms > 1e-12, N_sc / np.maximum(n_norms, 1e-12), 0.0)
-        sim_neg = N_unit @ final_cents.T  # [n_neg, K]
+        sim_neg = N_unit @ final_cents.T
         for ni in range(n_neg):
             best_c = int(np.argmax(sim_neg[ni]))
             neg_by_cluster[best_c].append(ni)
@@ -1168,6 +1293,24 @@ def partition_value_quotes_multitopic(
     )
 
 
+# [BUG FIX / UPGRADE #055 - Dual-Center Zeroing (`mu_raw_obj` vs `mu_chat_obj`) & Chat Deadzone Calibration]
+# (1) Problem Fixed: Chat-templated prompts (`<|im_start|>user\n...`) carry a massive systematic residual
+#     offset `Δ_chat` relative to raw book/wiki text, AND the trailing `<|im_end|>\n<|im_start|>assistant\n`
+#     Assistant Token-0 produces extreme topic-projection spikes (`835.76` at L20, `1008.33` at L22 on Qwen3-8B).
+#     Using a single raw center `mu_neu` either false-fired on `story_tech` chat prompts (if chat seqs were omitted
+#     from `tau`) or blew `tau` up to `~1000` (if full chat seqs including Assistant Token-0 were fed into `tau`).
+# (2) Method / Logic Used:
+#     - Calibrate two domain-specific objective zero-centers per layer: `mu_raw_obj` (from `D_off ∪ Wiki`) for
+#       un-isolated raw text (`WMT21`) paired with raw EMA deadzone `(tau, sat)`, and `mu_chat_obj` (from clean
+#       `[u0:u1)` user-span objective chat activations) paired with causal `uniform_mean` prefix deadzone
+#       `(tau_chat, sat_chat)`.
+#     - Enforce the `#043` hard redline: `tier_a_modern_lit` is strictly excluded from `mu_raw_obj`, `mu_chat_obj`,
+#       `tau`, and `tau_chat`.
+# (3) Caveats for Subsequent Development:
+#     - Always slice chat calibration token sequences strictly to `user_probe_span = [u0:u1)` (excluding
+#       `<|im_end|>` and `<|im_start|>assistant\n`) so `mu_chat_obj` and `tau_chat` align 1:1 with runtime Chat Mode.
+
+
 def compile_slot2_cognition_bank(
     *,
     persona_id: str,
@@ -1184,6 +1327,11 @@ def compile_slot2_cognition_bank(
     neg_pair_ids: Optional[Sequence[str]] = None,
     extra_off_means_by_layer: Optional[Mapping[int, np.ndarray]] = None,
     off_token_seqs_by_layer: Optional[Mapping[int, Sequence[np.ndarray]]] = None,
+    chat_off_means_by_layer: Optional[Mapping[int, np.ndarray]] = None,
+    chat_off_token_seqs_by_layer: Optional[Mapping[int, Sequence[np.ndarray]]] = None,
+    chat_gate_mode: str = "user_span_causal_mean_latch",
+    chat_seqs_already_user_sliced: bool = True,
+    chat_ref_tokens: Optional[float] = None,
     neutral_rms_by_layer: Optional[Mapping[int, float]] = None,
     cluster_layer: Optional[int] = None,
     partition: Optional[TopicClusterPartition] = None,
@@ -1213,14 +1361,12 @@ def compile_slot2_cognition_bank(
     metadata: Optional[Dict[str, Any]] = None,
 ) -> Slot2CognitionBank:
     """
-    Compile a multi-layer `#043/#046` Zero-Synthetic Multi-Topic Slot 2 Cognition Bank
+    Compile a multi-layer `#043/#046/#048/#055` Zero-Synthetic Multi-Topic Slot 2 Cognition Bank
     entirely in `float64` precision (stored as `float32`).
 
     HARD REDLINE:
       `tier_a_modern_lit_by_layer` is ONLY used inside `fit_literary_shell_basis` to
-      estimate `V_lit` and MUST NEVER enter `tau` deadzone calibration! Only
-      `d_off_objective + tier_a_wiki + extra_off_means (d_off_chat)` (and post-warmup
-      causal EMA trajectories from `off_token_seqs_by_layer`) calibrate `tau`.
+      estimate `V_lit` and MUST NEVER enter `mu_raw_obj`, `mu_chat_obj`, `tau`, or `tau_chat`!
     """
     layer_list = sorted({int(l) for l in layers})
     if not layer_list:
@@ -1229,21 +1375,22 @@ def compile_slot2_cognition_bank(
         raise ValueError(f"bipolar_shrinkage must be >= 0.0, got {bipolar_shrinkage}.")
     s_mode = str(score_mode or "raw_energy").strip().lower()
     g_mode = str(gate_mode or "causal_ema").strip().lower()
+    cg_mode = str(chat_gate_mode or "user_span_causal_mean_latch").strip().lower()
     r_mode = str(router_mode or "rel_energy_decoupled").strip().lower()
     if s_mode not in LEGAL_SCORE_MODES:
         raise ValueError(f"Unsupported score_mode '{score_mode}'.")
     if g_mode not in LEGAL_GATE_MODES:
         raise ValueError(f"Unsupported gate_mode '{gate_mode}'.")
+    if cg_mode not in LEGAL_CHAT_GATE_MODES:
+        raise ValueError(f"Unsupported chat_gate_mode '{chat_gate_mode}'. Expected one of {LEGAL_CHAT_GATE_MODES}.")
     if r_mode not in LEGAL_ROUTER_MODES:
         raise ValueError(f"Unsupported router_mode '{router_mode}'.")
 
-    # Resolve clustering layer (default DEFAULT_CLUSTER_LAYER if present, else middle layer)
     if cluster_layer is None:
         eff_cl_layer = DEFAULT_CLUSTER_LAYER if DEFAULT_CLUSTER_LAYER in pos_means_by_layer else layer_list[len(layer_list) // 2]
     else:
         eff_cl_layer = int(cluster_layer)
 
-    # Pre-fit V_lit and b_dir on eff_cl_layer (and all target layers)
     all_fit_layers = sorted(set(layer_list) | {eff_cl_layer})
     v_lit_by_layer: Dict[int, np.ndarray] = {}
     b_dir_by_layer: Dict[int, np.ndarray] = {}
@@ -1265,11 +1412,17 @@ def compile_slot2_cognition_bank(
         )
 
     if partition is None:
+        d_cl = int(_as_2d_f64(pos_means_by_layer[eff_cl_layer]).shape[1])
+        bn_cl = _as_2d_f64(book_neutral_by_layer.get(eff_cl_layer), d_model=d_cl)
+        doff_cl = _as_2d_f64(d_off_objective_by_layer.get(eff_cl_layer), d_model=d_cl)
+        neu_ref_cl = bn_cl if bn_cl.shape[0] > 0 else doff_cl
+        mu_neu_cl = np.mean(neu_ref_cl, axis=0) if neu_ref_cl.shape[0] > 0 else None
         partition = partition_value_quotes_multitopic(
             pos_means_by_layer[eff_cl_layer],
             neg_means_by_layer.get(eff_cl_layer, np.zeros((0, 0), dtype=np.float64)),
             V_lit=v_lit_by_layer[eff_cl_layer],
             b_dir=b_dir_by_layer[eff_cl_layer],
+            mu_neu=mu_neu_cl,
             pos_pair_ids=pos_pair_ids,
             neg_pair_ids=neg_pair_ids,
             partition_mode=partition_mode,
@@ -1294,6 +1447,34 @@ def compile_slot2_cognition_bank(
     shrink_k = float(bipolar_shrinkage)
     skip_k = max(0, int(skip_prefix_positions))
     warmup_k = max(0, int(ema_warmup_tokens))
+    has_explicit_chat_pools = (chat_off_means_by_layer is not None) or (chat_off_token_seqs_by_layer is not None)
+
+    # [BUG FIX #055 - CLT Variance-Stabilized Prefix Scaling (`chat_ref_tokens`)]
+    # (1) Problem Fixed: Unscaled 4-token short prefixes (`q_prefixes[3]`, `c=4`) in `chat_prefixes_concat`
+    #     have `sqrt(L_ref / 4) ≈ 2.65x` higher random background projection `||P_T^T q_c||` than full
+    #     user-span means (`L_ref ≈ 28` tokens at `u1`), inflating `tau_chat` (`23.5-27.3` on Qwen3-8B)
+    #     above full 25-50 token 4-Form user-span means (`slot2_latched_gate == 0.0` during decode).
+    # (2) Method / Logic Used: Derive `eff_chat_ref` from the median length of `chat_off_token_seqs_by_layer`
+    #     (clamped to `[4.0, 32.0]`, defaulting to `1.0` when absent) and apply the exact CLT variance-
+    #     stabilizing factor `alpha_clt(c) = min(1.0, sqrt(c / eff_chat_ref))` (`score_mode == "raw_energy"`)
+    #     symmetrically to compile-time `chat_means_c` / `chat_prefixes` and runtime `q_gate` (`chunk_C_np`).
+    # (3) Caveats: Strictly restricted to `score_mode == "raw_energy"` (`"rel_energy"` cosine ratios are
+    #     already scale-invariant); legacy banks without `chat_ref_tokens` default to `1.0` (exact identity).
+    if chat_ref_tokens is not None:
+        eff_chat_ref = max(1.0, float(chat_ref_tokens))
+    elif chat_off_token_seqs_by_layer is not None:
+        all_chat_lens: List[int] = []
+        for l_int in layer_list:
+            for raw_cseq in chat_off_token_seqs_by_layer.get(l_int, ()):
+                cseq_arr = np.asarray(raw_cseq)
+                seq_n = int(cseq_arr.shape[0]) if cseq_arr.ndim >= 2 else (1 if cseq_arr.size > 0 else 0)
+                if not chat_seqs_already_user_sliced:
+                    seq_n = max(0, seq_n - skip_k)
+                if seq_n > 0:
+                    all_chat_lens.append(seq_n)
+        eff_chat_ref = float(np.clip(np.median(all_chat_lens), 4.0, 32.0)) if all_chat_lens else 1.0
+    else:
+        eff_chat_ref = 1.0
 
     layer_banks: Dict[int, Slot2LayerBank] = {}
     for l_int in layer_list:
@@ -1307,8 +1488,12 @@ def compile_slot2_cognition_bank(
             extra_off_means_by_layer.get(l_int) if extra_off_means_by_layer is not None else None,
             d_model=d,
         )
+        Chat_off_m = _as_2d_f64(
+            chat_off_means_by_layer.get(l_int) if chat_off_means_by_layer is not None else None,
+            d_model=d,
+        )
 
-        # Anchor mu_neu & rms
+        # Anchor mu_neu & rms (book neutral anchor)
         neu_ref = BN if BN.shape[0] > 0 else D_off
         mu_neu = np.mean(neu_ref, axis=0)
         if neutral_rms_by_layer is not None and l_int in neutral_rms_by_layer:
@@ -1320,14 +1505,49 @@ def compile_slot2_cognition_bank(
         V_lit = v_lit_by_layer[l_int]
         b_dir = b_dir_by_layer[l_int]
 
-        # HARD REDLINE: tier_a_modern_lit is STRICTLY EXCLUDED from off_means & tau!
-        off_blocks = [x for x in (D_off, Wiki, Extra_off) if x.shape[0] > 0]
-        if not off_blocks:
+        # 1. Dual-Center Zeroing (#055): mu_raw_obj (pure raw objective) vs mu_chat_obj (chat user-span objective)
+        # HARD REDLINE: tier_a_modern_lit NEVER enters mu_raw_obj, mu_chat_obj, tau, or tau_chat!
+        pure_raw_blocks = [x for x in (D_off, Wiki) if x.shape[0] > 0]
+        if pure_raw_blocks:
+            mu_raw_obj = np.mean(np.concatenate(pure_raw_blocks, axis=0), axis=0)
+        elif Extra_off.shape[0] > 0:
+            mu_raw_obj = np.mean(Extra_off, axis=0)
+        else:
             raise ValueError(f"Layer L{l_int}: at least one objective off-domain pool is required for tau.")
-        off_means = np.concatenate(off_blocks, axis=0)
-        off_means_c = project_out_orthonormal(off_means - mu_neu[None, :], V_lit)
 
-        # Post-warmup causal EMA trajectories from off_token_seqs_by_layer[l_int]
+        chat_valid_seqs: List[np.ndarray] = []
+        if chat_off_token_seqs_by_layer is not None and l_int in chat_off_token_seqs_by_layer:
+            for raw_cseq in chat_off_token_seqs_by_layer[l_int]:
+                cseq64 = _as_2d_f64(raw_cseq, d_model=d)
+                if not chat_seqs_already_user_sliced:
+                    if cseq64.shape[0] <= skip_k:
+                        continue
+                    cseq64 = cseq64[skip_k:]
+                if cseq64.shape[0] > 0:
+                    chat_valid_seqs.append(cseq64)
+
+        chat_center_parts: List[np.ndarray] = []
+        if chat_valid_seqs:
+            chat_center_parts.append(np.concatenate(chat_valid_seqs, axis=0))
+        if Chat_off_m.shape[0] > 0:
+            chat_center_parts.append(Chat_off_m)
+        elif Extra_off.shape[0] > 0:
+            chat_center_parts.append(Extra_off)
+
+        if chat_center_parts:
+            mu_chat_obj = np.mean(np.concatenate(chat_center_parts, axis=0), axis=0)
+        else:
+            mu_chat_obj = mu_raw_obj.copy()
+
+        # 2. Raw Deadzone calibration blocks (centered strictly by mu_raw_obj)
+        raw_off_blocks = list(pure_raw_blocks)
+        if (not has_explicit_chat_pools) and Extra_off.shape[0] > 0:
+            raw_off_blocks.append(Extra_off)
+        if not raw_off_blocks and Extra_off.shape[0] > 0:
+            raw_off_blocks.append(Extra_off)
+        raw_off_means = np.concatenate(raw_off_blocks, axis=0)
+        raw_off_means_c = project_out_orthonormal(raw_off_means - mu_raw_obj[None, :], V_lit)
+
         off_ema_post_warmup: List[np.ndarray] = []
         if off_token_seqs_by_layer is not None and l_int in off_token_seqs_by_layer:
             for raw_seq in off_token_seqs_by_layer[l_int]:
@@ -1335,10 +1555,9 @@ def compile_slot2_cognition_bank(
                 if seq64.shape[0] <= skip_k:
                     continue
                 valid_seq = seq64[skip_k:]
-                seq_c = project_out_orthonormal(valid_seq - mu_neu[None, :], V_lit)
+                seq_c = project_out_orthonormal(valid_seq - mu_raw_obj[None, :], V_lit)
                 if g_mode == "causal_ema":
                     q_seq = simulate_causal_ema_sequence_np(seq_c, ema_rho=ema_rho)
-                    # Post-warmup tokens only (global position >= warmup_k)
                     local_warm = max(0, warmup_k - skip_k)
                     if q_seq.shape[0] > local_warm:
                         off_ema_post_warmup.append(q_seq[local_warm:])
@@ -1351,6 +1570,55 @@ def compile_slot2_cognition_bank(
             else np.zeros((0, d), dtype=np.float64)
         )
 
+        # 3. Chat Deadzone calibration blocks (centered strictly by mu_chat_obj; CLT-stabilized causal uniform_mean)
+        chat_mean_blocks: List[np.ndarray] = []
+        if Chat_off_m.shape[0] > 0:
+            chat_mean_blocks.append(Chat_off_m)
+        elif Extra_off.shape[0] > 0:
+            chat_mean_blocks.append(Extra_off)
+        chat_means_c_raw = (
+            project_out_orthonormal(np.concatenate(chat_mean_blocks, axis=0) - mu_chat_obj[None, :], V_lit)
+            if chat_mean_blocks
+            else np.zeros((0, d), dtype=np.float64)
+        )
+        if (
+            s_mode == "raw_energy"
+            and eff_chat_ref > 1.0
+            and chat_means_c_raw.shape[0] > 0
+            and len(chat_valid_seqs) == chat_means_c_raw.shape[0]
+        ):
+            mean_lens = np.array([max(1, int(s.shape[0])) for s in chat_valid_seqs], dtype=np.float64)
+            mean_clt = np.minimum(1.0, np.sqrt(mean_lens / eff_chat_ref))[:, None]
+            chat_means_c = chat_means_c_raw * mean_clt
+        else:
+            chat_means_c = chat_means_c_raw
+
+        chat_prefix_blocks: List[np.ndarray] = []
+        for c_seq in chat_valid_seqs:
+            c_seq_c = project_out_orthonormal(c_seq - mu_chat_obj[None, :], V_lit)
+            L_u = int(c_seq_c.shape[0])
+            if L_u <= 0:
+                continue
+            counts_u = np.arange(1, L_u + 1, dtype=np.float64)[:, None]
+            q_prefixes = np.cumsum(c_seq_c, axis=0) / counts_u
+            if s_mode == "raw_energy" and eff_chat_ref > 1.0:
+                clt_u = np.minimum(1.0, np.sqrt(counts_u / eff_chat_ref))
+                q_prefixes = q_prefixes * clt_u
+            if warmup_k > 0:
+                if L_u >= warmup_k:
+                    chat_prefix_blocks.append(q_prefixes[warmup_k - 1 :])
+                else:
+                    chat_prefix_blocks.append(q_prefixes[-1:])
+            else:
+                chat_prefix_blocks.append(q_prefixes)
+
+        chat_prefixes_concat = (
+            np.concatenate(chat_prefix_blocks, axis=0)
+            if chat_prefix_blocks
+            else np.zeros((0, d), dtype=np.float64)
+        )
+        has_chat_cal = (chat_means_c.shape[0] > 0) or (chat_prefixes_concat.shape[0] > 0)
+
         cl_params: List[Slot2LayerClusterParam] = []
         for cl in partition.clusters:
             p_idx = cl.pos_indices
@@ -1359,7 +1627,11 @@ def compile_slot2_cognition_bank(
             N_k = N_all[n_idx] if len(n_idx) > 0 else np.zeros((0, d), dtype=np.float64)
 
             P_k_c = project_out_orthonormal(P_k - mu_neu[None, :], V_lit)
-            N_k_c = project_out_orthonormal(N_k - mu_neu[None, :], V_lit) if N_k.shape[0] > 0 else np.zeros((0, d), dtype=np.float64)
+            N_k_c = (
+                project_out_orthonormal(N_k - mu_neu[None, :], V_lit)
+                if N_k.shape[0] > 0
+                else np.zeros((0, d), dtype=np.float64)
+            )
 
             # Fit topic subspace P_T [d, r_k] via SVD of P_k_c (orthonormal & orthogonal to V_lit)
             r_k = max(1, min(int(topic_rank), P_k_c.shape[0], d))
@@ -1367,12 +1639,11 @@ def compile_slot2_cognition_bank(
             pt_cols = [vt_k[j] for j in range(min(r_k, vt_k.shape[0])) if svals_k[j] > 1e-8]
             if not pt_cols:
                 pt_cols = [unit_vector_f64(np.mean(P_k_c, axis=0))]
-            # Guarantee P_T is strictly orthogonal to V_lit
             pt_cols_orth = [project_out_orthonormal(col, V_lit) for col in pt_cols]
             P_T = orthonormalize_columns(pt_cols_orth)
 
-            # Calibrate deadzone tau_k & saturation sat_k strictly on objective off pools
-            off_mean_scores = compute_topic_score_np(off_means_c, P_T, score_mode=s_mode)
+            # Calibrate Raw deadzone (tau_k, sat_k) strictly on mu_raw_obj-centered raw objective pools
+            off_mean_scores = compute_topic_score_np(raw_off_means_c, P_T, score_mode=s_mode)
             max_off = float(np.max(off_mean_scores)) if off_mean_scores.size > 0 else 0.0
             max_off_tok = 0.0
             if off_tok_concat.shape[0] > 0:
@@ -1388,6 +1659,33 @@ def compile_slot2_cognition_bank(
                 sat_k = min(1.0, tau_k + max(0.15, 0.35 * (1.0 - tau_k)))
                 if sat_k <= tau_k:
                     sat_k = tau_k + 0.05
+
+            # Calibrate Chat deadzone (tau_chat_k, sat_chat_k) strictly on mu_chat_obj-centered chat user-span pools
+            max_off_chat = max_off
+            max_off_chat_means = 0.0
+            max_off_chat_prefix = 0.0
+            if has_chat_cal:
+                max_off_chat = 0.0
+                if chat_means_c.shape[0] > 0:
+                    cm_scores = compute_topic_score_np(chat_means_c, P_T, score_mode=s_mode)
+                    max_off_chat_means = float(np.max(cm_scores))
+                    max_off_chat = max(max_off_chat, max_off_chat_means)
+                if chat_prefixes_concat.shape[0] > 0:
+                    cp_scores = compute_topic_score_np(chat_prefixes_concat, P_T, score_mode=s_mode)
+                    max_off_chat_prefix = float(np.max(cp_scores))
+                    max_off_chat = max(max_off_chat, max_off_chat_prefix)
+
+                if s_mode == "raw_energy":
+                    tau_chat_k = max_off_chat + eff_margin
+                    sat_chat_k = tau_chat_k + max(0.35 * tau_chat_k, 1.5)
+                else:
+                    tau_chat_k = min(0.95, max_off_chat + eff_margin)
+                    sat_chat_k = min(1.0, tau_chat_k + max(0.15, 0.35 * (1.0 - tau_chat_k)))
+                    if sat_chat_k <= tau_chat_k:
+                        sat_chat_k = tau_chat_k + 0.05
+            else:
+                tau_chat_k = tau_k
+                sat_chat_k = sat_k
 
             # #046 Fix 3: Empirical Bayes bipolar shrinkage toward global b_dir
             n_p_dlg = sum(1 for idx in p_idx if idx < len(p_dlg_flags) and p_dlg_flags[idx])
@@ -1409,7 +1707,6 @@ def compile_slot2_cognition_bank(
                 w_local = n_bip / (n_bip + shrink_k) if (n_bip > 0.0 and np.linalg.norm(u_local) > 1e-8) else 0.0
 
             if w_local > 0.0:
-                # Ensure consistent sign with b_dir only when no local negatives exist
                 u_blend = w_local * u_local + (1.0 - w_local) * b_dir
             else:
                 u_blend = b_dir.copy()
@@ -1432,7 +1729,7 @@ def compile_slot2_cognition_bank(
 
             if np.linalg.norm(v_neg) > 1e-8:
                 max_pos_v = float(np.max(P_k @ v_neg))
-                max_off_v = float(np.max(off_means @ v_neg))
+                max_off_v = float(np.max(raw_off_means @ v_neg))
                 neg_deadzone = max(max_pos_v, max_off_v) + 0.1
             else:
                 neg_deadzone = 1e6
@@ -1446,6 +1743,8 @@ def compile_slot2_cognition_bank(
                     v_neg=v_neg.astype(np.float32),
                     tau=tau_k,
                     sat=sat_k,
+                    tau_chat=tau_chat_k,
+                    sat_chat=sat_chat_k,
                     target_shift=target_shift,
                     neg_deadzone=neg_deadzone,
                     diagnostics={
@@ -1458,9 +1757,15 @@ def compile_slot2_cognition_bank(
                         "bipolar_shrinkage": shrink_k,
                         "max_off": round(max_off, 6),
                         "max_off_tok": round(max_off_tok, 6),
+                        "max_off_chat": round(max_off_chat, 6),
+                        "max_off_chat_means": round(max_off_chat_means, 6),
+                        "max_off_chat_prefix": round(max_off_chat_prefix, 6),
+                        "chat_ref_tokens": round(eff_chat_ref, 4),
+                        "tau_chat": round(tau_chat_k, 6),
                         "deadzone_margin": round(eff_margin, 6),
                         "mean_pos_score": round(float(np.mean(pos_scores)), 6),
                         "tier_a_modern_lit_excluded_from_tau": True,
+                        "dual_center_zeroing": True,
                     },
                 )
             )
@@ -1472,6 +1777,8 @@ def compile_slot2_cognition_bank(
             V_lit=V_lit.astype(np.float32),
             b_dir=b_dir.astype(np.float32),
             clusters=cl_params,
+            mu_raw_obj=mu_raw_obj.astype(np.float32),
+            mu_chat_obj=mu_chat_obj.astype(np.float32),
         )
 
     eff_alpha: Dict[int, float] = {}
@@ -1486,6 +1793,9 @@ def compile_slot2_cognition_bank(
     bank_meta.setdefault("lit_shell_rank", int(lit_shell_rank))
     bank_meta.setdefault("topic_rank", int(topic_rank))
     bank_meta.setdefault("tier_a_modern_lit_excluded_from_tau", True)
+    bank_meta.setdefault("dual_center_zeroing", True)
+    bank_meta.setdefault("chat_gate_mode", cg_mode)
+    bank_meta.setdefault("chat_ref_tokens", eff_chat_ref)
     bank_meta.setdefault("zero_synthetic", True)
 
     return Slot2CognitionBank(
@@ -1497,6 +1807,8 @@ def compile_slot2_cognition_bank(
         cluster_layer=partition.cluster_layer,
         score_mode=s_mode,
         gate_mode=g_mode,
+        chat_gate_mode=cg_mode,
+        chat_ref_tokens=eff_chat_ref,
         ema_rho=ema_rho,
         ema_warmup_tokens=warmup_k,
         router_mode=r_mode,
@@ -1524,12 +1836,16 @@ class _PackedSlot2Layer:
     K: int
     r_max: int
     mu_neu: np.ndarray        # [d] float32
+    mu_raw_obj: np.ndarray    # [d] float32
+    mu_chat_obj: np.ndarray   # [d] float32
     V_lit: np.ndarray         # [d, r_lit] float32
     P_T_all: np.ndarray       # [d, K * r_max] float32 (zero-padded per cluster)
     U: np.ndarray             # [K, d] float32
     V_neg: np.ndarray         # [K, d] float32
     taus: np.ndarray          # [K] float32
     spans: np.ndarray         # [K] float32
+    taus_chat: np.ndarray     # [K] float32
+    spans_chat: np.ndarray    # [K] float32
     target_shifts: np.ndarray # [K] float32
     neg_deadzones: np.ndarray # [K] float32
     alpha: float
@@ -1552,20 +1868,41 @@ def _pack_layer_bank(lb: Slot2LayerBank, alpha: float) -> _PackedSlot2Layer:
     V_neg = np.ascontiguousarray(np.stack([c.v_neg for c in lb.clusters], axis=0), dtype=np.float32)
     taus = np.ascontiguousarray([c.tau for c in lb.clusters], dtype=np.float32)
     spans = np.ascontiguousarray([max(c.sat - c.tau, 1e-6) for c in lb.clusters], dtype=np.float32)
+    taus_chat = np.ascontiguousarray(
+        [c.tau_chat if c.tau_chat is not None else c.tau for c in lb.clusters], dtype=np.float32
+    )
+    spans_chat = np.ascontiguousarray(
+        [
+            max(
+                (c.sat_chat if c.sat_chat is not None else c.sat)
+                - (c.tau_chat if c.tau_chat is not None else c.tau),
+                1e-6,
+            )
+            for c in lb.clusters
+        ],
+        dtype=np.float32,
+    )
     target_shifts = np.ascontiguousarray([c.target_shift for c in lb.clusters], dtype=np.float32)
     neg_deadzones = np.ascontiguousarray([c.neg_deadzone for c in lb.clusters], dtype=np.float32)
+
+    mu_raw = lb.mu_raw_obj if lb.mu_raw_obj is not None else lb.mu_neu
+    mu_chat = lb.mu_chat_obj if lb.mu_chat_obj is not None else mu_raw
 
     return _PackedSlot2Layer(
         layer=lb.layer,
         K=K,
         r_max=r_max,
         mu_neu=np.ascontiguousarray(lb.mu_neu, dtype=np.float32),
+        mu_raw_obj=np.ascontiguousarray(mu_raw, dtype=np.float32),
+        mu_chat_obj=np.ascontiguousarray(mu_chat, dtype=np.float32),
         V_lit=np.ascontiguousarray(lb.V_lit, dtype=np.float32),
         P_T_all=P_T_all,
         U=U,
         V_neg=V_neg,
         taus=taus,
         spans=spans,
+        taus_chat=taus_chat,
+        spans_chat=spans_chat,
         target_shifts=target_shifts,
         neg_deadzones=neg_deadzones,
         alpha=float(alpha),
@@ -1602,17 +1939,36 @@ def _align_token_ids_with_isolation(
     return ids
 
 
+# [BUG FIX / UPGRADE #055 - Chat User-Span Causal Mean Latch & Zero Decode EMA Drift]
+# (1) Problem Fixed: Under continuous `causal_ema` (`rho=0.25`) across prefill and decode, both the
+#     `<|im_end|>\n<|im_start|>assistant\n` boundary tokens and Assistant decode tokens updated the
+#     Slot 2 gate/router EMA state. As soon as an Assistant answer discussed technical metaphors or
+#     overlapping vocabulary during generation, decode EMA drifted above `tau` and false-fired mid-reply.
+# (2) Method / Logic Used:
+#     - When `isolation is not None` and `bank.chat_gate_mode == "user_span_causal_mean_latch"` (`_is_chat_turn`),
+#       center activations by `mu_chat_obj`, accumulate causal `uniform_mean` STRICTLY over eligible tokens
+#       inside `user_probe_span = [u0, u1)` via lower-triangular mask matrix `L_mat`, and freeze/latch both
+#       `q_gate` and `q_router` permanently at `u1` (scored against `(taus_chat, spans_chat)`).
+#     - Once `pos_start >= u1` and `_chat_latched_ready[layer]` has `_chat_latched_max_gate[layer] <= 0.0`,
+#       immediately `return h` in `O(1)` with ZERO matmuls and ZERO dtype casts across all decode steps.
+#     - When `isolation is None` (raw `WMT21` PPL evaluation) or `chat_gate_mode == "legacy_continuous_ema"`,
+#       run the `mu_raw_obj`-centered continuous `causal_ema` + slow `router_ema` path.
+# (3) Caveats for Subsequent Development:
+#     - Always commit `_chat_latched_max_gate` from `gates_raw[:, -1, :]` BEFORE `steer_mask` so chunk boundaries
+#       landing inside `splice_span` still latch the true user-span gate identically to full prefill.
+
+
 class Slot2CognitionHook:
     """
     Chunk-invariant, dual-backend (`NumPy` / `MLX` / `PyTorch`) Slot 2 multi-topic residual hook.
 
     Guarantees:
-      1. `< 1e-4` numerical parity across MLX, PyTorch, and NumPy.
-      2. Exact chunked-prefill invariance (`max_diff <= 1e-5`) — slow `_router_ema` state is
-         ALWAYS advanced before the `O(1)` dormant short-circuit.
+      1. `< 1e-5` numerical parity across MLX, PyTorch, and NumPy.
+      2. Exact chunked-prefill invariance (`max_diff <= 1e-5`) in both Chat Mode (causal `uniform_mean`
+         latched at `user_probe_end`) and Raw Mode (advancing slow `_router_ema` BEFORE short-circuit).
       3. `spliced_delta == 0.0` on Attention Sinks `[0, skip_prefix_positions)`, `splice_span`,
          and `special_token_ids`.
-      4. `O(1)` dormant short-circuit returning the input tensor untouched when `max(gates) <= 0`.
+      4. `O(1)` zero-matmul dormant short-circuit on post-user-span / decode calls when latched gate `<= 0`.
     """
 
     def __init__(
@@ -1638,31 +1994,51 @@ class Slot2CognitionHook:
         self._mlx_cache: Dict[int, Dict[str, Any]] = {}
 
         self._isolation: Optional[TurnProbeIsolationSpec] = None
+        self._is_chat_turn: bool = False
         self._aligned_token_ids: Optional[List[int]] = None
         self._seen_tokens_by_layer: Dict[int, int] = {}
         self._gate_ema_by_layer: Dict[int, Any] = {}
         self._router_ema_by_layer: Dict[int, Any] = {}
+        self._chat_sum_by_layer: Dict[int, Any] = {}
+        self._chat_count_by_layer: Dict[int, float] = {}
+        self._chat_latched_ready: Dict[int, bool] = {}
+        self._chat_latched_max_gate: Dict[int, float] = {}
         self._audit_by_layer: Dict[int, Dict[str, Any]] = {}
         self.reset_turn()
+
+    def _refresh_chat_turn_flag(self) -> None:
+        self._is_chat_turn = (self._isolation is not None) and (
+            self.bank.chat_gate_mode == "user_span_causal_mean_latch"
+        )
 
     def reset_turn(
         self,
         isolation: Optional[Union[TurnProbeIsolationSpec, Mapping[str, Any]]] = None,
         token_ids: Optional[Sequence[int]] = None,
     ) -> None:
-        """Reset all per-turn causal EMA states, token counters, and telemetry."""
+        """Reset all per-turn causal EMA / chat user-span latch states, token counters, and telemetry."""
         iso_obj = _coerce_isolation(isolation)
         self._isolation = iso_obj
+        self._refresh_chat_turn_flag()
         self._aligned_token_ids = _align_token_ids_with_isolation(token_ids, iso_obj)
         self._seen_tokens_by_layer = {l: 0 for l in self.bank.layers}
         self._gate_ema_by_layer = {}
         self._router_ema_by_layer = {}
+        self._chat_sum_by_layer = {}
+        self._chat_count_by_layer = {l: 0.0 for l in self.bank.layers}
+        self._chat_latched_ready = {l: False for l in self.bank.layers}
+        self._chat_latched_max_gate = {l: 0.0 for l in self.bank.layers}
         self._audit_by_layer = {
             l: {
                 "calls": 0,
                 "tokens_seen": 0,
                 "tokens_fired": 0,
                 "short_circuits": 0,
+                "decode_calls": 0,
+                "decode_short_circuits": 0,
+                "chat_gate_latched": False,
+                "decode_latched_triggered": False,
+                "latched_max_gate": 0.0,
                 "max_gate": 0.0,
                 "max_delta_ratio": 0.0,
             }
@@ -1677,11 +2053,12 @@ class Slot2CognitionHook:
         """Update turn isolation & optional token_ids without erasing in-flight state unless needed."""
         iso_obj = _coerce_isolation(iso)
         self._isolation = iso_obj
+        self._refresh_chat_turn_flag()
         if token_ids is not None:
             self._aligned_token_ids = _align_token_ids_with_isolation(token_ids, iso_obj)
 
     def _build_masks_np(self, pos_start: int, seq_len: int) -> Tuple[np.ndarray, np.ndarray]:
-        """Return `(active_mask [M] float32, warmup_mask [M] float32)` for `[pos_start, pos_start + M)`."""
+        """Return `(active_mask [M] float32, warmup_mask [M] float32)` for Raw / legacy EMA mode."""
         positions = np.arange(pos_start, pos_start + seq_len, dtype=np.int64)
         active = positions >= int(self.bank.skip_prefix_positions)
 
@@ -1706,6 +2083,85 @@ class Slot2CognitionHook:
 
         return active.astype(np.float32), warmup.astype(np.float32)
 
+    # [BUG FIX #055 - Strict Post-User-Span Chat Steering Mask (`positions >= max(u1, s1)`)]
+    # (1) Problem Fixed: Setting `steer_mask_np = active` in Chat Mode (`user_span_causal_mean_latch`)
+    #     mutated hidden states inside the user's own prompt `[0, u1)` mid-sentence before `u1` was
+    #     reached — corrupting user-prompt KV cache on `story_tech` Index 1 (`tokens_fired=26` on the
+    #     colleague-handoff opening before `"Nginx"` / `"502 Bad Gateway"` appeared, despite `latched_max_gate=0.0`)
+    #     and injecting un-orthogonalized prefill drift inside `[u0, u1)` where Slot 3 never steers.
+    # (2) Method / Logic Used: Keep `user_elig_np` strictly on `active & [u0, u1)` for causal user-span
+    #     mean accumulation, while restricting `steer_mask_np` strictly to `active & (positions >= steer_post_start)`
+    #     where `steer_post_start = max(u1, s1)` (when `s1 > s0`, else `u1`), so Chat Mode steers ONLY
+    #     post-user-span positions (`Token-0` and Assistant decode tokens) and leaves `[0, steer_post_start)`
+    #     at exact `0.0` delta.
+    # (3) Caveats: `_commit_chat_latch` MUST always read `gates_raw[:, -1, :]` BEFORE applying `gate_mask`
+    #     so prefill chunks ending at `u1` or inside `[u1, steer_post_start)` commit the true user-span gate.
+    def _build_chat_masks_np(
+        self,
+        pos_start: int,
+        seq_len: int,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Return `(positions [M] int64, steer_mask_np [M] float32, user_elig_np [M] float32)`
+        for Chat Mode (`user_span_causal_mean_latch`).
+
+        - `user_elig_np` is `1.0` strictly on eligible tokens inside `user_probe_span = [u0, u1)`
+          and `0.0` everywhere else (`<|im_end|>`, `splice_span`, `Token-0`, and decode tokens
+          NEVER enter the accumulator).
+        - `steer_mask_np` is `1.0` strictly on eligible post-user-span tokens
+          `positions >= max(u1, s1)` (when `s1 > s0`, else `u1`), keeping `[0, max(u1, s1))`
+          (sinks, user prompt `[u0, u1)`, and `splice_span [s0, s1)`) at exact `0.0` delta!
+        """
+        iso = self._isolation
+        assert iso is not None
+        u0, u1 = iso.user_probe_span
+        s0, s1 = iso.splice_span
+
+        positions = np.arange(pos_start, pos_start + seq_len, dtype=np.int64)
+        active = positions >= int(self.bank.skip_prefix_positions)
+        if s1 > s0:
+            in_splice = (positions >= s0) & (positions < s1)
+            active = active & (~in_splice)
+
+        if self._aligned_token_ids is not None and self.special_token_ids:
+            tids = self._aligned_token_ids
+            n_t = len(tids)
+            for m_i in range(seq_len):
+                g_pos = pos_start + m_i
+                if 0 <= g_pos < n_t and tids[g_pos] in self.special_token_ids:
+                    active[m_i] = False
+
+        in_user = (positions >= int(u0)) & (positions < int(u1))
+        user_elig_np = (active & in_user).astype(np.float32)
+
+        steer_post_start = max(int(u1), int(s1)) if int(s1) > int(s0) else int(u1)
+        steer_mask_np = (active & (positions >= steer_post_start)).astype(np.float32)
+        return positions, steer_mask_np, user_elig_np
+
+    def _default_audit_entry(self) -> Dict[str, Any]:
+        return {
+            "calls": 0,
+            "tokens_seen": 0,
+            "tokens_fired": 0,
+            "short_circuits": 0,
+            "decode_calls": 0,
+            "decode_short_circuits": 0,
+            "chat_gate_latched": False,
+            "decode_latched_triggered": False,
+            "latched_max_gate": 0.0,
+            "max_gate": 0.0,
+            "max_delta_ratio": 0.0,
+        }
+
+    def _commit_chat_latch(self, layer: int, latched_max_gate: float) -> None:
+        g_val = float(latched_max_gate)
+        self._chat_latched_ready[layer] = True
+        self._chat_latched_max_gate[layer] = g_val
+        rec = self._audit_by_layer.setdefault(layer, self._default_audit_entry())
+        rec["chat_gate_latched"] = True
+        rec["latched_max_gate"] = g_val
+        rec["decode_latched_triggered"] = bool(g_val > 0.0)
+
     def _record_audit(
         self,
         layer: int,
@@ -1714,23 +2170,19 @@ class Slot2CognitionHook:
         tokens_fired: int,
         short_circuited: bool,
         max_delta_ratio: float = 0.0,
+        *,
+        is_decode: bool = False,
     ) -> None:
-        rec = self._audit_by_layer.setdefault(
-            layer,
-            {
-                "calls": 0,
-                "tokens_seen": 0,
-                "tokens_fired": 0,
-                "short_circuits": 0,
-                "max_gate": 0.0,
-                "max_delta_ratio": 0.0,
-            },
-        )
+        rec = self._audit_by_layer.setdefault(layer, self._default_audit_entry())
         rec["calls"] += 1
         rec["tokens_seen"] += int(seq_len)
         rec["tokens_fired"] += int(tokens_fired)
         if short_circuited:
             rec["short_circuits"] += 1
+        if is_decode:
+            rec["decode_calls"] += 1
+            if short_circuited:
+                rec["decode_short_circuits"] += 1
         rec["max_gate"] = max(float(rec["max_gate"]), float(max_gate))
         rec["max_delta_ratio"] = max(float(rec["max_delta_ratio"]), float(max_delta_ratio))
 
@@ -1744,12 +2196,16 @@ class Slot2CognitionHook:
         p = self._packed[layer]
         d = {
             "mu_neu": torch.from_numpy(p.mu_neu).to(device=device, dtype=torch.float32),
+            "mu_raw_obj": torch.from_numpy(p.mu_raw_obj).to(device=device, dtype=torch.float32),
+            "mu_chat_obj": torch.from_numpy(p.mu_chat_obj).to(device=device, dtype=torch.float32),
             "V_lit": torch.from_numpy(p.V_lit).to(device=device, dtype=torch.float32),
             "P_T_all": torch.from_numpy(p.P_T_all).to(device=device, dtype=torch.float32),
             "U": torch.from_numpy(p.U).to(device=device, dtype=torch.float32),
             "V_neg": torch.from_numpy(p.V_neg).to(device=device, dtype=torch.float32),
             "taus": torch.from_numpy(p.taus).to(device=device, dtype=torch.float32),
             "spans": torch.from_numpy(p.spans).to(device=device, dtype=torch.float32),
+            "taus_chat": torch.from_numpy(p.taus_chat).to(device=device, dtype=torch.float32),
+            "spans_chat": torch.from_numpy(p.spans_chat).to(device=device, dtype=torch.float32),
             "target_shifts": torch.from_numpy(p.target_shifts).to(device=device, dtype=torch.float32),
             "neg_deadzones": torch.from_numpy(p.neg_deadzones).to(device=device, dtype=torch.float32),
         }
@@ -1763,12 +2219,16 @@ class Slot2CognitionHook:
         p = self._packed[layer]
         d = {
             "mu_neu": mx.array(p.mu_neu, dtype=mx.float32),
+            "mu_raw_obj": mx.array(p.mu_raw_obj, dtype=mx.float32),
+            "mu_chat_obj": mx.array(p.mu_chat_obj, dtype=mx.float32),
             "V_lit": mx.array(p.V_lit, dtype=mx.float32),
             "P_T_all": mx.array(p.P_T_all, dtype=mx.float32),
             "U": mx.array(p.U, dtype=mx.float32),
             "V_neg": mx.array(p.V_neg, dtype=mx.float32),
             "taus": mx.array(p.taus, dtype=mx.float32),
             "spans": mx.array(p.spans, dtype=mx.float32),
+            "taus_chat": mx.array(p.taus_chat, dtype=mx.float32),
+            "spans_chat": mx.array(p.spans_chat, dtype=mx.float32),
             "target_shifts": mx.array(p.target_shifts, dtype=mx.float32),
             "neg_deadzones": mx.array(p.neg_deadzones, dtype=mx.float32),
         }
@@ -1778,16 +2238,9 @@ class Slot2CognitionHook:
     # ---- NumPy execution path ----
     def _apply_numpy(self, layer: int, h: np.ndarray) -> np.ndarray:
         p = self._packed[layer]
-        orig_dtype = h.dtype
-        squeeze_b = h.ndim == 2
-        if h.ndim == 2:
-            h_f32 = np.asarray(h, dtype=np.float32)[None, :, :]
-        elif h.ndim == 3:
-            h_f32 = np.asarray(h, dtype=np.float32)
-        else:
+        if h.ndim not in (2, 3):
             raise ValueError(f"Slot2CognitionHook expects 2D or 3D hidden state, got shape {h.shape}.")
-
-        B, M, D = h_f32.shape
+        M = int(h.shape[-2])
         if M == 0:
             return h
 
@@ -1795,57 +2248,173 @@ class Slot2CognitionHook:
         if not self.stateless:
             self._seen_tokens_by_layer[layer] = pos_start + M
 
-        active_m, warmup_m = self._build_masks_np(pos_start, M)
-        h_rel = h_f32 - p.mu_neu
-        if p.V_lit.shape[1] > 0:
-            x_c = h_rel - (h_rel @ p.V_lit) @ p.V_lit.T
+        is_decode_call = (
+            (not self.stateless)
+            and (self._isolation is not None)
+            and (pos_start >= int(self._isolation.expected_prefill_tokens))
+        )
+
+        # Branch 2 fast path: Instant O(1) Post-User-Span Dormant Short-Circuit (zero matmuls / casts!)
+        if self._is_chat_turn:
+            assert self._isolation is not None
+            _u0, u1 = self._isolation.user_probe_span
+            if (
+                (not self.stateless)
+                and pos_start >= u1
+                and self._chat_latched_ready.get(layer, False)
+                and self._chat_latched_max_gate.get(layer, 0.0) <= 0.0
+            ):
+                self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                return h
+
+        orig_dtype = h.dtype
+        squeeze_b = h.ndim == 2
+        h_orig_3d = h[None, :, :] if squeeze_b else h
+        h_f32 = np.asarray(h_orig_3d, dtype=np.float32)
+        B, _, D = h_f32.shape
+
+        if self._is_chat_turn:
+            assert self._isolation is not None
+            _u0, u1 = self._isolation.user_probe_span
+            positions, steer_mask_np, user_elig_np = self._build_chat_masks_np(pos_start, M)
+            prev_sum = None if self.stateless else self._chat_sum_by_layer.get(layer)
+            prev_cnt = 0.0 if self.stateless else float(self._chat_count_by_layer.get(layer, 0.0))
+
+            h_stance_rel: Optional[np.ndarray] = None
+            if np.any(user_elig_np > 0.0):
+                h_stance_rel = h_f32 - p.mu_chat_obj
+                if p.V_lit.shape[1] > 0:
+                    x_c = h_stance_rel - (h_stance_rel @ p.V_lit) @ p.V_lit.T
+                else:
+                    x_c = h_stance_rel
+                idx_m = np.arange(M, dtype=np.int64)
+                L_np = np.where(idx_m[:, None] >= idx_m[None, :], user_elig_np[None, :], 0.0).astype(np.float32)
+                chunk_S = np.matmul(L_np, x_c)
+                if prev_sum is not None:
+                    chunk_S = chunk_S + prev_sum[:, None, :]
+                chunk_C_np = prev_cnt + np.cumsum(user_elig_np, dtype=np.float64)
+                if not self.stateless:
+                    self._chat_sum_by_layer[layer] = chunk_S[:, -1, :].copy()
+                    self._chat_count_by_layer[layer] = float(chunk_C_np[-1])
+            else:
+                if prev_sum is None or prev_cnt <= 0.0:
+                    if (not self.stateless) and (pos_start + M >= u1) and not self._chat_latched_ready.get(layer, False):
+                        self._commit_chat_latch(layer, 0.0)
+                    self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                    return h
+                chunk_S = np.broadcast_to(prev_sum[:, None, :], (B, M, D))
+                chunk_C_np = np.full((M,), prev_cnt, dtype=np.float64)
+
+            if p.r_max == 0:
+                if (not self.stateless) and (pos_start + M >= u1) and not self._chat_latched_ready.get(layer, False):
+                    self._commit_chat_latch(layer, 0.0)
+                self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                return h
+
+            needs_latch_commit = (
+                (not self.stateless) and (pos_start + M >= u1) and not self._chat_latched_ready.get(layer, False)
+            )
+            if (not needs_latch_commit) and (not np.any(steer_mask_np > 0.0)):
+                self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                return h
+
+            scale_c_np = np.where(chunk_C_np > 0.0, 1.0 / np.maximum(chunk_C_np, 1.0), 0.0).astype(np.float32)
+            q_gate = chunk_S * scale_c_np[None, :, None]
+            q_router = q_gate
+
+            proj_g = (q_gate @ p.P_T_all).reshape(B, M, p.K, p.r_max)
+            raw_e = np.sqrt(np.maximum(np.sum(proj_g * proj_g, axis=-1), 0.0))
+            if self.bank.score_mode == "raw_energy":
+                if self.bank.chat_ref_tokens > 1.0:
+                    clt_np = np.minimum(
+                        1.0,
+                        np.sqrt(np.maximum(chunk_C_np, 0.0) / float(self.bank.chat_ref_tokens)),
+                    ).astype(np.float32)
+                    scores = raw_e * clt_np[None, :, None]
+                else:
+                    scores = raw_e
+            else:
+                den = np.sqrt(np.maximum(np.sum(q_gate * q_gate, axis=-1, keepdims=True), 0.0)) + 1e-6
+                scores = raw_e / den
+
+            gates_raw = np.clip((scores - p.taus_chat) / p.spans_chat, 0.0, 1.0)
+
+            if (not self.stateless) and (pos_start + M >= u1) and not self._chat_latched_ready.get(layer, False):
+                final_cnt = self._chat_count_by_layer.get(layer, 0.0)
+                latched_g = float(np.max(gates_raw[:, -1, :])) if final_cnt >= 1.0 else 0.0
+                self._commit_chat_latch(layer, latched_g)
+
+            warmup_k = int(self.bank.ema_warmup_tokens)
+            if warmup_k > 0:
+                warmup_chat_np = ((chunk_C_np >= warmup_k) | ((positions >= u1) & (chunk_C_np >= 1.0))).astype(
+                    np.float32
+                )
+            else:
+                warmup_chat_np = (chunk_C_np >= 1.0).astype(np.float32)
+            gate_mask = (steer_mask_np * warmup_chat_np)[None, :, None]
+            gates = gates_raw * gate_mask
+
+            max_g = float(np.max(gates))
+            if max_g <= 0.0:
+                self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                return h
+            if h_stance_rel is None:
+                h_stance_rel = h_f32 - p.mu_chat_obj
+            mu_for_vneg_shift: Optional[np.ndarray] = p.mu_raw_obj
         else:
-            x_c = h_rel
+            # Branch 1: Raw Mode (WMT21 / isolation=None) or legacy_continuous_ema
+            active_m, warmup_m = self._build_masks_np(pos_start, M)
+            h_stance_rel = h_f32 - p.mu_raw_obj
+            if p.V_lit.shape[1] > 0:
+                x_c = h_stance_rel - (h_stance_rel @ p.V_lit) @ p.V_lit.T
+            else:
+                x_c = h_stance_rel
 
-        # Gate EMA
-        if self.bank.gate_mode == "causal_ema":
-            prev_g = None if self.stateless else self._gate_ema_by_layer.get(layer)
-            W_g, w_prev_g = build_causal_ema_weight_matrix(M, self.bank.ema_rho, has_prev=(prev_g is not None))
-            q_gate = np.matmul(W_g, x_c)
-            if prev_g is not None:
-                q_gate = q_gate + w_prev_g[None, :, :] * prev_g[:, None, :]
-            if not self.stateless:
-                self._gate_ema_by_layer[layer] = q_gate[:, -1, :].copy()
-        else:
-            q_gate = x_c
+            if self.bank.gate_mode == "causal_ema":
+                prev_g = None if self.stateless else self._gate_ema_by_layer.get(layer)
+                W_g, w_prev_g = build_causal_ema_weight_matrix(M, self.bank.ema_rho, has_prev=(prev_g is not None))
+                q_gate = np.matmul(W_g, x_c)
+                if prev_g is not None:
+                    q_gate = q_gate + w_prev_g[None, :, :] * prev_g[:, None, :]
+                if not self.stateless:
+                    self._gate_ema_by_layer[layer] = q_gate[:, -1, :].copy()
+            else:
+                q_gate = x_c
 
-        # CRITICAL INVARIANT: Advance slow router EMA BEFORE O(1) dormant short-circuit!
-        q_router = None
-        if self.bank.router_mode == "rel_energy_decoupled":
-            prev_r = None if self.stateless else self._router_ema_by_layer.get(layer)
-            W_r, w_prev_r = build_causal_ema_weight_matrix(M, self.bank.router_ema_rho, has_prev=(prev_r is not None))
-            q_router = np.matmul(W_r, x_c)
-            if prev_r is not None:
-                q_router = q_router + w_prev_r[None, :, :] * prev_r[:, None, :]
-            if not self.stateless:
-                self._router_ema_by_layer[layer] = q_router[:, -1, :].copy()
+            # CRITICAL INVARIANT: Advance slow router EMA BEFORE O(1) dormant short-circuit!
+            q_router = None
+            if self.bank.router_mode == "rel_energy_decoupled":
+                prev_r = None if self.stateless else self._router_ema_by_layer.get(layer)
+                W_r, w_prev_r = build_causal_ema_weight_matrix(
+                    M, self.bank.router_ema_rho, has_prev=(prev_r is not None)
+                )
+                q_router = np.matmul(W_r, x_c)
+                if prev_r is not None:
+                    q_router = q_router + w_prev_r[None, :, :] * prev_r[:, None, :]
+                if not self.stateless:
+                    self._router_ema_by_layer[layer] = q_router[:, -1, :].copy()
 
-        # Stage-1 hard deadzone gate
-        if p.r_max == 0:
-            self._record_audit(layer, M, 0.0, 0, True)
-            return h
+            if p.r_max == 0:
+                self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                return h
 
-        proj_g = (q_gate @ p.P_T_all).reshape(B, M, p.K, p.r_max)
-        raw_e = np.sqrt(np.maximum(np.sum(proj_g * proj_g, axis=-1), 0.0))
-        if self.bank.score_mode == "raw_energy":
-            scores = raw_e
-        else:
-            den = np.sqrt(np.maximum(np.sum(q_gate * q_gate, axis=-1, keepdims=True), 0.0)) + 1e-6
-            scores = raw_e / den
+            proj_g = (q_gate @ p.P_T_all).reshape(B, M, p.K, p.r_max)
+            raw_e = np.sqrt(np.maximum(np.sum(proj_g * proj_g, axis=-1), 0.0))
+            if self.bank.score_mode == "raw_energy":
+                scores = raw_e
+            else:
+                den = np.sqrt(np.maximum(np.sum(q_gate * q_gate, axis=-1, keepdims=True), 0.0)) + 1e-6
+                scores = raw_e / den
 
-        gates = np.clip((scores - p.taus) / p.spans, 0.0, 1.0)
-        gate_mask = (active_m * warmup_m)[None, :, None]
-        gates = gates * gate_mask
+            gates = np.clip((scores - p.taus) / p.spans, 0.0, 1.0)
+            gate_mask = (active_m * warmup_m)[None, :, None]
+            gates = gates * gate_mask
 
-        max_g = float(np.max(gates))
-        if max_g <= 0.0:
-            self._record_audit(layer, M, 0.0, 0, True)
-            return h
+            max_g = float(np.max(gates))
+            if max_g <= 0.0:
+                self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                return h
+            mu_for_vneg_shift = None
 
         # Stage-2 routing & weight allocation
         G_t = np.max(gates, axis=-1, keepdims=True)  # [B, M, 1]
@@ -1883,7 +2452,8 @@ class Slot2CognitionHook:
             weights = np.where(g_sum > 1e-12, G_t * (g_sel / np.maximum(g_sum, 1e-12)), 0.0)
 
         # Deficit-regulated push + optional foil suppression
-        proj_u = h_rel @ p.U.T
+        assert h_stance_rel is not None
+        proj_u = h_stance_rel @ p.U.T
         if self.bank.deficit_regulated:
             deficit = np.clip(p.target_shifts - proj_u, 0.0, p.target_shifts)
         else:
@@ -1891,23 +2461,24 @@ class Slot2CognitionHook:
         delta = (p.alpha * weights * deficit) @ p.U
 
         if self.bank.beta_neg > 0.0:
-            neg_excess = np.maximum(h_f32 @ p.V_neg.T - p.neg_deadzones, 0.0)
+            h_vneg = (h_stance_rel + mu_for_vneg_shift) if mu_for_vneg_shift is not None else h_f32
+            neg_excess = np.maximum(h_vneg @ p.V_neg.T - p.neg_deadzones, 0.0)
             delta = delta - (self.bank.beta_neg * weights * neg_excess) @ p.V_neg
 
         delta = delta * gate_mask
 
         # Per-token L2 norm cap
         h_norm = np.sqrt(np.maximum(np.sum(h_f32 * h_f32, axis=-1, keepdims=True), 0.0)) + 1e-6
-        d_norm = np.sqrt(np.maximum(np.sum(delta * delta, axis=-1, keepdims=True), 0.0)) + 1e-12
+        d_norm_raw = np.sqrt(np.maximum(np.sum(delta * delta, axis=-1, keepdims=True), 0.0))
         max_d = self.bank.max_delta_ratio * h_norm
-        scale = np.minimum(1.0, max_d / d_norm)
+        scale = np.minimum(1.0, max_d / (d_norm_raw + 1e-12))
         delta = delta * scale
 
         actual_ratio = float(np.max((np.sqrt(np.maximum(np.sum(delta * delta, axis=-1), 0.0))) / h_norm[..., 0]))
         tokens_fired = int(np.sum(G_t > 0.0))
-        self._record_audit(layer, M, max_g, tokens_fired, False, actual_ratio)
+        self._record_audit(layer, M, max_g, tokens_fired, False, actual_ratio, is_decode=is_decode_call)
 
-        out = (h_f32 + delta).astype(orig_dtype, copy=False)
+        out = np.where(d_norm_raw > 0.0, (h_f32 + delta).astype(orig_dtype, copy=False), h_orig_3d)
         return out[0] if squeeze_b else out
 
     # ---- PyTorch execution path ----
@@ -1915,16 +2486,9 @@ class Slot2CognitionHook:
         import torch
 
         p = self._packed[layer]
-        orig_dtype = h.dtype
-        squeeze_b = h.ndim == 2
-        if h.ndim == 2:
-            h_f32 = h.to(dtype=torch.float32).unsqueeze(0)
-        elif h.ndim == 3:
-            h_f32 = h.to(dtype=torch.float32)
-        else:
+        if h.ndim not in (2, 3):
             raise ValueError(f"Slot2CognitionHook expects 2D or 3D hidden state, got shape {tuple(h.shape)}.")
-
-        B, M, D = h_f32.shape
+        M = int(h.shape[-2])
         if M == 0:
             return h
 
@@ -1932,59 +2496,190 @@ class Slot2CognitionHook:
         if not self.stateless:
             self._seen_tokens_by_layer[layer] = pos_start + M
 
+        is_decode_call = (
+            (not self.stateless)
+            and (self._isolation is not None)
+            and (pos_start >= int(self._isolation.expected_prefill_tokens))
+        )
+
+        # Branch 2 fast path: Instant O(1) Post-User-Span Dormant Short-Circuit (zero matmuls / casts!)
+        if self._is_chat_turn:
+            assert self._isolation is not None
+            _u0, u1 = self._isolation.user_probe_span
+            if (
+                (not self.stateless)
+                and pos_start >= u1
+                and self._chat_latched_ready.get(layer, False)
+                and self._chat_latched_max_gate.get(layer, 0.0) <= 0.0
+            ):
+                self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                return h
+
+        orig_dtype = h.dtype
+        squeeze_b = h.ndim == 2
+        h_orig_3d = h.unsqueeze(0) if squeeze_b else h
+        h_f32 = h_orig_3d.to(dtype=torch.float32)
+        B, _, D = h_f32.shape
         td = self._get_torch_layer_tensors(layer, h_f32.device)
-        active_m_np, warmup_m_np = self._build_masks_np(pos_start, M)
-        gate_mask = torch.from_numpy(active_m_np * warmup_m_np).to(device=h_f32.device, dtype=torch.float32)[None, :, None]
 
-        h_rel = h_f32 - td["mu_neu"]
-        if p.V_lit.shape[1] > 0:
-            x_c = h_rel - torch.matmul(torch.matmul(h_rel, td["V_lit"]), td["V_lit"].transpose(0, 1))
+        if self._is_chat_turn:
+            assert self._isolation is not None
+            _u0, u1 = self._isolation.user_probe_span
+            positions, steer_mask_np, user_elig_np = self._build_chat_masks_np(pos_start, M)
+            prev_sum = None if self.stateless else self._chat_sum_by_layer.get(layer)
+            prev_cnt = 0.0 if self.stateless else float(self._chat_count_by_layer.get(layer, 0.0))
+
+            h_stance_rel: Optional[Any] = None
+            if np.any(user_elig_np > 0.0):
+                h_stance_rel = h_f32 - td["mu_chat_obj"]
+                if p.V_lit.shape[1] > 0:
+                    x_c = h_stance_rel - torch.matmul(
+                        torch.matmul(h_stance_rel, td["V_lit"]), td["V_lit"].transpose(0, 1)
+                    )
+                else:
+                    x_c = h_stance_rel
+                idx_m = np.arange(M, dtype=np.int64)
+                L_np = np.where(idx_m[:, None] >= idx_m[None, :], user_elig_np[None, :], 0.0).astype(np.float32)
+                L_t = torch.from_numpy(L_np).to(device=h_f32.device, dtype=torch.float32)
+                chunk_S = torch.matmul(L_t, x_c)
+                if prev_sum is not None:
+                    chunk_S = chunk_S + prev_sum.to(device=h_f32.device, dtype=torch.float32).unsqueeze(1)
+                chunk_C_np = prev_cnt + np.cumsum(user_elig_np, dtype=np.float64)
+                if not self.stateless:
+                    self._chat_sum_by_layer[layer] = chunk_S[:, -1, :].detach().clone()
+                    self._chat_count_by_layer[layer] = float(chunk_C_np[-1])
+            else:
+                if prev_sum is None or prev_cnt <= 0.0:
+                    if (not self.stateless) and (pos_start + M >= u1) and not self._chat_latched_ready.get(layer, False):
+                        self._commit_chat_latch(layer, 0.0)
+                    self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                    return h
+                chunk_S = prev_sum.to(device=h_f32.device, dtype=torch.float32).unsqueeze(1).expand(B, M, D)
+                chunk_C_np = np.full((M,), prev_cnt, dtype=np.float64)
+
+            if p.r_max == 0:
+                if (not self.stateless) and (pos_start + M >= u1) and not self._chat_latched_ready.get(layer, False):
+                    self._commit_chat_latch(layer, 0.0)
+                self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                return h
+
+            needs_latch_commit = (
+                (not self.stateless) and (pos_start + M >= u1) and not self._chat_latched_ready.get(layer, False)
+            )
+            if (not needs_latch_commit) and (not np.any(steer_mask_np > 0.0)):
+                self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                return h
+
+            scale_c_np = np.where(chunk_C_np > 0.0, 1.0 / np.maximum(chunk_C_np, 1.0), 0.0).astype(np.float32)
+            scale_c_t = torch.from_numpy(scale_c_np).to(device=h_f32.device, dtype=torch.float32)[None, :, None]
+            q_gate = chunk_S * scale_c_t
+            q_router = q_gate
+
+            proj_g = torch.matmul(q_gate, td["P_T_all"]).reshape(B, M, p.K, p.r_max)
+            raw_e = torch.sqrt(torch.clamp(torch.sum(proj_g * proj_g, dim=-1), min=0.0))
+            if self.bank.score_mode == "raw_energy":
+                if self.bank.chat_ref_tokens > 1.0:
+                    clt_np = np.minimum(
+                        1.0,
+                        np.sqrt(np.maximum(chunk_C_np, 0.0) / float(self.bank.chat_ref_tokens)),
+                    ).astype(np.float32)
+                    clt_t = torch.from_numpy(clt_np).to(device=h_f32.device, dtype=torch.float32)[None, :, None]
+                    scores = raw_e * clt_t
+                else:
+                    scores = raw_e
+            else:
+                den = torch.sqrt(torch.clamp(torch.sum(q_gate * q_gate, dim=-1, keepdim=True), min=0.0)) + 1e-6
+                scores = raw_e / den
+
+            gates_raw = torch.clamp((scores - td["taus_chat"]) / td["spans_chat"], min=0.0, max=1.0)
+
+            if (not self.stateless) and (pos_start + M >= u1) and not self._chat_latched_ready.get(layer, False):
+                final_cnt = self._chat_count_by_layer.get(layer, 0.0)
+                latched_g = float(gates_raw[:, -1, :].max().item()) if final_cnt >= 1.0 else 0.0
+                self._commit_chat_latch(layer, latched_g)
+
+            warmup_k = int(self.bank.ema_warmup_tokens)
+            if warmup_k > 0:
+                warmup_chat_np = ((chunk_C_np >= warmup_k) | ((positions >= u1) & (chunk_C_np >= 1.0))).astype(
+                    np.float32
+                )
+            else:
+                warmup_chat_np = (chunk_C_np >= 1.0).astype(np.float32)
+            gate_mask = torch.from_numpy(steer_mask_np * warmup_chat_np).to(
+                device=h_f32.device, dtype=torch.float32
+            )[None, :, None]
+            gates = gates_raw * gate_mask
+
+            max_g = float(gates.max().item())
+            if max_g <= 0.0:
+                self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                return h
+            if h_stance_rel is None:
+                h_stance_rel = h_f32 - td["mu_chat_obj"]
+            mu_for_vneg_shift: Optional[Any] = td["mu_raw_obj"]
         else:
-            x_c = h_rel
+            # Branch 1: Raw Mode (WMT21 / isolation=None) or legacy_continuous_ema
+            active_m_np, warmup_m_np = self._build_masks_np(pos_start, M)
+            gate_mask = torch.from_numpy(active_m_np * warmup_m_np).to(
+                device=h_f32.device, dtype=torch.float32
+            )[None, :, None]
 
-        if self.bank.gate_mode == "causal_ema":
-            prev_g = None if self.stateless else self._gate_ema_by_layer.get(layer)
-            W_g_np, w_prev_g_np = build_causal_ema_weight_matrix(M, self.bank.ema_rho, has_prev=(prev_g is not None))
-            W_g = torch.from_numpy(W_g_np).to(device=h_f32.device, dtype=torch.float32)
-            q_gate = torch.matmul(W_g, x_c)
-            if prev_g is not None:
-                w_prev_g = torch.from_numpy(w_prev_g_np).to(device=h_f32.device, dtype=torch.float32)
-                q_gate = q_gate + w_prev_g.unsqueeze(0) * prev_g.unsqueeze(1)
-            if not self.stateless:
-                self._gate_ema_by_layer[layer] = q_gate[:, -1, :].detach().clone()
-        else:
-            q_gate = x_c
+            h_stance_rel = h_f32 - td["mu_raw_obj"]
+            if p.V_lit.shape[1] > 0:
+                x_c = h_stance_rel - torch.matmul(
+                    torch.matmul(h_stance_rel, td["V_lit"]), td["V_lit"].transpose(0, 1)
+                )
+            else:
+                x_c = h_stance_rel
 
-        # CRITICAL INVARIANT: Advance slow router EMA BEFORE O(1) dormant short-circuit!
-        q_router = None
-        if self.bank.router_mode == "rel_energy_decoupled":
-            prev_r = None if self.stateless else self._router_ema_by_layer.get(layer)
-            W_r_np, w_prev_r_np = build_causal_ema_weight_matrix(M, self.bank.router_ema_rho, has_prev=(prev_r is not None))
-            W_r = torch.from_numpy(W_r_np).to(device=h_f32.device, dtype=torch.float32)
-            q_router = torch.matmul(W_r, x_c)
-            if prev_r is not None:
-                w_prev_r = torch.from_numpy(w_prev_r_np).to(device=h_f32.device, dtype=torch.float32)
-                q_router = q_router + w_prev_r.unsqueeze(0) * prev_r.unsqueeze(1)
-            if not self.stateless:
-                self._router_ema_by_layer[layer] = q_router[:, -1, :].detach().clone()
+            if self.bank.gate_mode == "causal_ema":
+                prev_g = None if self.stateless else self._gate_ema_by_layer.get(layer)
+                W_g_np, w_prev_g_np = build_causal_ema_weight_matrix(
+                    M, self.bank.ema_rho, has_prev=(prev_g is not None)
+                )
+                W_g = torch.from_numpy(W_g_np).to(device=h_f32.device, dtype=torch.float32)
+                q_gate = torch.matmul(W_g, x_c)
+                if prev_g is not None:
+                    w_prev_g = torch.from_numpy(w_prev_g_np).to(device=h_f32.device, dtype=torch.float32)
+                    q_gate = q_gate + w_prev_g.unsqueeze(0) * prev_g.to(device=h_f32.device).unsqueeze(1)
+                if not self.stateless:
+                    self._gate_ema_by_layer[layer] = q_gate[:, -1, :].detach().clone()
+            else:
+                q_gate = x_c
 
-        if p.r_max == 0:
-            self._record_audit(layer, M, 0.0, 0, True)
-            return h
+            # CRITICAL INVARIANT: Advance slow router EMA BEFORE O(1) dormant short-circuit!
+            q_router = None
+            if self.bank.router_mode == "rel_energy_decoupled":
+                prev_r = None if self.stateless else self._router_ema_by_layer.get(layer)
+                W_r_np, w_prev_r_np = build_causal_ema_weight_matrix(
+                    M, self.bank.router_ema_rho, has_prev=(prev_r is not None)
+                )
+                W_r = torch.from_numpy(W_r_np).to(device=h_f32.device, dtype=torch.float32)
+                q_router = torch.matmul(W_r, x_c)
+                if prev_r is not None:
+                    w_prev_r = torch.from_numpy(w_prev_r_np).to(device=h_f32.device, dtype=torch.float32)
+                    q_router = q_router + w_prev_r.unsqueeze(0) * prev_r.to(device=h_f32.device).unsqueeze(1)
+                if not self.stateless:
+                    self._router_ema_by_layer[layer] = q_router[:, -1, :].detach().clone()
 
-        proj_g = torch.matmul(q_gate, td["P_T_all"]).reshape(B, M, p.K, p.r_max)
-        raw_e = torch.sqrt(torch.clamp(torch.sum(proj_g * proj_g, dim=-1), min=0.0))
-        if self.bank.score_mode == "raw_energy":
-            scores = raw_e
-        else:
-            den = torch.sqrt(torch.clamp(torch.sum(q_gate * q_gate, dim=-1, keepdim=True), min=0.0)) + 1e-6
-            scores = raw_e / den
+            if p.r_max == 0:
+                self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                return h
 
-        gates = torch.clamp((scores - td["taus"]) / td["spans"], min=0.0, max=1.0) * gate_mask
-        max_g = float(gates.max().item())
-        if max_g <= 0.0:
-            self._record_audit(layer, M, 0.0, 0, True)
-            return h
+            proj_g = torch.matmul(q_gate, td["P_T_all"]).reshape(B, M, p.K, p.r_max)
+            raw_e = torch.sqrt(torch.clamp(torch.sum(proj_g * proj_g, dim=-1), min=0.0))
+            if self.bank.score_mode == "raw_energy":
+                scores = raw_e
+            else:
+                den = torch.sqrt(torch.clamp(torch.sum(q_gate * q_gate, dim=-1, keepdim=True), min=0.0)) + 1e-6
+                scores = raw_e / den
+
+            gates = torch.clamp((scores - td["taus"]) / td["spans"], min=0.0, max=1.0) * gate_mask
+            max_g = float(gates.max().item())
+            if max_g <= 0.0:
+                self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                return h
+            mu_for_vneg_shift = None
 
         G_t = torch.max(gates, dim=-1, keepdim=True).values
         k_eff = min(self.bank.top_k, p.K)
@@ -2005,7 +2700,9 @@ class Slot2CognitionHook:
             r_sel = r_scores * topk_mask
             r_sq = r_sel * r_sel
             r_sq_sum = torch.sum(r_sq, dim=-1, keepdim=True)
-            weights = torch.where(r_sq_sum > 1e-12, G_t * (r_sq / torch.clamp(r_sq_sum, min=1e-12)), torch.zeros_like(r_sq))
+            weights = torch.where(
+                r_sq_sum > 1e-12, G_t * (r_sq / torch.clamp(r_sq_sum, min=1e-12)), torch.zeros_like(r_sq)
+            )
         else:
             rem = gates.clone()
             topk_mask = torch.zeros_like(gates)
@@ -2016,9 +2713,12 @@ class Slot2CognitionHook:
                 rem = torch.where(one_hot > 0.5, torch.full_like(rem, -1e9), rem)
             g_sel = gates * topk_mask
             g_sum = torch.sum(g_sel, dim=-1, keepdim=True)
-            weights = torch.where(g_sum > 1e-12, G_t * (g_sel / torch.clamp(g_sum, min=1e-12)), torch.zeros_like(g_sel))
+            weights = torch.where(
+                g_sum > 1e-12, G_t * (g_sel / torch.clamp(g_sum, min=1e-12)), torch.zeros_like(g_sel)
+            )
 
-        proj_u = torch.matmul(h_rel, td["U"].transpose(0, 1))
+        assert h_stance_rel is not None
+        proj_u = torch.matmul(h_stance_rel, td["U"].transpose(0, 1))
         if self.bank.deficit_regulated:
             deficit = torch.clamp(td["target_shifts"] - proj_u, min=0.0)
             deficit = torch.minimum(deficit, td["target_shifts"])
@@ -2027,22 +2727,25 @@ class Slot2CognitionHook:
         delta = torch.matmul(p.alpha * weights * deficit, td["U"])
 
         if self.bank.beta_neg > 0.0:
-            neg_excess = torch.clamp(torch.matmul(h_f32, td["V_neg"].transpose(0, 1)) - td["neg_deadzones"], min=0.0)
+            h_vneg = (h_stance_rel + mu_for_vneg_shift) if mu_for_vneg_shift is not None else h_f32
+            neg_excess = torch.clamp(torch.matmul(h_vneg, td["V_neg"].transpose(0, 1)) - td["neg_deadzones"], min=0.0)
             delta = delta - torch.matmul(self.bank.beta_neg * weights * neg_excess, td["V_neg"])
 
         delta = delta * gate_mask
 
         h_norm = torch.sqrt(torch.clamp(torch.sum(h_f32 * h_f32, dim=-1, keepdim=True), min=0.0)) + 1e-6
-        d_norm = torch.sqrt(torch.clamp(torch.sum(delta * delta, dim=-1, keepdim=True), min=0.0)) + 1e-12
+        d_norm_raw = torch.sqrt(torch.clamp(torch.sum(delta * delta, dim=-1, keepdim=True), min=0.0))
         max_d = self.bank.max_delta_ratio * h_norm
-        scale = torch.clamp(max_d / d_norm, max=1.0)
+        scale = torch.clamp(max_d / (d_norm_raw + 1e-12), max=1.0)
         delta = delta * scale
 
-        actual_ratio = float((torch.sqrt(torch.clamp(torch.sum(delta * delta, dim=-1), min=0.0)) / h_norm[..., 0]).max().item())
+        actual_ratio = float(
+            (torch.sqrt(torch.clamp(torch.sum(delta * delta, dim=-1), min=0.0)) / h_norm[..., 0]).max().item()
+        )
         tokens_fired = int((G_t > 0.0).sum().item())
-        self._record_audit(layer, M, max_g, tokens_fired, False, actual_ratio)
+        self._record_audit(layer, M, max_g, tokens_fired, False, actual_ratio, is_decode=is_decode_call)
 
-        out = (h_f32 + delta).to(dtype=orig_dtype)
+        out = torch.where(d_norm_raw > 0.0, (h_f32 + delta).to(dtype=orig_dtype), h_orig_3d)
         return out.squeeze(0) if squeeze_b else out
 
     # ---- MLX execution path ----
@@ -2053,16 +2756,9 @@ class Slot2CognitionHook:
             mx = mx_mod
 
         p = self._packed[layer]
-        orig_dtype = h.dtype
-        squeeze_b = len(h.shape) == 2
-        if squeeze_b:
-            h_f32 = h.astype(mx.float32)[None, :, :]
-        elif len(h.shape) == 3:
-            h_f32 = h.astype(mx.float32)
-        else:
+        if len(h.shape) not in (2, 3):
             raise ValueError(f"Slot2CognitionHook expects 2D or 3D hidden state, got shape {h.shape}.")
-
-        B, M, D = int(h_f32.shape[0]), int(h_f32.shape[1]), int(h_f32.shape[2])
+        M = int(h.shape[-2])
         if M == 0:
             return h
 
@@ -2070,61 +2766,197 @@ class Slot2CognitionHook:
         if not self.stateless:
             self._seen_tokens_by_layer[layer] = pos_start + M
 
+        is_decode_call = (
+            (not self.stateless)
+            and (self._isolation is not None)
+            and (pos_start >= int(self._isolation.expected_prefill_tokens))
+        )
+
+        # Branch 2 fast path: Instant O(1) Post-User-Span Dormant Short-Circuit (zero matmuls / casts!)
+        if self._is_chat_turn:
+            assert self._isolation is not None
+            _u0, u1 = self._isolation.user_probe_span
+            if (
+                (not self.stateless)
+                and pos_start >= u1
+                and self._chat_latched_ready.get(layer, False)
+                and self._chat_latched_max_gate.get(layer, 0.0) <= 0.0
+            ):
+                self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                return h
+
+        orig_dtype = h.dtype
+        squeeze_b = len(h.shape) == 2
+        h_orig_3d = h[None, :, :] if squeeze_b else h
+        h_f32 = h_orig_3d.astype(mx.float32)
+        B, _, D = int(h_f32.shape[0]), int(h_f32.shape[1]), int(h_f32.shape[2])
         md = self._get_mlx_layer_tensors(layer, mx)
-        active_m_np, warmup_m_np = self._build_masks_np(pos_start, M)
-        gate_mask = mx.array(active_m_np * warmup_m_np, dtype=mx.float32)[None, :, None]
 
-        h_rel = h_f32 - md["mu_neu"]
-        if p.V_lit.shape[1] > 0:
-            x_c = h_rel - mx.matmul(mx.matmul(h_rel, md["V_lit"]), mx.transpose(md["V_lit"]))
+        if self._is_chat_turn:
+            assert self._isolation is not None
+            _u0, u1 = self._isolation.user_probe_span
+            positions, steer_mask_np, user_elig_np = self._build_chat_masks_np(pos_start, M)
+            prev_sum = None if self.stateless else self._chat_sum_by_layer.get(layer)
+            prev_cnt = 0.0 if self.stateless else float(self._chat_count_by_layer.get(layer, 0.0))
+
+            h_stance_rel: Optional[Any] = None
+            if np.any(user_elig_np > 0.0):
+                h_stance_rel = h_f32 - md["mu_chat_obj"]
+                if p.V_lit.shape[1] > 0:
+                    x_c = h_stance_rel - mx.matmul(
+                        mx.matmul(h_stance_rel, md["V_lit"]), mx.transpose(md["V_lit"])
+                    )
+                else:
+                    x_c = h_stance_rel
+                idx_m = np.arange(M, dtype=np.int64)
+                L_np = np.where(idx_m[:, None] >= idx_m[None, :], user_elig_np[None, :], 0.0).astype(np.float32)
+                L_m = mx.array(L_np, dtype=mx.float32)
+                chunk_S = mx.matmul(L_m, x_c)
+                if prev_sum is not None:
+                    chunk_S = chunk_S + prev_sum[:, None, :]
+                chunk_C_np = prev_cnt + np.cumsum(user_elig_np, dtype=np.float64)
+                if not self.stateless:
+                    last_s = chunk_S[:, -1, :]
+                    mx.eval(last_s)
+                    self._chat_sum_by_layer[layer] = last_s
+                    self._chat_count_by_layer[layer] = float(chunk_C_np[-1])
+            else:
+                if prev_sum is None or prev_cnt <= 0.0:
+                    if (not self.stateless) and (pos_start + M >= u1) and not self._chat_latched_ready.get(layer, False):
+                        self._commit_chat_latch(layer, 0.0)
+                    self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                    return h
+                chunk_S = mx.broadcast_to(prev_sum[:, None, :], (B, M, D))
+                chunk_C_np = np.full((M,), prev_cnt, dtype=np.float64)
+
+            if p.r_max == 0:
+                if (not self.stateless) and (pos_start + M >= u1) and not self._chat_latched_ready.get(layer, False):
+                    self._commit_chat_latch(layer, 0.0)
+                self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                return h
+
+            needs_latch_commit = (
+                (not self.stateless) and (pos_start + M >= u1) and not self._chat_latched_ready.get(layer, False)
+            )
+            if (not needs_latch_commit) and (not np.any(steer_mask_np > 0.0)):
+                self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                return h
+
+            scale_c_np = np.where(chunk_C_np > 0.0, 1.0 / np.maximum(chunk_C_np, 1.0), 0.0).astype(np.float32)
+            scale_c_m = mx.array(scale_c_np, dtype=mx.float32)[None, :, None]
+            q_gate = chunk_S * scale_c_m
+            q_router = q_gate
+
+            proj_g = mx.reshape(mx.matmul(q_gate, md["P_T_all"]), (B, M, p.K, p.r_max))
+            raw_e = mx.sqrt(mx.maximum(mx.sum(proj_g * proj_g, axis=-1), 0.0))
+            if self.bank.score_mode == "raw_energy":
+                if self.bank.chat_ref_tokens > 1.0:
+                    clt_np = np.minimum(
+                        1.0,
+                        np.sqrt(np.maximum(chunk_C_np, 0.0) / float(self.bank.chat_ref_tokens)),
+                    ).astype(np.float32)
+                    clt_m = mx.array(clt_np, dtype=mx.float32)[None, :, None]
+                    scores = raw_e * clt_m
+                else:
+                    scores = raw_e
+            else:
+                den = mx.sqrt(mx.maximum(mx.sum(q_gate * q_gate, axis=-1, keepdims=True), 0.0)) + 1e-6
+                scores = raw_e / den
+
+            gates_raw = mx.clip((scores - md["taus_chat"]) / md["spans_chat"], 0.0, 1.0)
+
+            if (not self.stateless) and (pos_start + M >= u1) and not self._chat_latched_ready.get(layer, False):
+                final_cnt = self._chat_count_by_layer.get(layer, 0.0)
+                if final_cnt >= 1.0:
+                    lg_arr = mx.max(gates_raw[:, -1, :])
+                    mx.eval(lg_arr)
+                    latched_g = float(lg_arr.item())
+                else:
+                    latched_g = 0.0
+                self._commit_chat_latch(layer, latched_g)
+
+            warmup_k = int(self.bank.ema_warmup_tokens)
+            if warmup_k > 0:
+                warmup_chat_np = ((chunk_C_np >= warmup_k) | ((positions >= u1) & (chunk_C_np >= 1.0))).astype(
+                    np.float32
+                )
+            else:
+                warmup_chat_np = (chunk_C_np >= 1.0).astype(np.float32)
+            gate_mask = mx.array(steer_mask_np * warmup_chat_np, dtype=mx.float32)[None, :, None]
+            gates = gates_raw * gate_mask
+
+            max_g_arr = mx.max(gates)
+            mx.eval(max_g_arr)
+            max_g = float(max_g_arr.item())
+            if max_g <= 0.0:
+                self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                return h
+            if h_stance_rel is None:
+                h_stance_rel = h_f32 - md["mu_chat_obj"]
+            mu_for_vneg_shift: Optional[Any] = md["mu_raw_obj"]
         else:
-            x_c = h_rel
+            # Branch 1: Raw Mode (WMT21 / isolation=None) or legacy_continuous_ema
+            active_m_np, warmup_m_np = self._build_masks_np(pos_start, M)
+            gate_mask = mx.array(active_m_np * warmup_m_np, dtype=mx.float32)[None, :, None]
 
-        if self.bank.gate_mode == "causal_ema":
-            prev_g = None if self.stateless else self._gate_ema_by_layer.get(layer)
-            W_g_np, w_prev_g_np = build_causal_ema_weight_matrix(M, self.bank.ema_rho, has_prev=(prev_g is not None))
-            W_g = mx.array(W_g_np, dtype=mx.float32)
-            q_gate = mx.matmul(W_g, x_c)
-            if prev_g is not None:
-                w_prev_g = mx.array(w_prev_g_np, dtype=mx.float32)[None, :, :]
-                q_gate = q_gate + w_prev_g * prev_g[:, None, :]
-            if not self.stateless:
-                self._gate_ema_by_layer[layer] = q_gate[:, -1, :]
-        else:
-            q_gate = x_c
+            h_stance_rel = h_f32 - md["mu_raw_obj"]
+            if p.V_lit.shape[1] > 0:
+                x_c = h_stance_rel - mx.matmul(
+                    mx.matmul(h_stance_rel, md["V_lit"]), mx.transpose(md["V_lit"])
+                )
+            else:
+                x_c = h_stance_rel
 
-        # CRITICAL INVARIANT: Advance slow router EMA BEFORE O(1) dormant short-circuit!
-        q_router = None
-        if self.bank.router_mode == "rel_energy_decoupled":
-            prev_r = None if self.stateless else self._router_ema_by_layer.get(layer)
-            W_r_np, w_prev_r_np = build_causal_ema_weight_matrix(M, self.bank.router_ema_rho, has_prev=(prev_r is not None))
-            W_r = mx.array(W_r_np, dtype=mx.float32)
-            q_router = mx.matmul(W_r, x_c)
-            if prev_r is not None:
-                w_prev_r = mx.array(w_prev_r_np, dtype=mx.float32)[None, :, :]
-                q_router = q_router + w_prev_r * prev_r[:, None, :]
-            if not self.stateless:
-                self._router_ema_by_layer[layer] = q_router[:, -1, :]
+            if self.bank.gate_mode == "causal_ema":
+                prev_g = None if self.stateless else self._gate_ema_by_layer.get(layer)
+                W_g_np, w_prev_g_np = build_causal_ema_weight_matrix(
+                    M, self.bank.ema_rho, has_prev=(prev_g is not None)
+                )
+                W_g = mx.array(W_g_np, dtype=mx.float32)
+                q_gate = mx.matmul(W_g, x_c)
+                if prev_g is not None:
+                    w_prev_g = mx.array(w_prev_g_np, dtype=mx.float32)[None, :, :]
+                    q_gate = q_gate + w_prev_g * prev_g[:, None, :]
+                if not self.stateless:
+                    self._gate_ema_by_layer[layer] = q_gate[:, -1, :]
+            else:
+                q_gate = x_c
 
-        if p.r_max == 0:
-            self._record_audit(layer, M, 0.0, 0, True)
-            return h
+            # CRITICAL INVARIANT: Advance slow router EMA BEFORE O(1) dormant short-circuit!
+            q_router = None
+            if self.bank.router_mode == "rel_energy_decoupled":
+                prev_r = None if self.stateless else self._router_ema_by_layer.get(layer)
+                W_r_np, w_prev_r_np = build_causal_ema_weight_matrix(
+                    M, self.bank.router_ema_rho, has_prev=(prev_r is not None)
+                )
+                W_r = mx.array(W_r_np, dtype=mx.float32)
+                q_router = mx.matmul(W_r, x_c)
+                if prev_r is not None:
+                    w_prev_r = mx.array(w_prev_r_np, dtype=mx.float32)[None, :, :]
+                    q_router = q_router + w_prev_r * prev_r[:, None, :]
+                if not self.stateless:
+                    self._router_ema_by_layer[layer] = q_router[:, -1, :]
 
-        proj_g = mx.reshape(mx.matmul(q_gate, md["P_T_all"]), (B, M, p.K, p.r_max))
-        raw_e = mx.sqrt(mx.maximum(mx.sum(proj_g * proj_g, axis=-1), 0.0))
-        if self.bank.score_mode == "raw_energy":
-            scores = raw_e
-        else:
-            den = mx.sqrt(mx.maximum(mx.sum(q_gate * q_gate, axis=-1, keepdims=True), 0.0)) + 1e-6
-            scores = raw_e / den
+            if p.r_max == 0:
+                self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                return h
 
-        gates = mx.clip((scores - md["taus"]) / md["spans"], 0.0, 1.0) * gate_mask
-        max_g_arr = mx.max(gates)
-        mx.eval(max_g_arr)
-        max_g = float(max_g_arr.item())
-        if max_g <= 0.0:
-            self._record_audit(layer, M, 0.0, 0, True)
-            return h
+            proj_g = mx.reshape(mx.matmul(q_gate, md["P_T_all"]), (B, M, p.K, p.r_max))
+            raw_e = mx.sqrt(mx.maximum(mx.sum(proj_g * proj_g, axis=-1), 0.0))
+            if self.bank.score_mode == "raw_energy":
+                scores = raw_e
+            else:
+                den = mx.sqrt(mx.maximum(mx.sum(q_gate * q_gate, axis=-1, keepdims=True), 0.0)) + 1e-6
+                scores = raw_e / den
+
+            gates = mx.clip((scores - md["taus"]) / md["spans"], 0.0, 1.0) * gate_mask
+            max_g_arr = mx.max(gates)
+            mx.eval(max_g_arr)
+            max_g = float(max_g_arr.item())
+            if max_g <= 0.0:
+                self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+                return h
+            mu_for_vneg_shift = None
 
         G_t = mx.max(gates, axis=-1, keepdims=True)
         k_eff = min(self.bank.top_k, p.K)
@@ -2159,7 +2991,8 @@ class Slot2CognitionHook:
             g_sum = mx.sum(g_sel, axis=-1, keepdims=True)
             weights = mx.where(g_sum > 1e-12, G_t * (g_sel / mx.maximum(g_sum, 1e-12)), 0.0)
 
-        proj_u = mx.matmul(h_rel, mx.transpose(md["U"]))
+        assert h_stance_rel is not None
+        proj_u = mx.matmul(h_stance_rel, mx.transpose(md["U"]))
         if self.bank.deficit_regulated:
             deficit = mx.minimum(mx.maximum(md["target_shifts"] - proj_u, 0.0), md["target_shifts"])
         else:
@@ -2167,23 +3000,26 @@ class Slot2CognitionHook:
         delta = mx.matmul(p.alpha * weights * deficit, md["U"])
 
         if self.bank.beta_neg > 0.0:
-            neg_excess = mx.maximum(mx.matmul(h_f32, mx.transpose(md["V_neg"])) - md["neg_deadzones"], 0.0)
+            h_vneg = (h_stance_rel + mu_for_vneg_shift) if mu_for_vneg_shift is not None else h_f32
+            neg_excess = mx.maximum(mx.matmul(h_vneg, mx.transpose(md["V_neg"])) - md["neg_deadzones"], 0.0)
             delta = delta - mx.matmul(self.bank.beta_neg * weights * neg_excess, md["V_neg"])
 
         delta = delta * gate_mask
 
         h_norm = mx.sqrt(mx.maximum(mx.sum(h_f32 * h_f32, axis=-1, keepdims=True), 0.0)) + 1e-6
-        d_norm = mx.sqrt(mx.maximum(mx.sum(delta * delta, axis=-1, keepdims=True), 0.0)) + 1e-12
+        d_norm_raw = mx.sqrt(mx.maximum(mx.sum(delta * delta, axis=-1, keepdims=True), 0.0))
         max_d = self.bank.max_delta_ratio * h_norm
-        scale = mx.minimum(1.0, max_d / d_norm)
+        scale = mx.minimum(1.0, max_d / (d_norm_raw + 1e-12))
         delta = delta * scale
 
         ratio_arr = mx.max(mx.sqrt(mx.maximum(mx.sum(delta * delta, axis=-1), 0.0)) / h_norm[..., 0])
         fired_arr = mx.sum((G_t > 0.0).astype(mx.int32))
         mx.eval(ratio_arr, fired_arr)
-        self._record_audit(layer, M, max_g, int(fired_arr.item()), False, float(ratio_arr.item()))
+        self._record_audit(
+            layer, M, max_g, int(fired_arr.item()), False, float(ratio_arr.item()), is_decode=is_decode_call
+        )
 
-        out = (h_f32 + delta).astype(orig_dtype)
+        out = mx.where(d_norm_raw > 0.0, (h_f32 + delta).astype(orig_dtype), h_orig_3d)
         return out[0] if squeeze_b else out
 
     def apply_layer(self, layer: int, h: Any) -> Any:
@@ -2197,7 +3033,6 @@ class Slot2CognitionHook:
             return self._apply_mlx(l_int, h)
         if isinstance(h, np.ndarray):
             return self._apply_numpy(l_int, h)
-        # Support custom MLX-compatible shim arrays in headless sandbox tests
         if hasattr(h, "_mx_shim"):
             return self._apply_mlx(l_int, h, mx_mod=h._mx_shim)
         return self._apply_numpy(l_int, np.asarray(h))
@@ -2218,19 +3053,37 @@ class Slot2CognitionHook:
         per_layer = {str(l): copy.deepcopy(d) for l, d in sorted(self._audit_by_layer.items())}
         total_calls = sum(int(d["calls"]) for d in self._audit_by_layer.values())
         total_sc = sum(int(d["short_circuits"]) for d in self._audit_by_layer.values())
+        total_dec_calls = sum(int(d.get("decode_calls", 0)) for d in self._audit_by_layer.values())
+        total_dec_sc = sum(int(d.get("decode_short_circuits", 0)) for d in self._audit_by_layer.values())
         total_seen = sum(int(d["tokens_seen"]) for d in self._audit_by_layer.values())
         total_fired = sum(int(d["tokens_fired"]) for d in self._audit_by_layer.values())
         max_gate = max((float(d["max_gate"]) for d in self._audit_by_layer.values()), default=0.0)
         max_dr = max((float(d["max_delta_ratio"]) for d in self._audit_by_layer.values()), default=0.0)
+        chat_latched = any(bool(d.get("chat_gate_latched", False)) for d in self._audit_by_layer.values())
+        dec_latched_trig = any(
+            bool(d.get("decode_latched_triggered", False)) for d in self._audit_by_layer.values()
+        )
+        latched_max_g = max(
+            (float(d.get("latched_max_gate", 0.0)) for d in self._audit_by_layer.values()),
+            default=0.0,
+        )
         return {
             "persona_id": self.bank.persona_id,
             "layers": list(self.bank.layers),
             "score_mode": self.bank.score_mode,
             "gate_mode": self.bank.gate_mode,
+            "chat_gate_mode": self.bank.chat_gate_mode,
+            "is_chat_turn": bool(self._is_chat_turn),
             "router_mode": self.bank.router_mode,
             "total_calls": total_calls,
             "total_short_circuits": total_sc,
             "short_circuit_rate": (total_sc / total_calls) if total_calls > 0 else 0.0,
+            "decode_calls": total_dec_calls,
+            "decode_short_circuits": total_dec_sc,
+            "decode_short_circuit_rate": (total_dec_sc / total_dec_calls) if total_dec_calls > 0 else 0.0,
+            "chat_gate_latched": chat_latched,
+            "decode_latched_triggered": dec_latched_trig,
+            "latched_max_gate": latched_max_g,
             "tokens_seen": total_seen,
             "tokens_fired": total_fired,
             "max_gate": max_gate,
@@ -2244,6 +3097,7 @@ __all__ = [
     "DEFAULT_CLUSTER_LAYER",
     "DEFAULT_MODE_A_LAYERS",
     "DEFAULT_MODE_B_LAYERS",
+    "LEGAL_CHAT_GATE_MODES",
     "LEGAL_GATE_MODES",
     "LEGAL_PARTITION_MODES",
     "LEGAL_ROUTER_MODES",

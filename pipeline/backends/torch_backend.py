@@ -42,8 +42,11 @@ from pipeline.runtime.bundle_io import (
 )
 from pipeline.runtime.chat_window import get_special_token_ids, resolve_chat_role_token_ids
 from pipeline.runtime.cohab_decoupling import (
+    LEGAL_DYNAMIC_ORTHO_MODES,
     _compute_per_position_cap_np,
+    project_out_active_delta_1d,
     scale_value_tree_bank_doses,
+    summarize_dynamic_ortho_audit,
     summarize_joint_delta_audit,
 )
 from pipeline.runtime.concept_atlas_v2 import (
@@ -79,6 +82,7 @@ from pipeline.runtime.slices import (
     SynapticBridgeItem,
     validate_clamp_mode,
 )
+from pipeline.runtime.book_activator import BookActivatorSlot2Bank, BookActivatorSlot2Hook
 from pipeline.runtime.slot2_cognition import Slot2CognitionHook
 from pipeline.runtime.slot3_attitude import ValueForestHook
 
@@ -243,8 +247,8 @@ class _TorchHookState:
         default_factory=lambda: default_concept_atlas_telemetry(False)
     )
 
-    # Cartridge v2.6 Slot 2 Multi-Topic Cognition + Slot 3 ValueForest + Cohabitation (#043/#044/#046/#049/#050 v2)
-    slot2_hook: Optional[Slot2CognitionHook] = None
+    # Cartridge v2.6 / v2.7 Slot 2 + Slot 3 ValueForest + Cohabitation
+    slot2_hook: Optional[Union[Slot2CognitionHook, BookActivatorSlot2Hook]] = None
     slot3_hook: Optional[ValueForestHook] = None
     cohab_shared_layers: Set[int] = field(default_factory=set)
     cohab_joint_max_delta_ratio: Optional[float] = None
@@ -252,7 +256,9 @@ class _TorchHookState:
     cohab_early_window_steps: int = 16
     cohab_early_decay_steps: int = 8
     cohab_parallel_clean_readout: bool = False
+    cohab_dynamic_ortho_mode: Optional[str] = None
     cohab_joint_audit_by_layer: Dict[int, Dict[str, Any]] = field(default_factory=dict)
+    cohab_dynamic_ortho_audit_by_layer: Dict[int, Dict[str, Any]] = field(default_factory=dict)
     turn_probe_isolation: Optional[TurnProbeIsolationSpec] = None
     current_chunk_token_ids: Optional[List[int]] = None
 
@@ -306,13 +312,18 @@ def _snapshot_cohab_telemetry(state: Optional[_TorchHookState]) -> Dict[str, Any
         return {
             "enabled": False,
             "shared_layers": [],
+            "parallel_clean_readout": False,
+            "dynamic_ortho_mode": None,
             "slot2": {"enabled": False},
             "slot3": {"enabled": False},
             "joint_delta": summarize_joint_delta_audit({}),
+            "dynamic_ortho": summarize_dynamic_ortho_audit({}),
         }
     return {
         "enabled": bool(state.slot2_hook is not None or state.slot3_hook is not None),
         "shared_layers": sorted(state.cohab_shared_layers),
+        "parallel_clean_readout": bool(state.cohab_parallel_clean_readout),
+        "dynamic_ortho_mode": state.cohab_dynamic_ortho_mode,
         "joint_max_delta_ratio": state.cohab_joint_max_delta_ratio,
         "early_joint_max_delta_ratio": state.cohab_early_joint_max_delta_ratio,
         "turn_probe_isolation": (
@@ -323,6 +334,7 @@ def _snapshot_cohab_telemetry(state: Optional[_TorchHookState]) -> Dict[str, Any
         "slot2": _snapshot_slot2_telemetry(state),
         "slot3": _snapshot_slot3_telemetry(state),
         "joint_delta": summarize_joint_delta_audit(state.cohab_joint_audit_by_layer),
+        "dynamic_ortho": summarize_dynamic_ortho_audit(state.cohab_dynamic_ortho_audit_by_layer),
     }
 
 
@@ -360,22 +372,21 @@ def _resolve_joint_cap_for_tensor(
     return caps_t.view(view_shape)
 
 
-def _apply_joint_ceiling_and_audit(
+def _apply_joint_ceiling_on_delta_and_audit(
     state: _TorchHookState,
     layer_idx: int,
     h_in: Any,
-    h_out: Any,
+    delta_total: Any,
     slots_applied: Sequence[str],
 ) -> Any:
     """
     Apply shared-layer per-position joint L2 norm ceiling (`0.18` non-Token-0, `0.28` Token-0/lead
-    window) in float32 while preserving `h_in`'s device/dtype and exact zero on untouched tokens.
+    window) directly on float32 `delta_total`, preserving `h_in` bit-for-bit on untouched tokens.
     """
     import torch
 
     orig_dtype = h_in.dtype
     h0_f32 = h_in.to(dtype=torch.float32)
-    delta_total = h_out.to(dtype=torch.float32) - h0_f32
 
     h_norm = (
         torch.sqrt(torch.clamp(torch.sum(h0_f32 * h0_f32, dim=-1, keepdim=True), min=0.0)) + 1e-6
@@ -394,13 +405,13 @@ def _apply_joint_ceiling_and_audit(
         torch.ones_like(d_norm),
     )
     capped_any = bool((scale < 0.999999).any().item()) if scale.numel() > 0 else False
-    delta_total = delta_total * scale
+    delta_capped = delta_total * scale
 
     final_dn = torch.sqrt(
-        torch.clamp(torch.sum(delta_total * delta_total, dim=-1, keepdim=True), min=0.0)
+        torch.clamp(torch.sum(delta_capped * delta_capped, dim=-1, keepdim=True), min=0.0)
     )
     eff_ratio = float((final_dn / h_norm).max().item()) if final_dn.numel() > 0 else 0.0
-    h_final = (h0_f32 + delta_total).to(dtype=orig_dtype)
+    h_final = torch.where(final_dn > 0.0, (h0_f32 + delta_capped).to(dtype=orig_dtype), h_in)
 
     rec = state.cohab_joint_audit_by_layer.setdefault(
         layer_idx,
@@ -418,6 +429,21 @@ def _apply_joint_ceiling_and_audit(
     rec["max_raw_ratio"] = max(float(rec["max_raw_ratio"]), raw_ratio)
     rec["max_effective_ratio"] = max(float(rec["max_effective_ratio"]), eff_ratio)
     return h_final
+
+
+def _apply_joint_ceiling_and_audit(
+    state: _TorchHookState,
+    layer_idx: int,
+    h_in: Any,
+    h_out: Any,
+    slots_applied: Sequence[str],
+) -> Any:
+    import torch
+
+    delta_total = h_out.to(dtype=torch.float32) - h_in.to(dtype=torch.float32)
+    return _apply_joint_ceiling_on_delta_and_audit(
+        state, layer_idx, h_in, delta_total, slots_applied
+    )
 
 
 def _inspect_torch_model_4bit(model: Any) -> Optional[str]:
@@ -522,6 +548,7 @@ class TorchBackend(CartridgeBackend):
         st.turn_probe_isolation = iso_obj
         st.current_chunk_token_ids = None
         st.cohab_joint_audit_by_layer.clear()
+        st.cohab_dynamic_ortho_audit_by_layer.clear()
         st.ephemeral_seen_tokens = 0
         st.gearbox_seen_tokens = 0
         st.gearbox_injected = False
@@ -1454,19 +1481,26 @@ class TorchBackend(CartridgeBackend):
         merged_special: Set[int] = set(config.special_token_ids)
         merged_special.update(get_special_token_ids(tokenizer, extra_special_ids=special_token_ids))
 
-        # Instantiate Slot 2 Multi-Topic Cognition Hook & Slot 3 ValueForest Hook
-        slot2_hook: Optional[Slot2CognitionHook] = None
+        # Instantiate Slot 2 Cognition Hook (BookActivator v2.7 OR Multi-Topic v2.6) & Slot 3 ValueForest
+        slot2_hook: Optional[Union[Slot2CognitionHook, BookActivatorSlot2Hook]] = None
         if config.slot2_cognition_bank is not None and config.slot2_cognition_enabled and s2_coeff > 0.0:
             for l_s2 in config.slot2_cognition_bank.layers:
                 if not (0 <= l_s2 < num_layers):
                     raise ValueError(
                         f"Slot 2 cognition layer L{l_s2} out of bounds for model with {num_layers} layers."
                     )
-            slot2_hook = Slot2CognitionHook(
-                config.slot2_cognition_bank,
-                special_token_ids=merged_special,
-                alpha_scale=float(s2_coeff),
-            )
+            if isinstance(config.slot2_cognition_bank, BookActivatorSlot2Bank):
+                slot2_hook = BookActivatorSlot2Hook(
+                    config.slot2_cognition_bank,
+                    special_token_ids=merged_special,
+                    alpha_scale=float(s2_coeff),
+                )
+            else:
+                slot2_hook = Slot2CognitionHook(
+                    config.slot2_cognition_bank,
+                    special_token_ids=merged_special,
+                    alpha_scale=float(s2_coeff),
+                )
 
         slot3_hook: Optional[ValueForestHook] = None
         if config.slot3_attitude_bank is not None and config.slot3_attitude_enabled and s3_coeff > 0.0:
@@ -1508,13 +1542,47 @@ class TorchBackend(CartridgeBackend):
         cohab_early_cap: Optional[float] = None
         cohab_early_win = 16
         cohab_early_dec = 8
+        cohab_parallel_clean = False
+        cohab_dyn_ortho: Optional[str] = None
         if cohab_shared_layers:
             cohab_joint_cap = float(cohab_cfg.get("joint_max_delta_ratio", 0.18))
             if slot3_hook is not None and slot3_hook.lead_anti_spec is not None:
                 cohab_early_cap = float(cohab_cfg.get("early_joint_max_delta_ratio", 0.28))
                 cohab_early_win = int(slot3_hook.lead_anti_spec.lead_window_tokens)
                 cohab_early_dec = int(slot3_hook.lead_anti_spec.lead_decay_tokens)
-        cohab_parallel_clean = bool(cohab_cfg.get("parallel_clean_readout", False))
+            cohab_parallel_clean = bool(cohab_cfg.get("parallel_clean_readout", True))
+            raw_dyn_cfg = cohab_cfg.get("dynamic_ortho_mode")
+            if raw_dyn_cfg is not None:
+                norm_dyn = str(raw_dyn_cfg).strip().lower()
+                if norm_dyn not in LEGAL_DYNAMIC_ORTHO_MODES:
+                    raise ValueError(
+                        f"Unsupported cohab_contract.dynamic_ortho_mode='{raw_dyn_cfg}'. "
+                        f"Expected one of {LEGAL_DYNAMIC_ORTHO_MODES}."
+                    )
+                cohab_dyn_ortho = None if norm_dyn == "none" else norm_dyn
+            else:
+                o_diag = (
+                    cohab_cfg.get("ortho_diag")
+                    if isinstance(cohab_cfg.get("ortho_diag"), Mapping)
+                    else {}
+                )
+                is_static_union = (
+                    str(cohab_cfg.get("ortho_strategy", "")).strip().lower() == "static_union"
+                    or (
+                        slot2_hook is not None
+                        and bool(
+                            slot2_hook.bank.metadata.get("cohab_orthogonalized_against_slot3", False)
+                        )
+                        and str(o_diag.get("strategy", "")).strip().lower() != "dynamic_active_delta"
+                        and (
+                            o_diag.get("slot3_basis_rank") is not None
+                            or o_diag.get("per_layer") is not None
+                        )
+                    )
+                )
+                cohab_dyn_ortho = None if is_static_union else "active_delta"
+        else:
+            cohab_parallel_clean = bool(cohab_cfg.get("parallel_clean_readout", False))
 
         active_concept_np = None
         if config.concept_mode == "lexical_match_only" and config.keyword_patches:
@@ -2000,6 +2068,7 @@ class TorchBackend(CartridgeBackend):
             cohab_early_window_steps=cohab_early_win,
             cohab_early_decay_steps=cohab_early_dec,
             cohab_parallel_clean_readout=cohab_parallel_clean,
+            cohab_dynamic_ortho_mode=cohab_dyn_ortho,
             turn_probe_isolation=eff_iso,
         )
 
@@ -2271,14 +2340,26 @@ class TorchBackend(CartridgeBackend):
 
                     modified = False
                     slots_applied: List[str] = []
+                    delta_s2_f32: Optional[Any] = None
+                    delta_style_f32: Optional[Any] = None
+                    delta_s3_f32: Optional[Any] = None
+                    h_after_s2 = h_in
+                    do_slot2_here = bool(do_slot2 and state.slot2_hook is not None)
+                    do_slot3_steer_here = bool(do_slot3_steer and state.slot3_hook is not None)
 
-                    # 1. SLOT 2: Zero-Synthetic Multi-Topic Cognition Hook
-                    if do_slot2 and state.slot2_hook is not None:
-                        h = state.slot2_hook.apply_layer(layer_idx, h)
+                    # 1. SLOT 2: Zero-Synthetic Multi-Topic Cognition Hook (evaluates on clean h_in)
+                    if do_slot2_here and state.slot2_hook is not None:
+                        h_s2_out = state.slot2_hook.apply_layer(layer_idx, h_in)
+                        h_after_s2 = h_s2_out
+                        if h_s2_out is not h_in:
+                            delta_s2_f32 = h_s2_out.to(dtype=torch.float32) - h_in.to(dtype=torch.float32)
                         modified = True
                         slots_applied.append("slot2")
 
                     # 2. STYLE / v2.1 Slices / Bridges / Lexical Concept (`style_before_attitude`)
+                    h_style_in = h_in if state.cohab_parallel_clean_readout else h_after_s2
+                    h = h_style_in
+                    style_modified = False
                     mask = state.current_clamp_mask
                     if mask is None or int(mask.shape[-2]) != seq_len_h:
                         mask_eff: Any = 1.0
@@ -2664,8 +2745,7 @@ class TorchBackend(CartridgeBackend):
                                     torch.ones_like(norm_dx),
                                 )
                                 h = h + (delta_x_raw * scale).to(orig_dtype)
-                            modified = True
-                            slots_applied.append("style")
+                            style_modified = True
                     elif not state.is_v2_1 and do_style and state.style_coeff > 0.0:
                         if state.style_type == "sae_soft_clamp" and "W_enc_slice" in dev_tensors:
                             x_f32 = h.to(torch.float32)
@@ -2685,8 +2765,7 @@ class TorchBackend(CartridgeBackend):
                                 (state.max_delta_ratio * norm_x) / (norm_dx + 1e-6), max=1.0
                             )
                             h = h + (delta_x * scale).to(orig_dtype)
-                            modified = True
-                            slots_applied.append("style")
+                            style_modified = True
 
                     if (
                         do_concept
@@ -2696,32 +2775,126 @@ class TorchBackend(CartridgeBackend):
                     ):
                         delta_c = (state.concept_coeff * dev_tensors["concept_vec"]) * mask_eff
                         h = h + delta_c.to(orig_dtype)
+                        style_modified = True
+
+                    h_after_style = h
+                    if style_modified:
+                        delta_style_f32 = h_after_style.to(dtype=torch.float32) - h_style_in.to(
+                            dtype=torch.float32
+                        )
                         modified = True
                         slots_applied.append("style")
 
                     # 3. SLOT 3: ValueForest + Token-0 LeadAntiCapitulationSpec
+                    h_s3_out = h_after_style
                     if state.slot3_hook is not None:
                         if do_slot3_probe:
-                            h_probe_src = h_in if state.cohab_parallel_clean_readout else h
+                            h_probe_src = h_in if state.cohab_parallel_clean_readout else h_after_style
                             state.slot3_hook.apply_upstream_layer(
                                 layer_idx, h_probe_src, token_ids=state.current_chunk_token_ids
                             )
-                        if do_slot3_steer:
-                            h = state.slot3_hook.apply_downstream_layer(
-                                layer_idx, h, token_ids=state.current_chunk_token_ids
+                        if do_slot3_steer_here:
+                            h_s3_in = h_after_style
+                            h_s3_out = state.slot3_hook.apply_downstream_layer(
+                                layer_idx, h_s3_in, token_ids=state.current_chunk_token_ids
                             )
+                            if h_s3_out is not h_s3_in:
+                                delta_s3_f32 = h_s3_out.to(dtype=torch.float32) - h_s3_in.to(
+                                    dtype=torch.float32
+                                )
                             modified = True
                             slots_applied.append("slot3")
 
-                    # 4. Shared-Layer Per-Position Joint Norm Ceiling (#044 + #050 v2)
+                    # 4. Runtime 1D `active_delta` Dynamic Orthogonalization (#048/#055) + Shared-Layer Joint Ceiling
                     if (
-                        modified
-                        and do_cohab_shared
-                        and state.cohab_joint_max_delta_ratio is not None
+                        do_slot2_here
+                        and do_slot3_steer_here
+                        and state.cohab_dynamic_ortho_mode in ("active_delta", "slot2_orth_to_slot3")
                     ):
-                        h = _apply_joint_ceiling_and_audit(
-                            state, layer_idx, h_in, h, slots_applied
-                        )
+                        if delta_s2_f32 is not None and delta_s3_f32 is not None:
+                            delta_s2_f32 = project_out_active_delta_1d(
+                                delta_s2_f32,
+                                delta_s3_f32,
+                                layer=layer_idx,
+                                audit_by_layer=state.cohab_dynamic_ortho_audit_by_layer,
+                            )
+                        elif delta_s2_f32 is not None:
+                            delta_s2_f32 = project_out_active_delta_1d(
+                                delta_s2_f32,
+                                torch.zeros_like(delta_s2_f32),
+                                layer=layer_idx,
+                                audit_by_layer=state.cohab_dynamic_ortho_audit_by_layer,
+                            )
+                        elif delta_s3_f32 is not None:
+                            _ = project_out_active_delta_1d(
+                                torch.zeros_like(delta_s3_f32),
+                                delta_s3_f32,
+                                layer=layer_idx,
+                                audit_by_layer=state.cohab_dynamic_ortho_audit_by_layer,
+                            )
+                        else:
+                            z_f32 = torch.zeros_like(h_in, dtype=torch.float32)
+                            _ = project_out_active_delta_1d(
+                                z_f32,
+                                z_f32,
+                                layer=layer_idx,
+                                audit_by_layer=state.cohab_dynamic_ortho_audit_by_layer,
+                            )
+
+                    is_cohab_shared_cap = bool(
+                        do_cohab_shared and state.cohab_joint_max_delta_ratio is not None
+                    )
+                    active_deltas = [
+                        d
+                        for d in (delta_s2_f32, delta_style_f32, delta_s3_f32)
+                        if d is not None
+                    ]
+
+                    if not active_deltas:
+                        if modified and is_cohab_shared_cap:
+                            rec = state.cohab_joint_audit_by_layer.setdefault(
+                                layer_idx,
+                                {
+                                    "calls": 0,
+                                    "cap_hits": 0,
+                                    "max_raw_ratio": 0.0,
+                                    "max_effective_ratio": 0.0,
+                                    "slots": list(slots_applied),
+                                },
+                            )
+                            rec["calls"] += 1
+                        return output
+
+                    if (
+                        not is_cohab_shared_cap
+                        and len(active_deltas) == 1
+                        and not (do_slot2_here and do_slot3_steer_here)
+                    ):
+                        if delta_s2_f32 is not None:
+                            h = h_after_s2
+                        elif delta_style_f32 is not None:
+                            h = h_after_style
+                        else:
+                            h = h_s3_out
+                    else:
+                        delta_total = active_deltas[0]
+                        for d_extra in active_deltas[1:]:
+                            delta_total = delta_total + d_extra
+                        if is_cohab_shared_cap:
+                            h = _apply_joint_ceiling_on_delta_and_audit(
+                                state, layer_idx, h_in, delta_total, slots_applied
+                            )
+                        else:
+                            h0_f32 = h_in.to(dtype=torch.float32)
+                            d_norm = torch.sqrt(
+                                torch.clamp(
+                                    torch.sum(delta_total * delta_total, dim=-1, keepdim=True),
+                                    min=0.0,
+                                )
+                            )
+                            h = torch.where(
+                                d_norm > 0.0, (h0_f32 + delta_total).to(dtype=orig_dtype), h_in
+                            )
 
                     if not modified:
                         return output

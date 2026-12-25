@@ -42,8 +42,11 @@ from pipeline.runtime.bundle_io import (
 )
 from pipeline.runtime.chat_window import get_special_token_ids, resolve_chat_role_token_ids
 from pipeline.runtime.cohab_decoupling import (
+    LEGAL_DYNAMIC_ORTHO_MODES,
     _compute_per_position_cap_np,
+    project_out_active_delta_1d,
     scale_value_tree_bank_doses,
+    summarize_dynamic_ortho_audit,
     summarize_joint_delta_audit,
 )
 from pipeline.runtime.concept_atlas_v2 import (
@@ -79,6 +82,7 @@ from pipeline.runtime.slices import (
     SynapticBridgeItem,
     validate_clamp_mode,
 )
+from pipeline.runtime.book_activator import BookActivatorSlot2Bank, BookActivatorSlot2Hook
 from pipeline.runtime.slot2_cognition import Slot2CognitionHook
 from pipeline.runtime.slot3_attitude import ValueForestHook
 
@@ -252,8 +256,8 @@ class _MLXHookState:
         default_factory=lambda: default_concept_atlas_telemetry(False)
     )
 
-    # Cartridge v2.6 Slot 2 Multi-Topic Cognition + Slot 3 ValueForest + Cohabitation (#043/#044/#046/#049/#050 v2)
-    slot2_hook: Optional[Slot2CognitionHook] = None
+    # Cartridge v2.6 / v2.7 Slot 2 + Slot 3 ValueForest + Cohabitation
+    slot2_hook: Optional[Union[Slot2CognitionHook, BookActivatorSlot2Hook]] = None
     slot3_hook: Optional[ValueForestHook] = None
     cohab_shared_layers: Set[int] = field(default_factory=set)
     cohab_joint_max_delta_ratio: Optional[float] = None
@@ -261,7 +265,9 @@ class _MLXHookState:
     cohab_early_window_steps: int = 16
     cohab_early_decay_steps: int = 8
     cohab_parallel_clean_readout: bool = False
+    cohab_dynamic_ortho_mode: Optional[str] = None
     cohab_joint_audit_by_layer: Dict[int, Dict[str, Any]] = field(default_factory=dict)
+    cohab_dynamic_ortho_audit_by_layer: Dict[int, Dict[str, Any]] = field(default_factory=dict)
     turn_probe_isolation: Optional[TurnProbeIsolationSpec] = None
     current_chunk_token_ids: Optional[List[int]] = None
 
@@ -315,13 +321,18 @@ def _snapshot_cohab_telemetry(state: Optional[_MLXHookState]) -> Dict[str, Any]:
         return {
             "enabled": False,
             "shared_layers": [],
+            "parallel_clean_readout": False,
+            "dynamic_ortho_mode": None,
             "slot2": {"enabled": False},
             "slot3": {"enabled": False},
             "joint_delta": summarize_joint_delta_audit({}),
+            "dynamic_ortho": summarize_dynamic_ortho_audit({}),
         }
     return {
         "enabled": bool(state.slot2_hook is not None or state.slot3_hook is not None),
         "shared_layers": sorted(state.cohab_shared_layers),
+        "parallel_clean_readout": bool(state.cohab_parallel_clean_readout),
+        "dynamic_ortho_mode": state.cohab_dynamic_ortho_mode,
         "joint_max_delta_ratio": state.cohab_joint_max_delta_ratio,
         "early_joint_max_delta_ratio": state.cohab_early_joint_max_delta_ratio,
         "turn_probe_isolation": (
@@ -332,6 +343,7 @@ def _snapshot_cohab_telemetry(state: Optional[_MLXHookState]) -> Dict[str, Any]:
         "slot2": _snapshot_slot2_telemetry(state),
         "slot3": _snapshot_slot3_telemetry(state),
         "joint_delta": summarize_joint_delta_audit(state.cohab_joint_audit_by_layer),
+        "dynamic_ortho": summarize_dynamic_ortho_audit(state.cohab_dynamic_ortho_audit_by_layer),
     }
 
 
@@ -437,6 +449,7 @@ class MLXBackend(CartridgeBackend):
         st.turn_probe_isolation = iso_obj
         st.current_chunk_token_ids = None
         st.cohab_joint_audit_by_layer.clear()
+        st.cohab_dynamic_ortho_audit_by_layer.clear()
         st.ephemeral_seen_tokens = 0
         st.gearbox_seen_tokens = 0
         st.gearbox_injected = False
@@ -1098,19 +1111,26 @@ class MLXBackend(CartridgeBackend):
             mx.array(sorted(merged_special), dtype=mx.int32) if merged_special else None
         )
 
-        # Instantiate Slot 2 Multi-Topic Cognition Hook & Slot 3 ValueForest Hook
-        slot2_hook: Optional[Slot2CognitionHook] = None
+        # Instantiate Slot 2 Cognition Hook (BookActivator v2.7 OR Multi-Topic v2.6) & Slot 3 ValueForest
+        slot2_hook: Optional[Union[Slot2CognitionHook, BookActivatorSlot2Hook]] = None
         if config.slot2_cognition_bank is not None and config.slot2_cognition_enabled and s2_coeff > 0.0:
             for l_s2 in config.slot2_cognition_bank.layers:
                 if not (0 <= l_s2 < num_layers):
                     raise ValueError(
                         f"Slot 2 cognition layer L{l_s2} out of bounds for model with {num_layers} layers."
                     )
-            slot2_hook = Slot2CognitionHook(
-                config.slot2_cognition_bank,
-                special_token_ids=merged_special,
-                alpha_scale=float(s2_coeff),
-            )
+            if isinstance(config.slot2_cognition_bank, BookActivatorSlot2Bank):
+                slot2_hook = BookActivatorSlot2Hook(
+                    config.slot2_cognition_bank,
+                    special_token_ids=merged_special,
+                    alpha_scale=float(s2_coeff),
+                )
+            else:
+                slot2_hook = Slot2CognitionHook(
+                    config.slot2_cognition_bank,
+                    special_token_ids=merged_special,
+                    alpha_scale=float(s2_coeff),
+                )
 
         slot3_hook: Optional[ValueForestHook] = None
         if config.slot3_attitude_bank is not None and config.slot3_attitude_enabled and s3_coeff > 0.0:
@@ -1152,13 +1172,47 @@ class MLXBackend(CartridgeBackend):
         cohab_early_cap: Optional[float] = None
         cohab_early_win = 16
         cohab_early_dec = 8
+        cohab_parallel_clean = False
+        cohab_dyn_ortho: Optional[str] = None
         if cohab_shared_layers:
             cohab_joint_cap = float(cohab_cfg.get("joint_max_delta_ratio", 0.18))
             if slot3_hook is not None and slot3_hook.lead_anti_spec is not None:
                 cohab_early_cap = float(cohab_cfg.get("early_joint_max_delta_ratio", 0.28))
                 cohab_early_win = int(slot3_hook.lead_anti_spec.lead_window_tokens)
                 cohab_early_dec = int(slot3_hook.lead_anti_spec.lead_decay_tokens)
-        cohab_parallel_clean = bool(cohab_cfg.get("parallel_clean_readout", False))
+            cohab_parallel_clean = bool(cohab_cfg.get("parallel_clean_readout", True))
+            raw_dyn_cfg = cohab_cfg.get("dynamic_ortho_mode")
+            if raw_dyn_cfg is not None:
+                norm_dyn = str(raw_dyn_cfg).strip().lower()
+                if norm_dyn not in LEGAL_DYNAMIC_ORTHO_MODES:
+                    raise ValueError(
+                        f"Unsupported cohab_contract.dynamic_ortho_mode='{raw_dyn_cfg}'. "
+                        f"Expected one of {LEGAL_DYNAMIC_ORTHO_MODES}."
+                    )
+                cohab_dyn_ortho = None if norm_dyn == "none" else norm_dyn
+            else:
+                o_diag = (
+                    cohab_cfg.get("ortho_diag")
+                    if isinstance(cohab_cfg.get("ortho_diag"), Mapping)
+                    else {}
+                )
+                is_static_union = (
+                    str(cohab_cfg.get("ortho_strategy", "")).strip().lower() == "static_union"
+                    or (
+                        slot2_hook is not None
+                        and bool(
+                            slot2_hook.bank.metadata.get("cohab_orthogonalized_against_slot3", False)
+                        )
+                        and str(o_diag.get("strategy", "")).strip().lower() != "dynamic_active_delta"
+                        and (
+                            o_diag.get("slot3_basis_rank") is not None
+                            or o_diag.get("per_layer") is not None
+                        )
+                    )
+                )
+                cohab_dyn_ortho = None if is_static_union else "active_delta"
+        else:
+            cohab_parallel_clean = bool(cohab_cfg.get("parallel_clean_readout", False))
 
         # Resolve active concept vector
         active_concept_mx = None
@@ -1195,6 +1249,7 @@ class MLXBackend(CartridgeBackend):
             cohab_early_window_steps=cohab_early_win,
             cohab_early_decay_steps=cohab_early_dec,
             cohab_parallel_clean_readout=cohab_parallel_clean,
+            cohab_dynamic_ortho_mode=cohab_dyn_ortho,
         )
 
         if not is_v2_1 and config.style_type == "sae_soft_clamp" and config.W_enc_slice is not None:
@@ -1961,14 +2016,26 @@ class MLXBackend(CartridgeBackend):
 
                     modified = False
                     slots_applied: List[str] = []
+                    delta_s2_f32: Optional[Any] = None
+                    delta_style_f32: Optional[Any] = None
+                    delta_s3_f32: Optional[Any] = None
+                    h_after_s2 = h_in
+                    do_slot2_here = bool(getattr(layer_self, "_slot2_active", False) and st.slot2_hook is not None)
+                    do_slot3_steer_here = bool(getattr(layer_self, "_slot3_steer", False) and st.slot3_hook is not None)
 
-                    # 1. SLOT 2: Zero-Synthetic Multi-Topic Cognition Hook
-                    if getattr(layer_self, "_slot2_active", False) and st.slot2_hook is not None:
-                        h = st.slot2_hook.apply_layer(l_idx, h)
+                    # 1. SLOT 2: Zero-Synthetic Multi-Topic Cognition Hook (evaluates on clean h_in)
+                    if do_slot2_here and st.slot2_hook is not None:
+                        h_s2_out = st.slot2_hook.apply_layer(l_idx, h_in)
+                        h_after_s2 = h_s2_out
+                        if h_s2_out is not h_in:
+                            delta_s2_f32 = h_s2_out.astype(mx.float32) - h_in.astype(mx.float32)
                         modified = True
                         slots_applied.append("slot2")
 
                     # 2. STYLE / v2.1 Slices / Bridges / Lexical Concept (`style_before_attitude`)
+                    h_style_in = h_in if st.cohab_parallel_clean_readout else h_after_s2
+                    h = h_style_in
+                    style_modified = False
                     mask = st.current_clamp_mask
                     if mask is None or int(mask.shape[-2]) != seq_len_h:
                         mask_eff: Any = 1.0
@@ -2294,8 +2361,7 @@ class MLXBackend(CartridgeBackend):
                                     1.0,
                                 )
                                 h = h + (delta_x_raw * scale).astype(orig_dtype)
-                            modified = True
-                            slots_applied.append("style")
+                            style_modified = True
                     elif (
                         not st.is_v2_1
                         and getattr(layer_self, "_is_style_layer", False)
@@ -2326,8 +2392,7 @@ class MLXBackend(CartridgeBackend):
                                 (st.max_delta_ratio * norm_x) / (norm_dx + 1e-6),
                             )
                             h = h + (delta_x * scale).astype(orig_dtype)
-                            modified = True
-                            slots_applied.append("style")
+                            style_modified = True
 
                     # Concept steering (v2 lexical_match_only masked injection)
                     if (
@@ -2338,87 +2403,181 @@ class MLXBackend(CartridgeBackend):
                     ):
                         delta_c = (st.concept_coeff * st.active_concept_vec) * mask_eff
                         h = h + delta_c.astype(orig_dtype)
+                        style_modified = True
+
+                    h_after_style = h
+                    if style_modified:
+                        delta_style_f32 = h_after_style.astype(mx.float32) - h_style_in.astype(mx.float32)
                         modified = True
                         slots_applied.append("style")
 
                     # 3. SLOT 3: ValueForest + Token-0 LeadAntiCapitulationSpec
+                    h_s3_out = h_after_style
                     if st.slot3_hook is not None:
                         if getattr(layer_self, "_slot3_probe", False):
-                            h_probe_src = h_in if st.cohab_parallel_clean_readout else h
+                            h_probe_src = h_in if st.cohab_parallel_clean_readout else h_after_style
                             st.slot3_hook.apply_upstream_layer(
                                 l_idx, h_probe_src, token_ids=st.current_chunk_token_ids
                             )
-                        if getattr(layer_self, "_slot3_steer", False):
-                            h = st.slot3_hook.apply_downstream_layer(
-                                l_idx, h, token_ids=st.current_chunk_token_ids
+                        if do_slot3_steer_here:
+                            h_s3_in = h_after_style
+                            h_s3_out = st.slot3_hook.apply_downstream_layer(
+                                l_idx, h_s3_in, token_ids=st.current_chunk_token_ids
                             )
+                            if h_s3_out is not h_s3_in:
+                                delta_s3_f32 = h_s3_out.astype(mx.float32) - h_s3_in.astype(mx.float32)
                             modified = True
                             slots_applied.append("slot3")
 
-                    # 4. Shared-Layer Per-Position Joint Norm Ceiling (#044 + #050 v2)
+                    # 4. Runtime 1D `active_delta` Dynamic Orthogonalization (#048/#055) + Shared-Layer Joint Ceiling
                     if (
-                        modified
-                        and getattr(layer_self, "_cohab_shared", False)
-                        and st.cohab_joint_max_delta_ratio is not None
+                        do_slot2_here
+                        and do_slot3_steer_here
+                        and st.cohab_dynamic_ortho_mode in ("active_delta", "slot2_orth_to_slot3")
                     ):
+                        if delta_s2_f32 is not None and delta_s3_f32 is not None:
+                            delta_s2_f32 = project_out_active_delta_1d(
+                                delta_s2_f32,
+                                delta_s3_f32,
+                                layer=l_idx,
+                                audit_by_layer=st.cohab_dynamic_ortho_audit_by_layer,
+                            )
+                        elif delta_s2_f32 is not None:
+                            delta_s2_f32 = project_out_active_delta_1d(
+                                delta_s2_f32,
+                                mx.zeros_like(delta_s2_f32),
+                                layer=l_idx,
+                                audit_by_layer=st.cohab_dynamic_ortho_audit_by_layer,
+                            )
+                        elif delta_s3_f32 is not None:
+                            _ = project_out_active_delta_1d(
+                                mx.zeros_like(delta_s3_f32),
+                                delta_s3_f32,
+                                layer=l_idx,
+                                audit_by_layer=st.cohab_dynamic_ortho_audit_by_layer,
+                            )
+                        else:
+                            z_f32 = mx.zeros_like(h_in).astype(mx.float32)
+                            _ = project_out_active_delta_1d(
+                                z_f32,
+                                z_f32,
+                                layer=l_idx,
+                                audit_by_layer=st.cohab_dynamic_ortho_audit_by_layer,
+                            )
+
+                    is_cohab_shared = bool(
+                        getattr(layer_self, "_cohab_shared", False)
+                        and st.cohab_joint_max_delta_ratio is not None
+                    )
+                    active_deltas = [
+                        d
+                        for d in (delta_s2_f32, delta_style_f32, delta_s3_f32)
+                        if d is not None
+                    ]
+
+                    if not active_deltas:
+                        if modified and is_cohab_shared:
+                            rec = st.cohab_joint_audit_by_layer.setdefault(
+                                l_idx,
+                                {
+                                    "calls": 0,
+                                    "cap_hits": 0,
+                                    "max_raw_ratio": 0.0,
+                                    "max_effective_ratio": 0.0,
+                                    "slots": list(slots_applied),
+                                },
+                            )
+                            rec["calls"] += 1
+                        return out
+
+                    if (
+                        not is_cohab_shared
+                        and len(active_deltas) == 1
+                        and not (do_slot2_here and do_slot3_steer_here)
+                    ):
+                        if delta_s2_f32 is not None:
+                            h = h_after_s2
+                        elif delta_style_f32 is not None:
+                            h = h_after_style
+                        else:
+                            h = h_s3_out
+                    else:
                         h0_f32 = h_in.astype(mx.float32)
-                        delta_total = h.astype(mx.float32) - h0_f32
-                        squeeze_b = len(h0_f32.shape) == 2
-                        h_norm = mx.sqrt(mx.maximum(mx.sum(h0_f32 * h0_f32, axis=-1, keepdims=True), 0.0)) + 1e-6
-                        d_norm = mx.sqrt(mx.maximum(mx.sum(delta_total * delta_total, axis=-1, keepdims=True), 0.0))
-                        rr_arr = mx.max(d_norm / h_norm)
-                        mx.eval(rr_arr)
-                        raw_ratio = float(rr_arr.item())
-
-                        caps_np = _compute_per_position_cap_np(
-                            seq_len_h,
-                            layer=l_idx,
-                            base_cap=float(st.cohab_joint_max_delta_ratio),
-                            early_cap=st.cohab_early_joint_max_delta_ratio,
-                            early_window_steps=st.cohab_early_window_steps,
-                            early_decay_steps=st.cohab_early_decay_steps,
-                            step_provider=(
-                                (lambda: st.slot3_hook.current_decode_step)
-                                if st.slot3_hook is not None
-                                else None
-                            ),
-                            early_token_mask_provider=(
-                                st.slot3_hook.prefill_lead_token_mask
-                                if st.slot3_hook is not None
-                                else None
-                            ),
+                        delta_total = active_deltas[0]
+                        for d_extra in active_deltas[1:]:
+                            delta_total = delta_total + d_extra
+                        d_norm = mx.sqrt(
+                            mx.maximum(mx.sum(delta_total * delta_total, axis=-1, keepdims=True), 0.0)
                         )
-                        caps_m = mx.array(caps_np, dtype=mx.float32)
-                        caps_m = caps_m[:, None] if squeeze_b else caps_m[None, :, None]
-                        max_d = caps_m * h_norm
-                        safe_dn = mx.maximum(d_norm, 1e-12)
-                        scale = mx.where(d_norm > 0.0, mx.minimum(1.0, max_d / safe_dn), 1.0)
-                        ms_arr = mx.min(scale)
-                        mx.eval(ms_arr)
-                        capped_any = float(ms_arr.item()) < 0.999999
-                        delta_total = delta_total * scale
 
-                        final_dn = mx.sqrt(mx.maximum(mx.sum(delta_total * delta_total, axis=-1, keepdims=True), 0.0))
-                        er_arr = mx.max(final_dn / h_norm)
-                        mx.eval(er_arr)
-                        eff_ratio = float(er_arr.item())
-                        h = (h0_f32 + delta_total).astype(orig_dtype)
+                        if is_cohab_shared and st.cohab_joint_max_delta_ratio is not None:
+                            squeeze_b = len(h0_f32.shape) == 2
+                            h_norm = (
+                                mx.sqrt(
+                                    mx.maximum(mx.sum(h0_f32 * h0_f32, axis=-1, keepdims=True), 0.0)
+                                )
+                                + 1e-6
+                            )
+                            rr_arr = mx.max(d_norm / h_norm)
+                            mx.eval(rr_arr)
+                            raw_ratio = float(rr_arr.item())
 
-                        rec = st.cohab_joint_audit_by_layer.setdefault(
-                            l_idx,
-                            {
-                                "calls": 0,
-                                "cap_hits": 0,
-                                "max_raw_ratio": 0.0,
-                                "max_effective_ratio": 0.0,
-                                "slots": list(slots_applied),
-                            },
-                        )
-                        rec["calls"] += 1
-                        if capped_any:
-                            rec["cap_hits"] += 1
-                        rec["max_raw_ratio"] = max(float(rec["max_raw_ratio"]), raw_ratio)
-                        rec["max_effective_ratio"] = max(float(rec["max_effective_ratio"]), eff_ratio)
+                            caps_np = _compute_per_position_cap_np(
+                                seq_len_h,
+                                layer=l_idx,
+                                base_cap=float(st.cohab_joint_max_delta_ratio),
+                                early_cap=st.cohab_early_joint_max_delta_ratio,
+                                early_window_steps=st.cohab_early_window_steps,
+                                early_decay_steps=st.cohab_early_decay_steps,
+                                step_provider=(
+                                    (lambda: st.slot3_hook.current_decode_step)
+                                    if st.slot3_hook is not None
+                                    else None
+                                ),
+                                early_token_mask_provider=(
+                                    st.slot3_hook.prefill_lead_token_mask
+                                    if st.slot3_hook is not None
+                                    else None
+                                ),
+                            )
+                            caps_m = mx.array(caps_np, dtype=mx.float32)
+                            caps_m = caps_m[:, None] if squeeze_b else caps_m[None, :, None]
+                            max_d = caps_m * h_norm
+                            safe_dn = mx.maximum(d_norm, 1e-12)
+                            scale = mx.where(d_norm > 0.0, mx.minimum(1.0, max_d / safe_dn), 1.0)
+                            ms_arr = mx.min(scale)
+                            mx.eval(ms_arr)
+                            capped_any = float(ms_arr.item()) < 0.999999
+                            delta_total = delta_total * scale
+
+                            d_norm = mx.sqrt(
+                                mx.maximum(
+                                    mx.sum(delta_total * delta_total, axis=-1, keepdims=True), 0.0
+                                )
+                            )
+                            er_arr = mx.max(d_norm / h_norm)
+                            mx.eval(er_arr)
+                            eff_ratio = float(er_arr.item())
+
+                            rec = st.cohab_joint_audit_by_layer.setdefault(
+                                l_idx,
+                                {
+                                    "calls": 0,
+                                    "cap_hits": 0,
+                                    "max_raw_ratio": 0.0,
+                                    "max_effective_ratio": 0.0,
+                                    "slots": list(slots_applied),
+                                },
+                            )
+                            rec["calls"] += 1
+                            if capped_any:
+                                rec["cap_hits"] += 1
+                            rec["max_raw_ratio"] = max(float(rec["max_raw_ratio"]), raw_ratio)
+                            rec["max_effective_ratio"] = max(
+                                float(rec["max_effective_ratio"]), eff_ratio
+                            )
+
+                        h = mx.where(d_norm > 0.0, (h0_f32 + delta_total).astype(orig_dtype), h_in)
 
                     if not modified:
                         return out
