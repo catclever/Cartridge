@@ -927,7 +927,7 @@ class TestSoulAssemblerV21(unittest.TestCase):
             self.assertEqual(cfg.concept_mode, "sae_sensitized")
             l1_roles = {sl.role: sl for sl in cfg.layer_slices[1]}
             self.assertEqual(set(l1_roles.keys()), {"thought", "cognition", "logic"})
-            self.assertAlmostEqual(l1_roles["thought"].alpha_pos, 0.65, places=6)
+            self.assertAlmostEqual(l1_roles["thought"].alpha_pos, 0.85, places=6)
             self.assertAlmostEqual(l1_roles["cognition"].alpha_pos, 2.2, places=6)
             self.assertAlmostEqual(l1_roles["cognition"].alpha_neg, 1.0, places=6)
             self.assertAlmostEqual(l1_roles["logic"].alpha_pos, 1.4, places=6)

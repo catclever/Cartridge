@@ -124,10 +124,12 @@ def _evaluate_cliche_filter(
     max_cliche_rate: float,
     max_cliche_ratio: float,
     cliche_penalty: float,
-) -> Tuple[np.ndarray, np.ndarray]:
+    return_activations: bool = False,
+) -> Union[Tuple[np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
     """
     Evaluate anti-cliché negative-register activations on the exact same SAE partition and
-    JumpReLU threshold `theta_full`. Returns `(cliche_mask, penalty_divisor)`.
+    JumpReLU threshold `theta_full`. Returns `(cliche_mask, penalty_divisor)` by default, or
+    `(cliche_mask, penalty_divisor, fc, pre_cliche)` when `return_activations=True`.
     """
     cliche_arr = np.asarray(cliche_acts, dtype=np.float32)
     if cliche_arr.ndim < 2 or cliche_arr.shape[-1] != sae.d_model:
@@ -149,7 +151,156 @@ def _evaluate_cliche_filter(
         | ((mean_fp - mean_fc) <= 0.0)
     )
     penalty_divisor = (1.0 + max(float(cliche_penalty), 0.0) * cliche_ratio).astype(np.float32)
+    if return_activations:
+        return cliche_mask, penalty_divisor, fc, pre_cliche
     return cliche_mask, penalty_divisor
+
+
+def _encode_partition_activations(
+    sae: PretrainedSAE,
+    acts: np.ndarray,
+    theta_full: np.ndarray,
+    start_idx: int,
+    end_idx: int,
+    *,
+    name: str = "off_guard_acts",
+) -> Optional[np.ndarray]:
+    """Encode `(..., d_model)` activations onto `[start_idx, end_idx)` with threshold `theta_full`."""
+    arr = np.asarray(acts, dtype=np.float32)
+    if arr.ndim < 2 or arr.shape[-1] != sae.d_model:
+        raise ValueError(f"Expected {name} (..., {sae.d_model}), got {arr.shape}")
+    arr_2d = arr.reshape(-1, sae.d_model)
+    if arr_2d.shape[0] == 0:
+        return None
+    _, pre = sae.encode(arr_2d, return_pre_acts=True, return_numpy=True)
+    pre_sub = pre[:, start_idx:end_idx]
+    return np.maximum(pre_sub, 0.0) * (pre_sub > theta_full[None, :]).astype(np.float32)
+
+
+# [BUG FIX - D_off Technical/Objective Explanation Guard for Slot 1 W_enc_neg (#042)]
+# 1. Problem fixed: Mining `W_enc_neg` against only 24 short single-sentence `plain_neg` facts
+#    allowed generic Qwen3 modern Chinese explanation features to enter `W_enc_neg`, causing
+#    31.8%–89.1% firing on Go concurrency and science-explanation prompts (`E1`/`E2`).
+# 2. Resolution: Added strict `off_guard_acts` (`D_off` + multi-sentence technical/code/science
+#    explanation guard) filtering with `max_neg_off_rate=0.02`, tightened `max_neg_plain_rate=0.03`
+#    and `neg_selectivity_min=2.5`, compared `mean_fc` against `ref_mean = max(mean_fp, mean_fn, mean_foff)`,
+#    and folded `std_foff^2` into the regularized SNR denominator.
+# 3. Caveat: Never backfill rejected/noisy features into `W_enc_neg`; if 0 features pass, fall
+#    back cleanly to single-polarity positive-only Style slicing.
+def _select_style_negative_features(
+    fc: Optional[np.ndarray],
+    mean_fp: np.ndarray,
+    mean_fn: np.ndarray,
+    std_fp: np.ndarray,
+    std_fn: np.ndarray,
+    pos_rate: np.ndarray,
+    neg_rate: np.ndarray,
+    *,
+    forbidden_local: Set[int],
+    start_idx: int,
+    num_neg_features: int,
+    f_off: Optional[np.ndarray] = None,
+    max_neg_off_rate: float = 0.02,
+    max_neg_plain_rate: float = 0.03,
+    min_neg_cliche_rate: float = 0.02,
+    neg_selectivity_min: float = 2.5,
+    min_cliche_tokens: int = 4,
+) -> Tuple[List[int], Dict[str, Any]]:
+    """
+    Mine strictly filtered negative suppression features inside the style partition (`[start_idx, end_idx)`):
+    selects features that fire strongly on `cliche_acts` (RLHF cliché + verbose `base_reply`)
+    while remaining dormant on `pos_acts` (book prose), `neg_acts` (`plain_neg`), AND `f_off`
+    (`D_off` technical/code/science explanation guard).
+    NEVER forces noisy/ineligible features into `W_enc_neg` (gracefully returns fewer, down to 0).
+    """
+    has_off = f_off is not None and f_off.ndim == 2 and f_off.shape[0] > 0
+    empty_diag: Dict[str, Any] = {
+        "num_neg_selected": 0,
+        "neg_feature_ids": [],
+        "neg_cliche_rates": [],
+        "neg_plain_rates": [],
+        "neg_pos_rates": [],
+        "neg_off_guard_rates": [],
+        "off_guard_applied": bool(has_off),
+        "num_neg_off_rejected": 0,
+    }
+    n_target = max(0, int(num_neg_features))
+    if n_target == 0 or fc is None or fc.ndim != 2 or fc.shape[0] < int(min_cliche_tokens):
+        return [], empty_diag
+
+    n_pool = fc.shape[1]
+    mean_fc = np.mean(fc, axis=0)
+    std_fc = np.std(fc, axis=0)
+    cliche_rate = np.mean(fc > 1e-6, axis=0)
+
+    base_bg_mean = np.maximum(mean_fp, mean_fn)
+    if has_off and f_off is not None:
+        mean_foff = np.mean(f_off, axis=0)
+        std_foff = np.std(f_off, axis=0)
+        off_rate = np.mean(f_off > 1e-6, axis=0)
+        ref_mean = np.maximum(base_bg_mean, mean_foff)
+    else:
+        mean_foff = np.zeros_like(mean_fp)
+        std_foff = np.zeros_like(std_fp)
+        off_rate = None
+        ref_mean = base_bg_mean
+
+    allowed = np.ones(n_pool, dtype=bool)
+    for loc_i in forbidden_local:
+        if 0 <= loc_i < n_pool:
+            allowed[loc_i] = False
+
+    base_eligible = (
+        allowed
+        & (cliche_rate >= float(min_neg_cliche_rate))
+        & (neg_rate <= float(max_neg_plain_rate))
+        & (pos_rate <= float(max_neg_plain_rate))
+        & (mean_fc > float(neg_selectivity_min) * np.maximum(base_bg_mean, 1e-4))
+    )
+    if has_off and off_rate is not None:
+        off_ok = (off_rate <= float(max_neg_off_rate)) & (
+            mean_fc > float(neg_selectivity_min) * np.maximum(ref_mean, 1e-4)
+        )
+        eligible = base_eligible & off_ok
+        num_neg_off_rejected = int(np.sum(base_eligible & (~off_ok)))
+    else:
+        eligible = base_eligible
+        num_neg_off_rejected = 0
+
+    cands = np.flatnonzero(eligible)
+    if cands.size == 0:
+        empty_diag["num_neg_off_rejected"] = num_neg_off_rejected
+        return [], empty_diag
+
+    denom = (
+        np.sqrt(
+            std_fp * std_fp
+            + std_fn * std_fn
+            + std_foff * std_foff
+            + 0.25 * std_fc * std_fc
+        )
+        + 0.5
+    )
+    scores = ((mean_fc - ref_mean) / denom) * np.log1p(mean_fc / (ref_mean + 0.05))
+    order = cands[np.argsort(-scores[cands], kind="stable")]
+    chosen_local = [int(i) for i in order[:n_target].tolist()]
+    chosen_global = [int(start_idx + loc_i) for loc_i in chosen_local]
+
+    diag: Dict[str, Any] = {
+        "num_neg_selected": len(chosen_global),
+        "neg_feature_ids": list(chosen_global),
+        "neg_cliche_rates": [float(cliche_rate[loc_i]) for loc_i in chosen_local],
+        "neg_plain_rates": [float(neg_rate[loc_i]) for loc_i in chosen_local],
+        "neg_pos_rates": [float(pos_rate[loc_i]) for loc_i in chosen_local],
+        "neg_off_guard_rates": (
+            [float(off_rate[loc_i]) for loc_i in chosen_local]
+            if (has_off and off_rate is not None)
+            else []
+        ),
+        "off_guard_applied": bool(has_off),
+        "num_neg_off_rejected": int(num_neg_off_rejected),
+    }
+    return chosen_global, diag
 
 
 def _rank_select_candidates(
@@ -421,23 +572,36 @@ def mine_pp_msae_style_slice(
     neg_acts: np.ndarray,
     *,
     num_features: int = 12,
+    num_neg_features: int = 12,
+    alpha_neg: float = 0.75,
     band_sigma: float = 0.50,
     min_pos_rate: float = 0.03,
-    max_pos_rate: float = 0.08,
+    max_pos_rate: float = 0.12,
     max_neg_rate: float = 0.25,
     forbidden_indices: Optional[Iterable[int]] = None,
     cliche_acts: Optional[np.ndarray] = None,
+    off_guard_acts: Optional[np.ndarray] = None,
     max_cliche_rate: float = 0.035,
     max_cliche_ratio: float = 0.40,
     cliche_penalty: float = 3.0,
+    max_neg_off_rate: float = 0.02,
+    max_neg_plain_rate: float = 0.03,
+    min_neg_cliche_rate: float = 0.02,
+    neg_selectivity_min: float = 2.5,
     target_quantile: float = 0.65,
     max_target_median_ratio: float = 1.65,
     max_target_theta_ratio: float = 3.5,
     max_band_theta_ratio: float = 0.45,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
     """
-    Mine a single-polarity `Style` / `Thought` SAE slice restricted strictly to `PP-MSAE`
-    `B_delta [sae.d_content, sae.d_sae)` when `0 < sae.d_content < sae.d_sae`.
+    Mine a `Style` / `Thought` SAE slice restricted strictly to `PP-MSAE` `B_delta
+    [sae.d_content, sae.d_sae)` when `0 < sae.d_content < sae.d_sae`.
+
+    When `num_neg_features > 0` and `cliche_acts` provides sufficient tokens, also mines
+    strictly filtered negative suppression features (`W_enc_neg`, firing on RLHF cliché /
+    verbose `base_reply` while staying low on both `pos_acts` and factual `neg_acts`) and
+    serializes via `slice_bidirectional_subdictionary(..., role="style")`. Gracefully falls
+    back to single-polarity `slice_subdictionary` when 0 eligible negative features exist.
     """
     pos_arr = np.asarray(pos_acts, dtype=np.float32)
     neg_arr = np.asarray(neg_acts, dtype=np.float32)
@@ -499,8 +663,9 @@ def mine_pp_msae_style_slice(
         outlier_mask = None
 
     cliche_mask: Optional[np.ndarray] = None
+    fc_cliche: Optional[np.ndarray] = None
     if cliche_acts is not None:
-        cliche_mask, penalty_div = _evaluate_cliche_filter(
+        cliche_mask, penalty_div, fc_cliche, _ = _evaluate_cliche_filter(
             sae,
             cliche_acts,
             theta_full,
@@ -510,6 +675,7 @@ def mine_pp_msae_style_slice(
             max_cliche_rate=float(max_cliche_rate),
             max_cliche_ratio=float(max_cliche_ratio),
             cliche_penalty=float(cliche_penalty),
+            return_activations=True,
         )
         scores = scores / penalty_div
 
@@ -570,19 +736,81 @@ def mine_pp_msae_style_slice(
     else:
         bw_slice = bw_raw
 
-    slice_tensors = sae.slice_subdictionary(
-        feature_indices=selected_global,
-        target_levels=target_levels,
-        empirical_thresholds=theta_sel,
-        band_width_slice=bw_slice,
-        dtype="float32",
-        scale_stats_by_dec_norm=True,
+    # Bidirectional negative suppression mining inside the exact same style partition (#042)
+    f_off_guard: Optional[np.ndarray] = (
+        _encode_partition_activations(
+            sae, off_guard_acts, theta_full, start_idx, end_idx, name="off_guard_acts"
+        )
+        if (off_guard_acts is not None and fc_cliche is not None and int(num_neg_features) > 0)
+        else None
+    )
+    forb_for_neg = forb_local | {int(gid - start_idx) for gid in selected_global}
+    neg_global, neg_diag = _select_style_negative_features(
+        fc_cliche,
+        mean_fp,
+        mean_fn,
+        std_fp,
+        std_fn,
+        pos_rate,
+        neg_rate,
+        forbidden_local=forb_for_neg,
+        start_idx=start_idx,
+        num_neg_features=int(num_neg_features),
+        f_off=f_off_guard,
+        max_neg_off_rate=float(max_neg_off_rate),
+        max_neg_plain_rate=float(max_neg_plain_rate),
+        min_neg_cliche_rate=float(min_neg_cliche_rate),
+        neg_selectivity_min=float(neg_selectivity_min),
     )
 
-    min_theta_minus_bw_unit = float(
-        np.min(slice_tensors["theta_slice"] - slice_tensors["band_width_slice"])
-    )
-    max_target_level_unit = float(np.max(slice_tensors["target_levels"]))
+    is_bidirectional = len(neg_global) > 0
+    if is_bidirectional:
+        neg_idx_arr = np.asarray(neg_global, dtype=np.int64)
+        neg_loc_arr = np.asarray([gid - start_idx for gid in neg_global], dtype=np.int64)
+        theta_neg_sel = theta_full[neg_loc_arr]
+        bw_neg_raw = sae.calibrate_band_widths(
+            pre_neg,
+            neg_idx_arr,
+            band_sigma=float(band_sigma),
+        )
+        if float(max_band_theta_ratio) > 0.0:
+            bw_neg_slice = np.minimum(
+                bw_neg_raw,
+                float(max_band_theta_ratio) * np.maximum(theta_neg_sel, 1e-3),
+            ).astype(np.float32)
+        else:
+            bw_neg_slice = bw_neg_raw
+
+        slice_tensors = sae.slice_bidirectional_subdictionary(
+            pos_indices=selected_global,
+            target_levels_pos=target_levels,
+            neg_indices=neg_global,
+            empirical_thresholds_pos=theta_sel,
+            empirical_thresholds_neg=theta_neg_sel,
+            band_width_pos=bw_slice,
+            band_width_neg=bw_neg_slice,
+            role="style",
+            dtype="float32",
+            scale_stats_by_dec_norm=True,
+        )
+        theta_unit = slice_tensors["theta_pos"]
+        bw_unit = slice_tensors["band_width_pos"]
+        target_unit = slice_tensors["target_levels_pos"]
+    else:
+        slice_tensors = sae.slice_subdictionary(
+            feature_indices=selected_global,
+            target_levels=target_levels,
+            empirical_thresholds=theta_sel,
+            band_width_slice=bw_slice,
+            dtype="float32",
+            scale_stats_by_dec_norm=True,
+        )
+        theta_unit = slice_tensors["theta_slice"]
+        bw_unit = slice_tensors["band_width_slice"]
+        target_unit = slice_tensors["target_levels"]
+
+    min_theta_minus_bw_unit = float(np.min(theta_unit - bw_unit))
+    max_target_level_unit = float(np.max(target_unit))
 
     report: Dict[str, Any] = {
         "role": "style",
@@ -591,8 +819,12 @@ def mine_pp_msae_style_slice(
         "d_sae": int(sae.d_sae),
         "d_content": int(sae.d_content),
         "apply_b_dec_to_input": bool(sae.apply_b_dec_to_input),
+        "is_bidirectional": bool(is_bidirectional),
         "num_selected": len(selected_global),
+        "num_pos_selected": len(selected_global),
         "num_strict": int(num_strict),
+        "num_neg_selected": int(neg_diag["num_neg_selected"]),
+        "alpha_neg": float(alpha_neg),
         "num_forbidden_excluded": len(forb_local),
         "cliche_filter_applied": bool(cliche_acts is not None),
         "num_cliche_excluded": int(num_cliche_excluded),
@@ -602,8 +834,17 @@ def mine_pp_msae_style_slice(
         "min_theta_minus_bw_unit": min_theta_minus_bw_unit,
         "max_target_level_unit": max_target_level_unit,
         "feature_indices": [int(i) for i in selected_global],
-        "target_levels_unit": [float(v) for v in slice_tensors["target_levels"].tolist()],
-        "band_width_unit": [float(v) for v in slice_tensors["band_width_slice"].tolist()],
+        "pos_indices": [int(i) for i in selected_global],
+        "neg_feature_ids": list(neg_diag["neg_feature_ids"]),
+        "neg_indices": list(neg_diag["neg_feature_ids"]),
+        "neg_cliche_rates": list(neg_diag["neg_cliche_rates"]),
+        "neg_plain_rates": list(neg_diag["neg_plain_rates"]),
+        "neg_pos_rates": list(neg_diag["neg_pos_rates"]),
+        "neg_off_guard_rates": list(neg_diag["neg_off_guard_rates"]),
+        "off_guard_applied": bool(neg_diag["off_guard_applied"]),
+        "num_neg_off_rejected": int(neg_diag["num_neg_off_rejected"]),
+        "target_levels_unit": [float(v) for v in target_unit.tolist()],
+        "band_width_unit": [float(v) for v in bw_unit.tolist()],
     }
     return slice_tensors, report
 
@@ -618,16 +859,23 @@ def mine_bidirectional_slot_slice(
     role: str,
     num_pos: int = 12,
     num_neg: int = 8,
+    alpha_neg: float = 0.75,
     band_sigma: float = 1.0,
     include_sensitivity_G: bool = False,
     neutral_quantile: float = 0.85,
     min_pos_rate: float = 0.03,
+    max_pos_rate: float = 0.0,
     max_neg_rate: float = 0.25,
     forbidden_indices: Optional[Iterable[int]] = None,
     cliche_acts: Optional[np.ndarray] = None,
+    off_guard_acts: Optional[np.ndarray] = None,
     max_cliche_rate: float = 0.10,
     max_cliche_ratio: float = 0.45,
     cliche_penalty: float = 3.0,
+    max_neg_off_rate: float = 0.02,
+    max_neg_plain_rate: float = 0.03,
+    min_neg_cliche_rate: float = 0.02,
+    neg_selectivity_min: float = 2.5,
     target_quantile: Optional[float] = None,
     max_target_median_ratio: Optional[float] = None,
     max_target_theta_ratio: Optional[float] = None,
@@ -701,12 +949,17 @@ def mine_bidirectional_slot_slice(
 
     pos_sel = (pos_rate + 1e-4) / (neg_rate + 1e-4)
     pos_diff = mean_fp - mean_fn
-    pos_scores = (pos_diff / (std_fn + 1e-6)) * np.log1p(pos_sel)
+    if role_norm == "style":
+        pos_denom = np.sqrt(std_fn * std_fn + 0.25 * std_fp * std_fp) + 0.5
+        pos_scores = (pos_diff / pos_denom) * np.log1p(pos_sel)
+    else:
+        pos_scores = (pos_diff / (std_fn + 1e-6)) * np.log1p(pos_sel)
     pos_pre_diff = np.mean(pre_p_sub, axis=0) - np.mean(pre_n_sub, axis=0)
 
     q_active_pos: Optional[np.ndarray] = None
     outlier_mask: Optional[np.ndarray] = None
     cliche_mask: Optional[np.ndarray] = None
+    fc_cliche: Optional[np.ndarray] = None
     if apply_style_guards:
         q_active_pos = _compute_active_quantile(
             fp,
@@ -721,7 +974,7 @@ def mine_bidirectional_slot_slice(
                 q_active_pos / np.maximum(theta_full, 0.5)
             ) > eff_max_target_theta_ratio
         if cliche_acts is not None:
-            cliche_mask, penalty_div = _evaluate_cliche_filter(
+            cliche_mask, penalty_div, fc_cliche, _ = _evaluate_cliche_filter(
                 sae,
                 cliche_acts,
                 theta_full,
@@ -731,6 +984,7 @@ def mine_bidirectional_slot_slice(
                 max_cliche_rate=float(max_cliche_rate),
                 max_cliche_ratio=float(max_cliche_ratio),
                 cliche_penalty=float(cliche_penalty),
+                return_activations=True,
             )
             pos_scores = pos_scores / penalty_div
 
@@ -748,6 +1002,8 @@ def mine_bidirectional_slot_slice(
         & (pos_rate >= float(min_pos_rate))
         & (neg_rate <= float(max_neg_rate))
     )
+    if 0.0 < float(max_pos_rate) < 1.0:
+        pos_strict_mask = pos_strict_mask & (pos_rate <= float(max_pos_rate))
     pos_indices_list, num_strict_pos = _rank_select_candidates(
         scores=pos_scores,
         diff=pos_diff,
@@ -765,7 +1021,34 @@ def mine_bidirectional_slot_slice(
     n_neg_target = max(0, min(int(num_neg), max(0, n_pool - len(forb_for_neg))))
     neg_indices_list: List[int] = []
     num_strict_neg = 0
-    if n_neg_target > 0:
+    style_neg_diag: Optional[Dict[str, Any]] = None
+    if role_norm == "style":
+        f_off_guard_style: Optional[np.ndarray] = (
+            _encode_partition_activations(
+                sae, off_guard_acts, theta_full, start_idx, end_idx, name="off_guard_acts"
+            )
+            if (off_guard_acts is not None and fc_cliche is not None and n_neg_target > 0)
+            else None
+        )
+        neg_indices_list, style_neg_diag = _select_style_negative_features(
+            fc_cliche,
+            mean_fp,
+            mean_fn,
+            std_fp,
+            std_fn,
+            pos_rate,
+            neg_rate,
+            forbidden_local=forb_for_neg,
+            start_idx=start_idx,
+            num_neg_features=n_neg_target,
+            f_off=f_off_guard_style,
+            max_neg_off_rate=float(max_neg_off_rate),
+            max_neg_plain_rate=float(max_neg_plain_rate),
+            min_neg_cliche_rate=float(min_neg_cliche_rate),
+            neg_selectivity_min=float(neg_selectivity_min),
+        )
+        num_strict_neg = len(neg_indices_list)
+    elif n_neg_target > 0:
         neg_sel = (neg_rate + 1e-4) / (pos_rate + 1e-4)
         neg_diff = mean_fn - mean_fp
         neg_scores = (neg_diff / (std_fp + 1e-6)) * np.log1p(neg_sel)
@@ -846,10 +1129,17 @@ def mine_bidirectional_slot_slice(
     if len(neg_indices_list) > 0:
         neg_idx_arr = np.asarray(neg_indices_list, dtype=np.int64)
         neg_loc_arr = np.asarray([gid - start_idx for gid in neg_indices_list], dtype=np.int64)
-        band_width_neg: Optional[np.ndarray] = sae.calibrate_band_widths(
+        bw_neg_raw = sae.calibrate_band_widths(
             pre_neg, neg_idx_arr, band_sigma=float(band_sigma)
         )
         emp_theta_neg: Optional[np.ndarray] = theta_full[neg_loc_arr]
+        if apply_style_guards and eff_max_band_theta_ratio > 0.0 and emp_theta_neg is not None:
+            band_width_neg: Optional[np.ndarray] = np.minimum(
+                bw_neg_raw,
+                eff_max_band_theta_ratio * np.maximum(emp_theta_neg, 1e-3),
+            ).astype(np.float32)
+        else:
+            band_width_neg = bw_neg_raw
     else:
         band_width_neg = None
         emp_theta_neg = None
@@ -891,6 +1181,15 @@ def mine_bidirectional_slot_slice(
         report["num_cliche_excluded"] = int(num_cliche_excluded)
         report["num_outlier_excluded"] = int(num_outlier_excluded)
         report["max_band_theta_ratio"] = float(eff_max_band_theta_ratio)
+        if style_neg_diag is not None:
+            report["alpha_neg"] = float(alpha_neg)
+            report["neg_feature_ids"] = list(style_neg_diag["neg_feature_ids"])
+            report["neg_cliche_rates"] = list(style_neg_diag["neg_cliche_rates"])
+            report["neg_plain_rates"] = list(style_neg_diag["neg_plain_rates"])
+            report["neg_pos_rates"] = list(style_neg_diag["neg_pos_rates"])
+            report["neg_off_guard_rates"] = list(style_neg_diag["neg_off_guard_rates"])
+            report["off_guard_applied"] = bool(style_neg_diag["off_guard_applied"])
+            report["num_neg_off_rejected"] = int(style_neg_diag["num_neg_off_rejected"])
         if len(pos_indices_list) > 0:
             report["min_theta_minus_bw_unit"] = float(
                 np.min(slice_tensors["theta_pos"] - slice_tensors["band_width_pos"])
@@ -924,8 +1223,9 @@ def assemble_v2_1_soul_cartridge(
     apply_b_dec_by_section: Optional[Dict[str, bool]] = None,
     clamp_mode: str = "group_b_threshold_band",
     style_clamp_mode: Optional[str] = None,
-    style_alpha: float = 0.65,
-    style_max_ratio: float = 0.09,
+    style_alpha: float = 0.85,
+    style_alpha_neg: float = 0.75,
+    style_max_ratio: float = 0.11,
     cognition_alpha_pos: float = 2.2,
     cognition_alpha_neg: float = 1.0,
     cognition_max_ratio: float = 0.14,
@@ -1019,6 +1319,7 @@ def assemble_v2_1_soul_cartridge(
         s_files: Dict[str, str] = {}
         s_roles: Dict[str, str] = {}
         s_a_pos: Dict[str, float] = {}
+        s_a_neg: Dict[str, float] = {}
         s_max_r: Dict[str, float] = {}
         for l_idx in sorted(style_slices.keys()):
             role_l = str(role_map.get(l_idx, "style")).strip().lower()
@@ -1026,6 +1327,7 @@ def assemble_v2_1_soul_cartridge(
             s_files[key] = f"{role_l}_L{int(l_idx)}_sae_slice.safetensors"
             s_roles[key] = role_l
             s_a_pos[key] = float(style_alpha)
+            s_a_neg[key] = float(style_alpha_neg)
             s_max_r[key] = float(style_max_ratio)
         raw_tensor_sections["style"] = (style_slices, role_map)
         raw_section_overrides["style"] = {
@@ -1037,6 +1339,7 @@ def assemble_v2_1_soul_cartridge(
             "apply_b_dec_to_input": bool(b_dec_map.get("style", False)),
             "default_alpha": 1.0,
             "alpha_pos_by_layer": s_a_pos,
+            "alpha_neg_by_layer": s_a_neg,
             "max_delta_ratio": float(style_max_ratio),
             "max_delta_ratio_by_layer": s_max_r,
             "skip_prefix_positions": 2,

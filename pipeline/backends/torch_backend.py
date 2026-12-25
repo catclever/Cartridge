@@ -1618,7 +1618,16 @@ class TorchBackend(CartridgeBackend):
                     eff_alpha_pos = float(s_coeff) * float(
                         config.alpha_pos_by_layer.get(l_idx, sl.alpha_pos)
                     )
-                    eff_alpha_neg = float(config.alpha_neg_by_layer.get(l_idx, sl.alpha_neg))
+                    # [BUG FIX - Bidirectional Style alpha_neg Scaling Parity (#042)]
+                    # 1. Problem fixed: `eff_alpha_neg` for `style`/`thought` was previously
+                    #    unscaled by `style_coeff` (`s_coeff`), breaking gain scaling parity.
+                    # 2. Resolution: Scale `eff_alpha_neg` by `s_coeff` identically to
+                    #    `eff_alpha_pos`; when `s_coeff <= 0.0` the slice is skipped (`0.0`),
+                    #    and for `eff_alpha_neg <= 1.0` runtime stays strictly active-only.
+                    # 3. Caveat: Keep `mlx_backend.py` and `torch_backend.py` identical here.
+                    eff_alpha_neg = float(s_coeff) * float(
+                        config.alpha_neg_by_layer.get(l_idx, sl.alpha_neg)
+                    )
                 elif sl.role == "concept":
                     if c_coeff <= 0.0:
                         continue
@@ -1662,9 +1671,29 @@ class TorchBackend(CartridgeBackend):
                         if (not layer_has_sens) or (sl.sensitivity_G_pos is not None):
                             eff_target_levels_pos = np.ascontiguousarray(cand_c_t, dtype=np.float32)
 
+                # [BUG FIX - Per-Slice max_delta_ratio Enforcement Under Layer Envelope (#042)]
+                # 1. Problem fixed: Setting `sl_max_ratio = None` whenever `l_idx` appeared in
+                #    `config.max_delta_ratio_by_layer` let a larger layer envelope (e.g., L24=0.22)
+                #    silently disable a tighter per-slice cap (e.g., Style=0.11); conversely,
+                #    clamping per-slice when `sl.max_delta_ratio >= layer_cap` (e.g. 0.25 == 0.25)
+                #    interfered with Slot 5 bridge crowded-vs-uncrowded semantics on shared layers.
+                # 2. Resolution: Enforce per-slice `sl_max_ratio = float(sl.max_delta_ratio)`
+                #    specifically when `sl.max_delta_ratio` is strictly tighter than `layer_cap`
+                #    (or when `layer_cap is None`); when `sl.max_delta_ratio >= layer_cap`, keep
+                #    `sl_max_ratio = None` so the layer envelope (`layer_max_ratio`) handles capping.
+                # 3. Caveat: Tighter top-level `max_delta_ratio_by_layer` overrides still win via
+                #    `layer_max_ratio`, and Slot 5 bridge uncrowding semantics stay 100% intact.
+                layer_cap = (
+                    float(config.max_delta_ratio_by_layer[l_idx])
+                    if l_idx in config.max_delta_ratio_by_layer
+                    else None
+                )
                 sl_max_ratio: Optional[float] = (
                     None
-                    if (l_idx in config.max_delta_ratio_by_layer or sl.max_delta_ratio is None)
+                    if (
+                        sl.max_delta_ratio is None
+                        or (layer_cap is not None and float(sl.max_delta_ratio) >= layer_cap)
+                    )
                     else float(sl.max_delta_ratio)
                 )
                 sp = _TorchSliceSpec(

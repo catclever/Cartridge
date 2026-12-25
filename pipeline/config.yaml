@@ -40,20 +40,26 @@ forge:
   slot1_style:
     layers: [24]
     clamp_mode: "group_a_active_only"
-    alpha_pos: 0.65
-    max_delta_ratio: 0.09
+    alpha_pos: 0.85
+    alpha_neg: 0.75
+    max_delta_ratio: 0.11
     num_features: 12
+    num_neg_features: 12
     target_quantile: 0.65
     band_sigma: 0.50
     max_band_theta_ratio: 0.45
     max_target_median_ratio: 1.65
     max_target_theta_ratio: 3.5
-    max_pos_rate: 0.08
+    max_pos_rate: 0.12
     max_punct_hit_ratio: 0.45
     cliche_filter_enabled: true
     max_cliche_rate: 0.035
     max_cliche_ratio: 0.40
     cliche_penalty: 3.0
+    max_neg_off_rate: 0.02
+    max_neg_plain_rate: 0.03
+    min_neg_cliche_rate: 0.02
+    neg_selectivity_min: 2.5
   slot2_cognition:
     default_source: "book_ledger"
     cohab_mode: "mode_a"

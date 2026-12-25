@@ -503,8 +503,21 @@ def _load_sae_slice_section(
             sl_alpha_neg = cfg.alpha_neg_by_layer.get(
                 l_idx, sec_alpha_neg_map.get(l_idx, sec_alpha_neg)
             )
-            sl_max_ratio = cfg.max_delta_ratio_by_layer.get(
-                l_idx, sec_max_ratio_map.get(l_idx, sec_max_ratio)
+            # [BUG FIX - Per-Slice max_delta_ratio Shadowing Prevention (#042)]
+            # 1. Problem fixed: Top-level `manifest["max_delta_ratio_by_layer"][24] = 0.22`
+            #    previously overwrote section-level `style.max_delta_ratio_by_layer` /
+            #    `style.max_delta_ratio` (`0.11`) during bundle loading.
+            # 2. Resolution: Populate `sl_max_ratio` from the section's own per-layer/scalar
+            #    `max_delta_ratio` first, falling back to `cfg.max_delta_ratio_by_layer` only
+            #    when the section omits it; top-level `cfg.max_delta_ratio_by_layer` remains
+            #    intact as the combined layer envelope in the runtime backends.
+            # 3. Caveat: Runtime backends (`mlx_backend`, `torch_backend`) clamp each slice to
+            #    `min(sl.max_delta_ratio, layer_cap)` so tighter top-level overrides still apply.
+            sec_sl_max_ratio = sec_max_ratio_map.get(l_idx, sec_max_ratio)
+            sl_max_ratio = (
+                sec_sl_max_ratio
+                if sec_sl_max_ratio is not None
+                else cfg.max_delta_ratio_by_layer.get(l_idx)
             )
 
             sl = LayerSaeSlice.from_slice_tensors(
@@ -542,8 +555,11 @@ def _load_sae_slice_section(
                 sl_alpha_neg = cfg.alpha_neg_by_layer.get(
                     l_idx, sec_alpha_neg_map.get(l_idx, sec_alpha_neg)
                 )
-                sl_max_ratio = cfg.max_delta_ratio_by_layer.get(
-                    l_idx, sec_max_ratio_map.get(l_idx, sec_max_ratio)
+                sec_sl_max_ratio = sec_max_ratio_map.get(l_idx, sec_max_ratio)
+                sl_max_ratio = (
+                    sec_sl_max_ratio
+                    if sec_sl_max_ratio is not None
+                    else cfg.max_delta_ratio_by_layer.get(l_idx)
                 )
                 sl = LayerSaeSlice.from_slice_tensors(
                     tensors=tensors,
@@ -1954,7 +1970,11 @@ def build_cartridge_manifest_dict(
         }
         max_ratios: Dict[str, float] = {}
         for l_idx, sl in sec_items:
-            mr = composed.max_delta_ratio_by_layer.get(l_idx, sl.max_delta_ratio)
+            mr = (
+                sl.max_delta_ratio
+                if sl.max_delta_ratio is not None
+                else composed.max_delta_ratio_by_layer.get(l_idx)
+            )
             if mr is not None:
                 max_ratios[str(l_idx)] = float(mr)
         if max_ratios:
@@ -2486,7 +2506,11 @@ def compose_cartridges(
                     new_sl = copy.deepcopy(sl)
                     new_sl.alpha_pos = float(donor.alpha_pos_by_layer.get(l_idx, sl.alpha_pos))
                     new_sl.alpha_neg = float(donor.alpha_neg_by_layer.get(l_idx, sl.alpha_neg))
-                    donor_mr = donor.max_delta_ratio_by_layer.get(l_idx, sl.max_delta_ratio)
+                    donor_mr = (
+                        sl.max_delta_ratio
+                        if sl.max_delta_ratio is not None
+                        else donor.max_delta_ratio_by_layer.get(l_idx)
+                    )
                     new_sl.max_delta_ratio = float(donor_mr) if donor_mr is not None else None
                     composed.layer_slices.setdefault(l_idx, []).append(new_sl)
                     copied_layers.add(l_idx)

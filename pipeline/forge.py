@@ -128,6 +128,7 @@ from pipeline.runtime.concept_atlas_v2 import (
     DEFAULT_CONCEPT_V2_PROBE_LAYERS,
     LEGAL_CONCEPT_V2_ONE_HOP_MODES,
     LEGAL_CONCEPT_V2_ROUTER_MODES,
+    AutoTermIndex,
     ConceptAtlasV2Config,
     DynamicAbsorptionPolicy,
     OneHopFollowPolicy,
@@ -434,16 +435,363 @@ def _load_cached_style_pairs(path: str) -> Optional[Dict[str, Any]]:
     }
 
 
+_GENERIC_AUTO_ENTITY_STOPWORDS: Set[str] = {
+    "narrator",
+    "author",
+    "unknown",
+    "other",
+    "system",
+    "user",
+    "assistant",
+    "none",
+    "null",
+    "book",
+    "en_book",
+    "zh_book",
+    "test",
+    "sample",
+    "novel",
+    "text",
+    "input",
+    "tmp",
+    "unnamed",
+    "旁白",
+    "叙述者",
+    "作者",
+    "无",
+    "未知",
+    "其他",
+    "大人",
+    "大人们",
+    "人们",
+    "人类",
+    "孩子",
+    "孩子们",
+    "地球人",
+    "先生",
+    "同伴",
+    "归期",
+    "归程",
+}
+
+_AUTO_ENTITY_SPLIT_RE = re.compile(r"[,，/·•・\-—:：()（）【】\[\]《》\s]+")
+
+
+def _is_valid_auto_entity_term(term: str) -> bool:
+    t = str(term or "").strip()
+    if not t:
+        return False
+    low = t.lower()
+    if low in _GENERIC_AUTO_ENTITY_STOPWORDS:
+        return False
+    has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in t)
+    if has_cjk:
+        return len(t) >= 2
+    if any(ch.isdigit() for ch in t):
+        return len(t) >= 2
+    return len(t) >= 3
+
+
+def _extract_clean_entity_terms_from_title(raw_title: str) -> List[str]:
+    """Extract deduplicated clean entity/title terms from a book or capsule title."""
+    cleaned = str(raw_title or "").strip()
+    if not cleaned:
+        return []
+    raw_terms: List[str] = [cleaned]
+    try:
+        raw_terms.extend(AutoTermIndex._extract_title_terms(cleaned))
+    except Exception:
+        pass
+    for seg in _AUTO_ENTITY_SPLIT_RE.split(cleaned):
+        if seg.strip():
+            raw_terms.append(seg.strip())
+    return _dedup_terms([t for t in raw_terms if _is_valid_auto_entity_term(t)])
+
+
+def _collect_metadata_entity_terms(meta: Optional[Mapping[str, Any]]) -> List[str]:
+    if not isinstance(meta, Mapping):
+        return []
+    collected: List[str] = []
+    for key in ("entity_terms", "entities", "aliases", "characters", "personas"):
+        val = meta.get(key)
+        if isinstance(val, (list, tuple, set)):
+            for item in val:
+                s = str(item or "").strip()
+                if _is_valid_auto_entity_term(s):
+                    collected.append(s)
+        elif isinstance(val, str) and val.strip():
+            for seg in re.split(r"[,，\n]+", val):
+                if _is_valid_auto_entity_term(seg):
+                    collected.append(seg.strip())
+    return _dedup_terms(collected)
+
+
+def _collect_ledger_entity_terms(ledger_obj: Optional[BookSoulLedger]) -> List[str]:
+    """Extract book/character entity terms from a `BookSoulLedger` so entity blacklisting is never skipped."""
+    if ledger_obj is None:
+        return []
+    terms: List[str] = []
+    if ledger_obj.book_title:
+        terms.extend(_extract_clean_entity_terms_from_title(ledger_obj.book_title))
+    if ledger_obj.source_book:
+        stem = os.path.splitext(os.path.basename(str(ledger_obj.source_book)))[0]
+        if _is_valid_auto_entity_term(stem):
+            terms.extend(_extract_clean_entity_terms_from_title(stem))
+    terms.extend(_collect_metadata_entity_terms(ledger_obj.metadata))
+    for entry in ledger_obj.entries:
+        vs = str(entry.voice_source or "").strip()
+        if _is_valid_auto_entity_term(vs):
+            terms.append(vs)
+        terms.extend(_collect_metadata_entity_terms(entry.metadata))
+    return _dedup_terms(terms)
+
+
+def _resolve_base_card_dir(
+    base_card: Optional[Union[str, CartridgeRuntimeConfig]],
+    base_cfg: Optional[CartridgeRuntimeConfig],
+) -> Optional[str]:
+    if isinstance(base_card, str) and os.path.isdir(base_card):
+        return base_card
+    if base_cfg is not None and base_cfg.cartridge_dir and os.path.isdir(base_cfg.cartridge_dir):
+        return base_cfg.cartridge_dir
+    return None
+
+
+def _collect_auto_entity_terms(
+    *,
+    book_title_hint: Optional[str] = None,
+    ledger_obj: Optional[BookSoulLedger] = None,
+    attitude_pack_obj: Optional[AttitudeSceneReplyPack] = None,
+    capsule_pack_obj: Optional[ConceptCapsulePack] = None,
+    concepts_cfg: Optional[FacetedConceptConfig] = None,
+    base_card: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+    base_cfg: Optional[CartridgeRuntimeConfig] = None,
+) -> List[str]:
+    """
+    [BUG FIX - Auto-Populate entity_terms Across Book/Ledger/Capsule/BaseCard (#042)]
+    1. Problem fixed: Zero-LLM ledger forging previously returned `entity_terms=[]`, silently
+       skipping `find_entity_contaminated_features` and leaking topic/entity-tinted features.
+    2. Resolution: Collect and deduplicate entity terms from book/ledger metadata, attitude
+       voice sources, capsule titles/aliases (`ConceptCapsulePack`, `ConceptAtlasV2Config`,
+       `FacetedConceptConfig`), and `base_card` disk files (`concept_atlas_v2_config.json`,
+       `capsules.jsonl`, `scene_reply_pairs.jsonl`, `assembly_report.json`).
+    3. Caveat: Generic non-entity roles/filenames (`narrator`, `大人`, `book`, etc.) and
+       1-char CJK tokens are filtered out to prevent false-positive substring matches.
+    """
+    terms: List[str] = []
+
+    if book_title_hint and _is_valid_auto_entity_term(book_title_hint):
+        terms.extend(_extract_clean_entity_terms_from_title(book_title_hint))
+
+    terms.extend(_collect_ledger_entity_terms(ledger_obj))
+
+    if attitude_pack_obj is not None:
+        if attitude_pack_obj.book_title:
+            terms.extend(_extract_clean_entity_terms_from_title(attitude_pack_obj.book_title))
+        terms.extend(_collect_metadata_entity_terms(attitude_pack_obj.metadata))
+        for pair in attitude_pack_obj.pairs:
+            vs = str(pair.voice_source or "").strip()
+            if _is_valid_auto_entity_term(vs):
+                terms.append(vs)
+
+    def _collect_from_capsule_pack(pack: Optional[ConceptCapsulePack]) -> None:
+        if pack is None:
+            return
+        for p in pack.personas or ():
+            if _is_valid_auto_entity_term(p):
+                terms.append(str(p).strip())
+        terms.extend(_collect_metadata_entity_terms(pack.metadata))
+        for cap in pack.capsules or ():
+            terms.extend(_extract_clean_entity_terms_from_title(cap.title))
+
+    def _collect_from_faceted(fc: Optional[FacetedConceptConfig]) -> None:
+        if fc is None:
+            return
+        # [BUG FIX - FacetedConceptConfig.entities Mapping Schema (#042)]
+        # 1. Problem fixed: `FacetedConceptConfig.entities` is a `Dict[str, ConceptEntityCore]`
+        #    whose values expose `entity_id` and `anchor_aliases` (not a list of objects with
+        #    `canonical_name`/`aliases`), causing `AttributeError` when forging with `--concepts_pack`.
+        # 2. Resolution: Iterate `.values()` when `fc.entities` is a Mapping and collect
+        #    `anchor_aliases`, `aliases`, `canonical_name`, and `entity_id` safely.
+        # 3. Caveat: Keep `exclude_aliases` excluded from positive entity terms.
+        raw_ents = fc.entities.values() if isinstance(fc.entities, Mapping) else (fc.entities or ())
+        for ent in raw_ents:
+            if isinstance(ent, str):
+                if _is_valid_auto_entity_term(ent):
+                    terms.append(ent)
+                continue
+            for attr_name in ("canonical_name", "entity_id"):
+                val = getattr(ent, attr_name, None)
+                if isinstance(val, str) and _is_valid_auto_entity_term(val):
+                    terms.append(val)
+            for list_attr in ("anchor_aliases", "aliases"):
+                vals = getattr(ent, list_attr, None) or ()
+                for al in vals:
+                    if isinstance(al, str) and _is_valid_auto_entity_term(al):
+                        terms.append(al)
+
+    _collect_from_capsule_pack(capsule_pack_obj)
+    _collect_from_faceted(concepts_cfg)
+
+    if base_cfg is not None:
+        if base_cfg.name and _is_valid_auto_entity_term(base_cfg.name):
+            terms.extend(_extract_clean_entity_terms_from_title(base_cfg.name))
+        _collect_from_capsule_pack(base_cfg.capsule_pack)
+        _collect_from_faceted(base_cfg.faceted_concepts)
+        if base_cfg.concept_atlas is not None:
+            terms.extend(_collect_metadata_entity_terms(base_cfg.concept_atlas.metadata))
+            for entry in base_cfg.concept_atlas.entries or ():
+                terms.extend(_extract_clean_entity_terms_from_title(entry.capsule.title))
+        if base_cfg.attitude_pack is not None:
+            if base_cfg.attitude_pack.book_title:
+                terms.extend(_extract_clean_entity_terms_from_title(base_cfg.attitude_pack.book_title))
+            for pair in base_cfg.attitude_pack.pairs:
+                vs = str(pair.voice_source or "").strip()
+                if _is_valid_auto_entity_term(vs):
+                    terms.append(vs)
+
+    base_dir = _resolve_base_card_dir(base_card, base_cfg)
+    if base_dir is not None:
+        atlas_cfg_path = os.path.join(base_dir, "concepts", "concept_atlas_v2_config.json")
+        if os.path.isfile(atlas_cfg_path):
+            try:
+                with open(atlas_cfg_path, "r", encoding="utf-8") as f:
+                    atlas_json = json.load(f)
+                if isinstance(atlas_json, Mapping):
+                    terms.extend(_collect_metadata_entity_terms(atlas_json.get("metadata")))
+                    for item in atlas_json.get("entries") or ():
+                        if not isinstance(item, Mapping):
+                            continue
+                        cap_dict = item.get("capsule") if isinstance(item.get("capsule"), Mapping) else item
+                        if isinstance(cap_dict, Mapping):
+                            if cap_dict.get("title"):
+                                terms.extend(_extract_clean_entity_terms_from_title(str(cap_dict["title"])))
+                            terms.extend(_collect_metadata_entity_terms(cap_dict))
+                        terms.extend(_collect_metadata_entity_terms(item))
+            except Exception as exc:
+                logger.warning(f"Could not read base_card atlas config '{atlas_cfg_path}': {exc}")
+
+        capsules_jsonl_path = os.path.join(base_dir, "concepts", "capsules.jsonl")
+        if os.path.isfile(capsules_jsonl_path):
+            try:
+                with open(capsules_jsonl_path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        s = line.strip()
+                        if not s:
+                            continue
+                        rec = json.loads(s)
+                        if isinstance(rec, Mapping):
+                            if rec.get("title"):
+                                terms.extend(_extract_clean_entity_terms_from_title(str(rec["title"])))
+                            terms.extend(_collect_metadata_entity_terms(rec))
+            except Exception as exc:
+                logger.warning(f"Could not read base_card capsules '{capsules_jsonl_path}': {exc}")
+
+        att_jsonl_path = os.path.join(base_dir, "attitude", "scene_reply_pairs.jsonl")
+        if os.path.isfile(att_jsonl_path):
+            try:
+                with open(att_jsonl_path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        s = line.strip()
+                        if not s:
+                            continue
+                        rec = json.loads(s)
+                        if isinstance(rec, Mapping):
+                            vs = str(rec.get("voice_source") or "").strip()
+                            if _is_valid_auto_entity_term(vs):
+                                terms.append(vs)
+            except Exception as exc:
+                logger.warning(f"Could not read base_card attitude pairs '{att_jsonl_path}': {exc}")
+
+        asm_rep_path = os.path.join(base_dir, "assembly_report.json")
+        if os.path.isfile(asm_rep_path):
+            try:
+                with open(asm_rep_path, "r", encoding="utf-8") as f:
+                    asm_json = json.load(f)
+                if isinstance(asm_json, Mapping):
+                    extra_sec = asm_json.get("extra")
+                    if isinstance(extra_sec, Mapping):
+                        terms.extend(_collect_metadata_entity_terms(extra_sec))
+            except Exception as exc:
+                logger.warning(f"Could not read base_card assembly_report '{asm_rep_path}': {exc}")
+
+    return _dedup_terms(terms)
+
+
+def _collect_base_reply_negatives(
+    *,
+    ledger_obj: Optional[BookSoulLedger] = None,
+    attitude_pack_obj: Optional[AttitudeSceneReplyPack] = None,
+    base_card: Optional[Union[str, CartridgeRuntimeConfig]] = None,
+    base_cfg: Optional[CartridgeRuntimeConfig] = None,
+    max_base_replies: int = 60,
+    exclude_texts: Optional[Set[str]] = None,
+) -> List[str]:
+    """
+    Harvest up to `max_base_replies` unique non-empty `base_reply` strings from `ledger_obj`,
+    `attitude_pack_obj`, `base_cfg.attitude_pack`, or `<base_card>/attitude/scene_reply_pairs.jsonl`
+    for anti-cliché & bidirectional Style negative-suppression mining.
+    """
+    limit = max(0, int(max_base_replies))
+    if limit == 0:
+        return []
+    seen: Set[str] = set(exclude_texts or ())
+    harvested: List[str] = []
+
+    def _add_reply(raw: Any) -> bool:
+        br = str(raw or "").strip()
+        if br and br not in seen:
+            seen.add(br)
+            harvested.append(br)
+            return len(harvested) >= limit
+        return False
+
+    if ledger_obj is not None:
+        for entry in ledger_obj.entries:
+            if _add_reply(entry.base_reply):
+                return harvested
+
+    if attitude_pack_obj is not None:
+        for pair in attitude_pack_obj.pairs:
+            if _add_reply(pair.base_reply):
+                return harvested
+
+    if base_cfg is not None and base_cfg.attitude_pack is not None:
+        for pair in base_cfg.attitude_pack.pairs:
+            if _add_reply(pair.base_reply):
+                return harvested
+
+    base_dir = _resolve_base_card_dir(base_card, base_cfg)
+    if base_dir is not None:
+        att_jsonl_path = os.path.join(base_dir, "attitude", "scene_reply_pairs.jsonl")
+        if os.path.isfile(att_jsonl_path):
+            try:
+                with open(att_jsonl_path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        s = line.strip()
+                        if not s:
+                            continue
+                        rec = json.loads(s)
+                        if isinstance(rec, Mapping) and _add_reply(rec.get("base_reply")):
+                            return harvested
+            except Exception as exc:
+                logger.warning(f"Could not harvest base_reply from '{att_jsonl_path}': {exc}")
+
+    return harvested
+
+
 def _build_ledger_style_pairs(
     ledger_obj: BookSoulLedger,
     *,
     language: str,
     max_pairs: int = 120,
+    extra_entity_terms: Optional[Sequence[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Build zero-LLM, polarity-agnostic contrastive `(raw_quote, plain_neg)` style pairs directly
     from all verified `BookSoulLedger` entries (`len >= 12`, preserving book-wide prose rhythm
-    across positive, neutral, and negative quotes) paired cyclically against neutral factual text.
+    across positive, neutral, and negative quotes) paired cyclically against neutral factual text,
+    while auto-populating `entity_terms` from ledger metadata and voice sources.
     """
     quotes: List[str] = []
     seen_all: Set[str] = set()
@@ -471,14 +819,18 @@ def _build_ledger_style_pairs(
         }
         for idx, q in enumerate(quotes)
     ]
+    ledger_entities = _collect_ledger_entity_terms(ledger_obj)
+    if extra_entity_terms:
+        ledger_entities = _dedup_terms(list(ledger_entities) + list(extra_entity_terms))
     return {
         "pairs": pairs,
-        "entity_terms": [],
+        "entity_terms": ledger_entities,
         "language": language,
         "stats": {
             "source": "book_soul_ledger",
             "ledger_id": ledger_obj.ledger_id,
             "num_pairs": len(pairs),
+            "num_entity_terms": len(ledger_entities),
         },
     }
 
@@ -604,10 +956,13 @@ def forge_cartridge(
     chunk_overlap: int = 250,
     auto_download: bool = False,
     style_layer_roles: Optional[Mapping[int, str]] = None,
-    style_alpha: float = 0.65,
-    style_max_ratio: float = 0.09,
+    style_alpha: Optional[float] = None,
+    style_alpha_neg: Optional[float] = None,
+    style_max_ratio: Optional[float] = None,
     style_clamp_mode: Optional[str] = None,
     style_num_features: Optional[int] = None,
+    style_num_neg_features: Optional[int] = None,
+    style_max_pos_rate: Optional[float] = None,
     style_cliche_filter: Optional[bool] = None,
     style_cliche_texts: Optional[Sequence[str]] = None,
     cognition_alpha_pos: float = 2.8,
@@ -1124,6 +1479,19 @@ def forge_cartridge(
                 f"Slot 'concepts' CapsuleDataLinter failed (strict={bool(strict_capsule_lint)}): {issues}"
             )
 
+    # Merge auto-populated entity terms from book/ledger/attitude/capsules/base_card (#042)
+    auto_entities = _collect_auto_entity_terms(
+        book_title_hint=card_name,
+        ledger_obj=ledger_obj,
+        attitude_pack_obj=attitude_pack_obj,
+        capsule_pack_obj=capsule_pack_obj,
+        concepts_cfg=concepts_cfg,
+        base_card=base_card,
+        base_cfg=base_cfg,
+    )
+    if auto_entities:
+        merged_entities = _dedup_terms(list(merged_entities) + list(auto_entities))
+
     if extract_only:
         summary_path = os.path.join(eff_work_dir, "extraction_summary.json")
         summary = {
@@ -1355,10 +1723,24 @@ def forge_cartridge(
         ),
         allow_legacy_v2_0=False,
     )
+    eff_style_alpha = float(
+        style_alpha if style_alpha is not None else s1_defaults.get("alpha_pos", 0.85)
+    )
+    eff_style_alpha_neg = float(
+        style_alpha_neg if style_alpha_neg is not None else s1_defaults.get("alpha_neg", 0.75)
+    )
+    eff_style_max_ratio = float(
+        style_max_ratio if style_max_ratio is not None else s1_defaults.get("max_delta_ratio", 0.11)
+    )
     eff_style_num_features = int(
         style_num_features
         if style_num_features is not None
         else s1_defaults.get("num_features", 12)
+    )
+    eff_style_num_neg_features = int(
+        style_num_neg_features
+        if style_num_neg_features is not None
+        else s1_defaults.get("num_neg_features", 12)
     )
     eff_style_cliche_filter = bool(
         style_cliche_filter
@@ -1370,11 +1752,19 @@ def forge_cartridge(
     eff_style_max_target_median_ratio = float(s1_defaults.get("max_target_median_ratio", 1.65))
     eff_style_max_target_theta_ratio = float(s1_defaults.get("max_target_theta_ratio", 3.5))
     eff_style_target_quantile = float(s1_defaults.get("target_quantile", 0.65))
-    eff_style_max_pos_rate = float(s1_defaults.get("max_pos_rate", 0.08))
+    eff_style_max_pos_rate = float(
+        style_max_pos_rate
+        if style_max_pos_rate is not None
+        else s1_defaults.get("max_pos_rate", 0.12)
+    )
     eff_style_max_punct_hit_ratio = float(s1_defaults.get("max_punct_hit_ratio", 0.45))
     eff_style_max_cliche_rate = float(s1_defaults.get("max_cliche_rate", 0.035))
     eff_style_max_cliche_ratio = float(s1_defaults.get("max_cliche_ratio", 0.40))
     eff_style_cliche_penalty = float(s1_defaults.get("cliche_penalty", 3.0))
+    eff_style_max_neg_off_rate = float(s1_defaults.get("max_neg_off_rate", 0.02))
+    eff_style_max_neg_plain_rate = float(s1_defaults.get("max_neg_plain_rate", 0.03))
+    eff_style_min_neg_cliche_rate = float(s1_defaults.get("min_neg_cliche_rate", 0.02))
+    eff_style_neg_selectivity_min = float(s1_defaults.get("neg_selectivity_min", 2.5))
 
     if "style" in requested_slots and style_pairs_payload is not None:
         eff_cliche_texts: Optional[List[str]] = None
@@ -1385,17 +1775,15 @@ def forge_cartridge(
                 ]
             else:
                 eff_cliche_texts = list(get_default_cliche_register_texts(effective_lang))
-                if ledger_obj is not None:
-                    seen_cliche: Set[str] = set(eff_cliche_texts)
-                    added_base = 0
-                    for entry in ledger_obj.entries:
-                        br = str(entry.base_reply or "").strip()
-                        if br and br not in seen_cliche:
-                            seen_cliche.add(br)
-                            eff_cliche_texts.append(br)
-                            added_base += 1
-                            if added_base >= 40:
-                                break
+                base_replies = _collect_base_reply_negatives(
+                    ledger_obj=ledger_obj,
+                    attitude_pack_obj=attitude_pack_obj,
+                    base_card=base_card,
+                    base_cfg=base_cfg,
+                    max_base_replies=60,
+                    exclude_texts=set(eff_cliche_texts),
+                )
+                eff_cliche_texts.extend(base_replies)
 
         style_slices, style_rep = mine_style_slices_from_pairs(
             active_backend,
@@ -1406,6 +1794,8 @@ def forge_cartridge(
             entity_terms=merged_entities,
             layer_roles=eff_style_roles,
             num_features=eff_style_num_features,
+            num_neg_features=eff_style_num_neg_features,
+            alpha_neg=eff_style_alpha_neg,
             band_sigma=eff_style_band_sigma,
             max_pos_rate=eff_style_max_pos_rate,
             max_punct_hit_ratio=eff_style_max_punct_hit_ratio,
@@ -1415,6 +1805,10 @@ def forge_cartridge(
             max_cliche_rate=eff_style_max_cliche_rate,
             max_cliche_ratio=eff_style_max_cliche_ratio,
             cliche_penalty=eff_style_cliche_penalty,
+            max_neg_off_rate=eff_style_max_neg_off_rate,
+            max_neg_plain_rate=eff_style_max_neg_plain_rate,
+            min_neg_cliche_rate=eff_style_min_neg_cliche_rate,
+            neg_selectivity_min=eff_style_neg_selectivity_min,
             target_quantile=eff_style_target_quantile,
             max_target_median_ratio=eff_style_max_target_median_ratio,
             max_target_theta_ratio=eff_style_max_target_theta_ratio,
@@ -1429,6 +1823,9 @@ def forge_cartridge(
         inherited_roles: Dict[int, str] = {}
         inherited_b_dec = False
         inherited_style_clamp_mode: Optional[str] = None
+        inherited_style_alpha: Optional[float] = None
+        inherited_style_alpha_neg: Optional[float] = None
+        inherited_style_max_ratio: Optional[float] = None
         for l_idx, sls in sorted(base_cfg.layer_slices.items()):
             for sl in sls:
                 if sl.role.strip().lower() in ("style", "thought"):
@@ -1437,6 +1834,12 @@ def forge_cartridge(
                     inherited_b_dec = inherited_b_dec or bool(sl.apply_b_dec_to_input)
                     if inherited_style_clamp_mode is None and sl.clamp_mode:
                         inherited_style_clamp_mode = sl.clamp_mode
+                    if inherited_style_alpha is None:
+                        inherited_style_alpha = float(sl.alpha_pos)
+                    if inherited_style_alpha_neg is None:
+                        inherited_style_alpha_neg = float(sl.alpha_neg)
+                    if inherited_style_max_ratio is None and sl.max_delta_ratio is not None:
+                        inherited_style_max_ratio = float(sl.max_delta_ratio)
         if inherited_style:
             style_slices = inherited_style
             eff_style_roles = inherited_roles
@@ -1448,6 +1851,12 @@ def forge_cartridge(
                     )
                 except ValueError:
                     pass
+            if style_alpha is None and inherited_style_alpha is not None:
+                eff_style_alpha = inherited_style_alpha
+            if style_alpha_neg is None and inherited_style_alpha_neg is not None:
+                eff_style_alpha_neg = inherited_style_alpha_neg
+            if style_max_ratio is None and inherited_style_max_ratio is not None:
+                eff_style_max_ratio = inherited_style_max_ratio
 
     s2_defaults = forge_defaults.get("slot2_cognition") or {}
     s3_defaults = forge_defaults.get("slot3_attitude") or {}
@@ -1987,9 +2396,15 @@ def forge_cartridge(
         "slot2_projected_quotes_count": slot2_projected_quotes_count,
         "slot1_style": {
             "clamp_mode": eff_style_clamp_mode,
-            "alpha_pos": float(style_alpha),
-            "max_delta_ratio": float(style_max_ratio),
+            "alpha_pos": float(eff_style_alpha),
+            "alpha_neg": float(eff_style_alpha_neg),
+            "max_delta_ratio": float(eff_style_max_ratio),
             "num_features": int(eff_style_num_features),
+            "num_neg_features": int(eff_style_num_neg_features),
+            "max_pos_rate": float(eff_style_max_pos_rate),
+            "max_neg_off_rate": float(eff_style_max_neg_off_rate),
+            "max_neg_plain_rate": float(eff_style_max_neg_plain_rate),
+            "neg_selectivity_min": float(eff_style_neg_selectivity_min),
             "cliche_filter_enabled": bool(eff_style_cliche_filter),
         },
         "mining_reports": mining_reports,
@@ -2016,8 +2431,9 @@ def forge_cartridge(
         apply_b_dec_by_section=apply_b_dec_by_section,
         clamp_mode="group_b_threshold_band",
         style_clamp_mode=eff_style_clamp_mode,
-        style_alpha=float(style_alpha),
-        style_max_ratio=float(style_max_ratio),
+        style_alpha=float(eff_style_alpha),
+        style_alpha_neg=float(eff_style_alpha_neg),
+        style_max_ratio=float(eff_style_max_ratio),
         cognition_alpha_pos=float(cognition_alpha_pos),
         cognition_alpha_neg=float(cognition_alpha_neg),
         cognition_max_ratio=float(cognition_max_ratio),
@@ -2382,8 +2798,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max_rep4", type=float, default=0.02, help="Max 4-gram repetition rate (default: 0.02)")
     parser.add_argument("--entity_terms", default=None, help="Optional comma-separated or file path entity terms")
     parser.add_argument("--max_chunks", type=int, default=None, help="Optional cap on number of book chunks")
-    parser.add_argument("--style_alpha", type=float, default=0.65, help="Style slot positive alpha gain (default: 0.65)")
-    parser.add_argument("--style_max_ratio", type=float, default=0.09, help="Style slot max_delta_ratio cap (default: 0.09)")
+    parser.add_argument("--style_alpha", type=float, default=None, help="Style slot positive alpha gain (default: config/0.85)")
+    parser.add_argument("--style_alpha_neg", type=float, default=None, help="Style slot negative suppression alpha gain (default: config/0.75)")
+    parser.add_argument("--style_max_ratio", type=float, default=None, help="Style slot max_delta_ratio cap (default: config/0.11)")
     parser.add_argument(
         "--style_clamp_mode",
         choices=["group_a_active_only", "group_b_threshold_band"],
@@ -2394,7 +2811,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--style_num_features",
         type=int,
         default=None,
-        help="Optional Style slot SAE feature count per layer (default: config/12)",
+        help="Optional Style slot positive SAE feature count per layer (default: config/12)",
+    )
+    parser.add_argument(
+        "--style_num_neg_features",
+        type=int,
+        default=None,
+        help="Optional Style slot negative suppression SAE feature count per layer (default: config/12)",
+    )
+    parser.add_argument(
+        "--style_max_pos_rate",
+        type=float,
+        default=None,
+        help="Optional Style slot max positive firing rate guard (default: config/0.12)",
     )
     parser.add_argument(
         "--no_style_cliche_filter",
@@ -2475,9 +2904,12 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         entity_terms=args.entity_terms,
         max_chunks=args.max_chunks,
         style_alpha=args.style_alpha,
+        style_alpha_neg=args.style_alpha_neg,
         style_max_ratio=args.style_max_ratio,
         style_clamp_mode=args.style_clamp_mode,
         style_num_features=args.style_num_features,
+        style_num_neg_features=args.style_num_neg_features,
+        style_max_pos_rate=args.style_max_pos_rate,
         style_cliche_filter=(False if args.no_style_cliche_filter else None),
         cognition_alpha_pos=args.cognition_alpha_pos,
         cognition_alpha_neg=args.cognition_alpha_neg,

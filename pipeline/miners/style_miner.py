@@ -48,6 +48,7 @@ from pipeline.libs.text_utils import (
     resolve_book_language,
     resolve_book_path,
 )
+from pipeline.miners.attitude.d_off_bank import get_d_off_objective_prompts
 from pipeline.miners.soul_assembler import (
     find_entity_contaminated_features,
     find_punctuation_dominated_features,
@@ -177,6 +178,81 @@ DEFAULT_PLAIN_NEG_EN: Tuple[str, ...] = (
     "Friday afternoon laboratory sessions have been moved from building four to the north science wing.",
     "Internal network maintenance will begin Sunday at two in the morning and last roughly forty-five minutes.",
 )
+
+
+# Multi-sentence technical, code, and science explanation guard corpora (24 ZH / 18 EN)
+# used alongside `D_off` prompts to keep generic modern explanation features OUT of Slot 1
+# `W_enc_neg` (zero overlap with Go `sync.Mutex`/`RWMutex` or atmospheric scattering/sky/sunset).
+DEFAULT_TECH_EXPLAIN_GUARD_ZH: Tuple[str, ...] = (
+    "TCP 协议在建立连接时需要经过三次握手，先由客户端发送带有初始序列号的 `SYN` 报文，服务端回复 `SYN-ACK`，最后客户端再确认 `ACK`。进入数据传输阶段后，拥塞控制通过慢启动、拥塞避免和快速重传动态调整拥塞窗口 `cwnd`，避免网络链路因突发流量发生持续丢包。",
+    "相比 HTTP/1.1 容易在单条连接上触发队头阻塞，HTTP/2 引入了二进制分帧层与多路复用机制。多个请求与响应被拆分为带有 `stream_id` 的独立帧，可以在同一条 TCP 连接上交错收发，同时借助 HPACK 头部压缩显著降低重复传输开销。",
+    "在关系型数据库中，B+ 树索引将所有完整数据行或主键值保存在叶子节点，并通过双向链表串联叶子页以加速范围扫描。查询优化器在生成执行计划时会结合索引选择性与基数估算，决定走索引查找还是全表扫描；如果过滤条件破坏了联合索引的最左前缀顺序，索引往往无法直接命中。",
+    "Linux 操作系统通过虚拟内存子系统为每个进程提供独立的地址空间，CPU 内的 MMU 借助多级页表和 TLB 缓存完成虚拟页号到物理页帧的映射。当进程访问尚未加载到物理内存的页面时会触发缺页中断，内核随后按需分配内存页或从磁盘交换区读入数据。",
+    "Python 的 `asyncio` 基于单线程事件循环调度协程，适用于高并发网络 I/O 场景。当某个协程执行 `await sock.recv(4096)` 遇到等待时，它会主动让出控制权给事件循环，由底层 `epoll` 或 `kqueue` 通知就绪描述符后再恢复执行；但若在协程中直接运行耗时 CPU 计算，则会阻塞整个循环。",
+    "二分查找要求输入序列严格保持有序，每次迭代通过比较中间元素 `arr[mid]` 与目标值，将搜索区间缩小一半，因此时间复杂度为 `O(log n)`。实际编码中建议使用 `mid = left + (right - left) // 2` 防止整型溢出，并明确闭区间或左闭右开的不变式以避免边界死循环。",
+    "与适合随机点查的 B+ 树不同，LSM-Tree 先把写入顺序追加到预写日志 WAL 与内存中的 MemTable，待容量达阈值后再刷盘生成不可变的 SSTable 文件。后台 Compaction 进程会定期归并多层 SSTable、清理过期覆盖版本，从而在写密集型存储引擎中换取更高的磁盘顺序吞吐。",
+    "绿色植物的光合作用发生在叶绿体中，可分为光反应与碳反应两个阶段。光反应在类囊体膜上吸收光能，将水分子裂解并生成 ATP、NADPH 和氧气；随后的卡尔文循环在叶绿体基质中利用这些高能载体固定二氧化碳，最终合成三碳糖等有机物。",
+    "板块构造理论认为，地球岩石圈由若干刚性板块组成，它们漂浮在塑性较强的软流圈之上缓慢移动。当密度较大的大洋板块在聚合边界向大陆板块下方俯冲时，不仅会形成深海海沟，还会因含水矿物脱水降低地幔熔点而诱发岛弧岩浆活动。",
+    "热力学第二定律指出，孤立系统的总熵不会自发减少，热量只能自发从高温热源流向低温热源。理想卡诺热机的最高热效率由公式 `eta = 1 - T_c / T_h` 决定，其中 `T_c` 与 `T_h` 均须采用开尔文绝对温标，因此任何实际热机都无法将吸收的热量百分之百转化为机械功。",
+    "在现代密码学应用中，SHA-256 属于不可逆的密码学哈希函数，主要用于数据完整性校验和数字签名摘要；而 AES-GCM 属于带认证的对称分组加密模式，可同时提供机密性与防篡改校验。部署 AES-GCM 时必须确保同一密钥下 `nonce` 绝不重复，否则会直接破坏密文安全性。",
+    "Docker 容器并非完整的硬件虚拟机，而是借助 Linux 内核的 `namespace` 实现进程树、网络栈与挂载点隔离，再配合 `cgroups` 限制 CPU 配额和内存上限。镜像采用只读联合文件系统分层存储，启动容器时只需在顶部叠加一层可写层，因此启动延迟通常在毫秒级。",
+    "下面用表格对比常见配置格式的核心特性：\n| 格式 | 支持注释 | 原生数据类型 | 典型适用场景 |\n| --- | --- | --- | --- |\n| `JSON` | 否 | 字符串/数值/布尔/数组/对象 | API 报文与机器交换 |\n| `YAML` | 是 | 含日期与锚点引用 | 容器编排与服务配置 |\n| `TOML` | 是 | 强类型标量与表 | 包管理与项目清单 |",
+    "Git 的底层对象模型是一个内容寻址的有向无环图（DAG），每个 `commit` 对象都记录了父提交哈希、根树 `tree` 哈希以及作者元数据。执行三方合并时，Git 会先定位两条分支的最近公共祖先，再分别比对各自变更并尝试自动整合。",
+    "当主机发起一次域名解析时，本地递归解析器会先检查内存缓存及 `TTL` 是否过期。若未命中缓存，它将依次向根域名服务器、顶级域服务器和权威域名服务器发起迭代查询，最终获取 `A` 或 `AAAA` 记录并返回给调用方。",
+    "自动垃圾回收器主要分为引用计数、标记清除与分代回收三类策略。分代回收基于“大多数对象朝生夕死”的弱分代假说，将堆空间划分为新生代和老年代，对新生代采用高频复制算法，对老年代则按需触发标记整理，以平衡吞吐量与停顿时间。",
+    "现代超标量处理器通过流水线与乱序执行提升指令级并行度，同时依赖硬件分支预测器提前取指译码。一旦发生分支预测失败，处理器必须清空流水线中的投机执行指令，带来十余个时钟周期的惩罚；此外，尽量保证内存访问具备空间局部性可显著提高 L1/L2 缓存命中率。",
+    "数据库多版本并发控制（MVCC）通过为每行记录维护创建事务号与删除事务号，使读操作在快照视图下无需阻塞写操作。在 `READ COMMITTED` 与 `REPEATABLE READ` 隔离级别之间，核心区别在于事务内每次语句执行是否重新生成一致性读视图。",
+    "训练深度神经网络时，反向传播算法依据微积分链式法则从输出层逐层计算损失函数对各参数的梯度。针对深层网络常见的梯度爆炸或消失问题，工程上常结合残差连接、层归一化 `LayerNorm` 以及梯度范数裁剪 `clip_grad_norm_` 来稳定优化轨迹。",
+    "远距离交流输电普遍采用升压变压器将电压提升至数百千伏，因为传输相同有功功率 `P = U * I` 时，提高电压可以成倍减小线路电流 `I`。由于导线发热损耗与电流平方成正比（`P_loss = I^2 * R`），高压输电能够大幅降低长距离线路能量损失。",
+    "人体适应性免疫系统由 T 淋巴细胞和 B 淋巴细胞协同构成，前者主要负责识别被感染细胞并执行细胞免疫，后者在抗原刺激下分化为浆细胞分泌特异性抗体。初次免疫应答结束后保留下来的记忆细胞，能在同一病原体再次入侵时迅速启动更强、更快的二次应答。",
+    "分布式一致性算法 Raft 将节点划分为 Leader、Follower 与 Candidate 三种角色，所有日志写入必须先由 Leader 追加并复制到多数派节点后才能提交。如果 Follower 在选举超时时间内未收到心跳，它会递增任期号 `term` 并发起新一轮投票选举。",
+    "Web 缓存体系依赖 HTTP 响应头中的 `Cache-Control` 和校验字段 `ETag` 协同工作。当强缓存的 `max-age` 过期后，浏览器会携带 `If-None-Match` 向源站发起条件请求；若资源未发生变化，服务端只需返回 `304 Not Modified` 而不必重传响应体。",
+    "现代编译器的前端先将源码词法分析与语法解析为抽象语法树（AST），随后在中间表示阶段转换为静态单赋值形式（SSA）。在 SSA 形式下每个变量仅被赋值一次，数据流依赖清晰明确，从而极大简化了常量传播、死代码消除与寄存器分配等优化通道。",
+)
+
+DEFAULT_TECH_EXPLAIN_GUARD_EN: Tuple[str, ...] = (
+    "A TCP connection opens with a three-way handshake: the client sends a `SYN` segment with its initial sequence number, the server replies with `SYN-ACK`, and the client completes setup with `ACK`. Once established, congestion control dynamically adjusts `cwnd` through slow start, congestion avoidance, and fast retransmit to keep packet loss bounded.",
+    "Unlike HTTP/1.1, which can suffer from application-level head-of-line blocking on a single socket, HTTP/2 introduces a binary framing layer and stream multiplexing. Multiple requests and responses are split into frames tagged by `stream_id` over one TCP connection while HPACK compresses repeated headers.",
+    "Relational databases typically organize secondary indexes as B+ trees where all row pointers reside in linked leaf pages for efficient range scans. The query planner estimates selectivity and cardinality to pick between an index lookup and a sequential scan, and skipping the leading column of a composite index usually prevents an index seek.",
+    "Linux provides each process with an isolated virtual address space mapped onto physical frames through multi-level page tables cached in the CPU TLB. Accessing an unmapped page triggers a page fault interrupt, allowing the kernel to allocate zeroed memory lazily or read backed pages from storage.",
+    "Python `asyncio` schedules coroutines cooperatively on a single-threaded event loop suited for high-concurrency network I/O. When a coroutine awaits non-blocking socket readability, control yields back to `epoll` or `kqueue`, whereas running heavy CPU-bound loops directly inside a coroutine stalls every pending task.",
+    "Binary search requires a strictly sorted sequence and halves the candidate interval on every iteration, yielding `O(log n)` worst-case comparisons. Computing `mid = left + (right - left) // 2` avoids integer overflow in fixed-width languages, and maintaining a clear loop invariant prevents off-by-one termination bugs.",
+    "Write-heavy storage engines often adopt LSM-Trees instead of in-place B+ tree updates by appending writes to a WAL and an in-memory MemTable before flushing immutable SSTables. Background compaction merges sorted runs across levels and reclaims shadowed keys, trading extra read amplification for sequential disk throughput.",
+    "Photosynthesis inside plant chloroplasts consists of light-dependent reactions on thylakoid membranes and the Calvin cycle in the stroma. Light energy splits water to release oxygen and synthesize ATP and NADPH, which then drive carbon fixation into three-carbon sugars.",
+    "According to plate tectonics, rigid lithospheric plates move slowly atop the ductile asthenosphere. Where dense oceanic crust subducts beneath a continental margin, dehydration of the descending slab lowers mantle melting temperatures, generating deep trenches and volcanic arcs.",
+    "The second law of thermodynamics states that total entropy in an isolated system never decreases spontaneously. An ideal Carnot engine operating between absolute Kelvin reservoirs `T_h` and `T_c` has maximum efficiency `eta = 1 - T_c / T_h`, setting a strict physical upper bound on heat-to-work conversion.",
+    "SHA-256 is an irreversible cryptographic hash function suited for integrity verification and digital signatures, whereas AES-GCM provides authenticated symmetric encryption covering both confidentiality and tamper detection. Reusing a `nonce` under the same AES-GCM key breaks authenticity and leaks plaintext XORs.",
+    "Linux containers isolate workloads using kernel `namespace` boundaries for PIDs, mounts, and networking while enforcing CPU and memory quotas via `cgroups`. Container images stack read-only filesystem layers beneath a thin writable layer, enabling sub-second startup without hypervisor overhead.",
+    "Key tradeoffs across common configuration formats:\n| Format | Comments | Native Types | Typical Use |\n| --- | --- | --- | --- |\n| `JSON` | No | Strings/Numbers/Arrays/Objects | API payloads |\n| `YAML` | Yes | Rich scalars and anchors | Orchestration manifests |\n| `TOML` | Yes | Strict scalars and tables | Package metadata |",
+    "Git stores repository history as a content-addressed DAG where each `commit` references its parent hashes and root `tree` snapshot. During a three-way merge, Git locates the merge base and applies diffs from both branches relative to that common ancestor.",
+    "When a host queries a hostname, the local recursive resolver first checks cached records against their `TTL`. On a cache miss, it performs iterative lookups across root, TLD, and authoritative nameservers until retrieving the matching `A` or `AAAA` record.",
+    "Generational garbage collectors exploit the weak generational hypothesis that most allocated objects become unreachable quickly. Separating the heap into young and old generations allows fast copying sweeps for short-lived objects while reserving mark-compact pauses for long-lived data.",
+    "Database MVCC assigns transaction timestamps to row versions so readers inspect a consistent snapshot without blocking concurrent writers. The primary difference between `READ COMMITTED` and `REPEATABLE READ` lies in whether each statement refreshes its snapshot or reuses the transaction-start view.",
+    "Compiler frontends parse source code into an AST and lower it into Static Single Assignment (SSA) intermediate representation. Because every SSA variable has exactly one definition site, passes such as constant propagation, dead-code elimination, and register allocation become straightforward dataflow analyses.",
+)
+
+
+def get_default_tech_explain_guard_texts(language: str = "zh") -> List[str]:
+    """Return built-in multi-sentence technical/code/science explanation guard paragraphs."""
+    lang = str(language or "zh").strip().lower()
+    if lang == "en":
+        return list(DEFAULT_TECH_EXPLAIN_GUARD_EN)
+    return list(DEFAULT_TECH_EXPLAIN_GUARD_ZH)
+
+
+def build_style_off_guard_texts(lang: str = "zh") -> List[str]:
+    """
+    Build the `D_off` + technical/code/science explanation guard corpus used to keep generic
+    modern explanation features out of Slot 1 `W_enc_neg`.
+    """
+    eff_lang = "en" if str(lang or "zh").strip().lower() == "en" else "zh"
+    d_off_prompts = [
+        str(rec.get("prompt") or "").strip()
+        for rec in get_d_off_objective_prompts(language=eff_lang)
+        if str(rec.get("prompt") or "").strip()
+    ]
+    tech_explain = get_default_tech_explain_guard_texts(eff_lang)
+    return list(dict.fromkeys(d_off_prompts + tech_explain))
 
 
 def get_default_cliche_register_texts(language: str = "zh") -> List[str]:
@@ -452,9 +528,11 @@ def mine_style_slices_from_pairs(
     entity_terms: Sequence[str] = (),
     layer_roles: Optional[Mapping[int, str]] = None,
     num_features: int = 12,
+    num_neg_features: int = 12,
+    alpha_neg: float = 0.75,
     band_sigma: float = 0.50,
     min_pos_rate: float = 0.03,
-    max_pos_rate: float = 0.08,
+    max_pos_rate: float = 0.12,
     max_neg_rate: float = 0.25,
     max_punct_hit_ratio: float = 0.45,
     skip_prefix: int = 2,
@@ -464,6 +542,11 @@ def mine_style_slices_from_pairs(
     max_cliche_rate: float = 0.035,
     max_cliche_ratio: float = 0.40,
     cliche_penalty: float = 3.0,
+    off_guard_texts: Optional[Sequence[str]] = None,
+    max_neg_off_rate: float = 0.02,
+    max_neg_plain_rate: float = 0.03,
+    min_neg_cliche_rate: float = 0.02,
+    neg_selectivity_min: float = 2.5,
     target_quantile: float = 0.65,
     max_target_median_ratio: float = 1.65,
     max_target_theta_ratio: float = 3.5,
@@ -471,12 +554,13 @@ def mine_style_slices_from_pairs(
 ) -> Tuple[Dict[int, Dict[str, np.ndarray]], Dict[str, Any]]:
     """
     Extract hidden activations on `backend` for contrastive style `pairs`, blacklist
-    entity-contaminated features, optionally extract anti-cliché negative-register
-    activations, and mine per-layer Style SAE slices:
+    entity-contaminated and punctuation-dominated features, optionally extract anti-cliché
+    negative-register activations, and mine per-layer bidirectional (`+k_pos / -k_neg`)
+    Style SAE slices:
       - Partitioned SAEs (`0 < sae.d_content < sae.d_sae`, e.g. PP-MSAE `B_delta`):
         calls `mine_pp_msae_style_slice`.
       - Full-partition SAEs (`sae.d_content == 0`, e.g. English `Qwen-Scope`):
-        calls `mine_bidirectional_slot_slice(..., role="style", num_pos=num_features, num_neg=0, include_sensitivity_G=False)`.
+        calls `mine_bidirectional_slot_slice(..., role="style", num_pos=num_features, num_neg=num_neg_features, include_sensitivity_G=False)`.
     """
     if not sae_by_layer:
         raise ValueError("sae_by_layer must be non-empty for mine_style_slices_from_pairs.")
@@ -502,6 +586,15 @@ def mine_style_slices_from_pairs(
             else get_default_cliche_register_texts(language)
         )
         eff_cliche_texts = [str(t).strip() for t in raw_cliche if str(t or "").strip()]
+
+    eff_off_guard_texts: List[str] = []
+    if int(num_neg_features) > 0 and eff_cliche_texts:
+        raw_off = (
+            list(off_guard_texts)
+            if off_guard_texts is not None
+            else build_style_off_guard_texts(language)
+        )
+        eff_off_guard_texts = [str(t).strip() for t in raw_off if str(t or "").strip()]
 
     backend.remove_hooks(model)
     slices_by_layer: Dict[int, Dict[str, np.ndarray]] = {}
@@ -547,6 +640,7 @@ def mine_style_slices_from_pairs(
         neg_acts = np.concatenate(neg_seqs, axis=0)
 
         cliche_acts: Optional[np.ndarray] = None
+        cliche_items_list: List[LayerActivationItem] = []
         if eff_cliche_texts:
             cliche_items = backend.extract_layer_activations(
                 model=model,
@@ -557,14 +651,37 @@ def mine_style_slices_from_pairs(
                 pooling="none",
             )
             if isinstance(cliche_items, list):
+                cliche_items_list = list(cliche_items)
                 cliche_seqs = [
                     _trim_seq_prefix(it.hidden_states, skip_prefix)
-                    for it in cliche_items
+                    for it in cliche_items_list
                     if it.hidden_states.shape[0] > 0
                 ]
                 cliche_seqs = [s for s in cliche_seqs if s.shape[0] > 0]
                 if cliche_seqs:
                     cliche_acts = np.concatenate(cliche_seqs, axis=0)
+
+        off_guard_acts: Optional[np.ndarray] = None
+        off_guard_items_list: List[LayerActivationItem] = []
+        if eff_off_guard_texts:
+            off_guard_items = backend.extract_layer_activations(
+                model=model,
+                tokenizer=tokenizer,
+                texts=eff_off_guard_texts,
+                target_layer=layer_idx,
+                exclude_special_tokens=True,
+                pooling="none",
+            )
+            if isinstance(off_guard_items, list):
+                off_guard_items_list = list(off_guard_items)
+                off_seqs = [
+                    _trim_seq_prefix(it.hidden_states, skip_prefix)
+                    for it in off_guard_items_list
+                    if it.hidden_states.shape[0] > 0
+                ]
+                off_seqs = [s for s in off_seqs if s.shape[0] > 0]
+                if off_seqs:
+                    off_guard_acts = np.concatenate(off_seqs, axis=0)
 
         is_partitioned = 0 < int(sae.d_content) < int(sae.d_sae)
         part_range = (int(sae.d_content), int(sae.d_sae)) if is_partitioned else (0, int(sae.d_sae))
@@ -572,7 +689,7 @@ def mine_style_slices_from_pairs(
         if clean_entities:
             forbidden |= find_entity_contaminated_features(
                 sae,
-                list(pos_items) + list(neg_items),
+                list(pos_items) + list(neg_items) + cliche_items_list,
                 tokenizer,
                 clean_entities,
                 skip_prefix=skip_prefix,
@@ -582,7 +699,7 @@ def mine_style_slices_from_pairs(
         if float(max_punct_hit_ratio) > 0.0:
             punct_forbidden = find_punctuation_dominated_features(
                 sae,
-                list(pos_items),
+                list(pos_items) + cliche_items_list + off_guard_items_list,
                 tokenizer,
                 skip_prefix=skip_prefix,
                 max_punct_hit_ratio=float(max_punct_hit_ratio),
@@ -596,15 +713,22 @@ def mine_style_slices_from_pairs(
                 pos_acts,
                 neg_acts,
                 num_features=int(num_features),
+                num_neg_features=int(num_neg_features),
+                alpha_neg=float(alpha_neg),
                 band_sigma=float(band_sigma),
                 min_pos_rate=float(min_pos_rate),
                 max_pos_rate=float(max_pos_rate),
                 max_neg_rate=float(max_neg_rate),
                 forbidden_indices=forbidden,
                 cliche_acts=cliche_acts,
+                off_guard_acts=off_guard_acts,
                 max_cliche_rate=float(max_cliche_rate),
                 max_cliche_ratio=float(max_cliche_ratio),
                 cliche_penalty=float(cliche_penalty),
+                max_neg_off_rate=float(max_neg_off_rate),
+                max_neg_plain_rate=float(max_neg_plain_rate),
+                min_neg_cliche_rate=float(min_neg_cliche_rate),
+                neg_selectivity_min=float(neg_selectivity_min),
                 target_quantile=float(target_quantile),
                 max_target_median_ratio=float(max_target_median_ratio),
                 max_target_theta_ratio=float(max_target_theta_ratio),
@@ -619,16 +743,23 @@ def mine_style_slices_from_pairs(
                 layer=layer_idx,
                 role="style",
                 num_pos=int(num_features),
-                num_neg=0,
+                num_neg=int(num_neg_features),
+                alpha_neg=float(alpha_neg),
                 band_sigma=float(band_sigma),
                 include_sensitivity_G=False,
                 min_pos_rate=float(min_pos_rate),
+                max_pos_rate=float(max_pos_rate),
                 max_neg_rate=float(max_neg_rate),
                 forbidden_indices=forbidden,
                 cliche_acts=cliche_acts,
+                off_guard_acts=off_guard_acts,
                 max_cliche_rate=float(max_cliche_rate),
                 max_cliche_ratio=float(max_cliche_ratio),
                 cliche_penalty=float(cliche_penalty),
+                max_neg_off_rate=float(max_neg_off_rate),
+                max_neg_plain_rate=float(max_neg_plain_rate),
+                min_neg_cliche_rate=float(min_neg_cliche_rate),
+                neg_selectivity_min=float(neg_selectivity_min),
                 target_quantile=float(target_quantile),
                 max_target_median_ratio=float(max_target_median_ratio),
                 max_target_theta_ratio=float(max_target_theta_ratio),
@@ -642,6 +773,7 @@ def mine_style_slices_from_pairs(
         rep["punct_blacklisted_count"] = len(punct_forbidden)
         rep["blacklisted_count"] = len(forbidden)
         rep["cliche_texts_count"] = len(eff_cliche_texts)
+        rep["off_guard_texts_count"] = len(eff_off_guard_texts)
         slices_by_layer[layer_idx] = slice_tensors
         layer_reports[str(layer_idx)] = rep
 
@@ -652,6 +784,10 @@ def mine_style_slices_from_pairs(
         "entity_terms": clean_entities,
         "cliche_filter_enabled": bool(cliche_filter_enabled),
         "cliche_texts_count": len(eff_cliche_texts),
+        "off_guard_texts_count": len(eff_off_guard_texts),
+        "num_neg_features": int(num_neg_features),
+        "alpha_neg": float(alpha_neg),
+        "max_neg_off_rate": float(max_neg_off_rate),
         "by_layer": layer_reports,
     }
     return slices_by_layer, summary_report
@@ -933,10 +1069,14 @@ __all__ = [
     "DEFAULT_CLICHE_REGISTER_ZH",
     "DEFAULT_PLAIN_NEG_EN",
     "DEFAULT_PLAIN_NEG_ZH",
+    "DEFAULT_TECH_EXPLAIN_GUARD_EN",
+    "DEFAULT_TECH_EXPLAIN_GUARD_ZH",
     "StyleMiner",
     "build_arg_parser",
+    "build_style_off_guard_texts",
     "get_default_cliche_register_texts",
     "get_default_plain_neg_texts",
+    "get_default_tech_explain_guard_texts",
     "main",
     "mine_style_pairs_from_book",
     "mine_style_slices_from_pairs",

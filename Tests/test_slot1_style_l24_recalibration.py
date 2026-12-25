@@ -249,15 +249,17 @@ class TestSlot1ConfigRecalibration037(unittest.TestCase):
         s1 = forge_cfg["slot1_style"]
         self.assertEqual(s1["layers"], [24])
         self.assertEqual(s1["clamp_mode"], "group_a_active_only")
-        self.assertAlmostEqual(s1["alpha_pos"], 0.65)
-        self.assertAlmostEqual(s1["max_delta_ratio"], 0.09)
+        self.assertAlmostEqual(s1["alpha_pos"], 0.85)
+        self.assertAlmostEqual(s1["alpha_neg"], 0.75)
+        self.assertAlmostEqual(s1["max_delta_ratio"], 0.11)
         self.assertEqual(s1["num_features"], 12)
+        self.assertEqual(s1["num_neg_features"], 12)
         self.assertAlmostEqual(s1["target_quantile"], 0.65)
         self.assertAlmostEqual(s1["band_sigma"], 0.50)
         self.assertAlmostEqual(s1["max_band_theta_ratio"], 0.45)
         self.assertAlmostEqual(s1["max_target_median_ratio"], 1.65)
         self.assertAlmostEqual(s1["max_target_theta_ratio"], 3.5)
-        self.assertAlmostEqual(s1["max_pos_rate"], 0.08)
+        self.assertAlmostEqual(s1["max_pos_rate"], 0.12)
         self.assertAlmostEqual(s1["max_punct_hit_ratio"], 0.45)
         self.assertTrue(s1["cliche_filter_enabled"])
         self.assertAlmostEqual(s1["max_cliche_rate"], 0.035)
@@ -422,9 +424,10 @@ class TestStyleMinerAntiClicheAndGuards037(unittest.TestCase):
             num_features=3,
             language="zh",
         )
-        # 3 calls: pos, neg, and default 32-sentence ZH cliché bank
-        self.assertEqual(len(backend_zh.calls), 3)
+        # 4 calls: pos, neg, default 32-sentence ZH cliché bank, and D_off + tech explanation guard
+        self.assertEqual(len(backend_zh.calls), 4)
         self.assertEqual(backend_zh.calls[2]["count"], 32)
+        self.assertGreaterEqual(backend_zh.calls[3]["count"], 84)
         self.assertTrue(rep_zh["cliche_filter_enabled"])
         self.assertTrue(rep_zh["by_layer"]["24"]["cliche_filter_applied"])
         # Cliché dim 0 -> feat 12 must be rejected; pure style dims 1,2,3 -> feats 13,14,15 selected
@@ -446,8 +449,9 @@ class TestStyleMinerAntiClicheAndGuards037(unittest.TestCase):
             num_features=2,
             language="en",
         )
-        self.assertEqual(len(backend_en.calls), 3)
+        self.assertEqual(len(backend_en.calls), 4)
         self.assertEqual(backend_en.calls[2]["count"], 24)
+        self.assertGreaterEqual(backend_en.calls[3]["count"], 78)
 
         # Disabled cliché filter -> only 2 calls (pos + neg)
         backend_off = _MockActivationBackend(d_model=12)
@@ -610,9 +614,10 @@ class TestAssemblerAndForgeRecalibration037(unittest.TestCase):
             self.assertEqual(manifest["style"]["layers"], [24])
             self.assertEqual(manifest["style"]["layer_roles"], {"24": "style"})
             self.assertEqual(manifest["style"]["clamp_mode"], "group_a_active_only")
-            self.assertAlmostEqual(manifest["style"]["alpha_pos_by_layer"]["24"], 0.65)
-            self.assertAlmostEqual(manifest["style"]["max_delta_ratio"], 0.09)
-            self.assertAlmostEqual(manifest["style"]["max_delta_ratio_by_layer"]["24"], 0.09)
+            self.assertAlmostEqual(manifest["style"]["alpha_pos_by_layer"]["24"], 0.85)
+            self.assertAlmostEqual(manifest["style"]["alpha_neg_by_layer"]["24"], 0.75)
+            self.assertAlmostEqual(manifest["style"]["max_delta_ratio"], 0.11)
+            self.assertAlmostEqual(manifest["style"]["max_delta_ratio_by_layer"]["24"], 0.11)
             # Global L24 headroom preserved for Slot 3 coexistence
             self.assertAlmostEqual(manifest["max_delta_ratio_by_layer"]["24"], 0.22)
             self.assertEqual(manifest["attitude"]["preferred_layer_hook_order"], "style_before_attitude")
@@ -622,7 +627,8 @@ class TestAssemblerAndForgeRecalibration037(unittest.TestCase):
             sl24 = reloaded.layer_slices[24][0]
             self.assertEqual(sl24.role, "style")
             self.assertEqual(sl24.clamp_mode, "group_a_active_only")
-            self.assertAlmostEqual(sl24.alpha_pos, 0.65, places=6)
+            self.assertAlmostEqual(sl24.alpha_pos, 0.85, places=6)
+            self.assertAlmostEqual(sl24.alpha_neg, 0.75, places=6)
             self.assertFalse(sl24.apply_b_dec_to_input)
             self.assertIsNotNone(reloaded.slot3_attitude_bank)
 
@@ -638,10 +644,12 @@ class TestAssemblerAndForgeRecalibration037(unittest.TestCase):
     def test_forge_cli_defaults_base_card_l18_drop_and_zero_llm_ledger_style(self):
         parser = FORGE_MOD.build_arg_parser()
         args_default = parser.parse_args(["--book", "b.txt", "--output_dir", "out"])
-        self.assertAlmostEqual(args_default.style_alpha, 0.65)
-        self.assertAlmostEqual(args_default.style_max_ratio, 0.09)
+        self.assertIsNone(args_default.style_alpha)
+        self.assertIsNone(args_default.style_alpha_neg)
+        self.assertIsNone(args_default.style_max_ratio)
         self.assertIsNone(args_default.style_clamp_mode)
         self.assertIsNone(args_default.style_num_features)
+        self.assertIsNone(args_default.style_num_neg_features)
         self.assertFalse(args_default.no_style_cliche_filter)
 
         args_ov = parser.parse_args(
@@ -756,9 +764,11 @@ class TestAssemblerAndForgeRecalibration037(unittest.TestCase):
             # Single L24 resolved from config_task_037.yaml (NO L18)
             self.assertEqual(loaded_sae_layers, [24])
 
-            # Cliché extraction received 32 default ZH cliché sentences + 2 unique ledger base_reply strings = 34
-            self.assertEqual(len(backend.calls), 3)
+            # Cliché extraction received 32 default ZH cliché sentences + 2 unique ledger base_reply strings = 34,
+            # followed by D_off + tech explanation guard call
+            self.assertEqual(len(backend.calls), 4)
             self.assertEqual(backend.calls[2]["count"], 34)
+            self.assertGreaterEqual(backend.calls[3]["count"], 84)
 
             # Cached zero-LLM style_data.json was written from verified ledger entries
             style_cache = os.path.join(work_dir, "style_data.json")
@@ -774,8 +784,9 @@ class TestAssemblerAndForgeRecalibration037(unittest.TestCase):
             self.assertEqual(manifest["style"]["layer_roles"], {"24": "style"})
             self.assertNotIn("18", manifest["style"]["files"])
             self.assertEqual(manifest["style"]["clamp_mode"], "group_a_active_only")
-            self.assertAlmostEqual(manifest["style"]["alpha_pos_by_layer"]["24"], 0.65)
-            self.assertAlmostEqual(manifest["style"]["max_delta_ratio"], 0.09)
+            self.assertAlmostEqual(manifest["style"]["alpha_pos_by_layer"]["24"], 0.85)
+            self.assertAlmostEqual(manifest["style"]["alpha_neg_by_layer"]["24"], 0.75)
+            self.assertAlmostEqual(manifest["style"]["max_delta_ratio"], 0.11)
             self.assertEqual(manifest["max_delta_ratio_by_layer"], {"24": 0.22})
 
             reloaded = load_cartridge_bundle(out_dir)
