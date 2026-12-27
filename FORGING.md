@@ -2,7 +2,7 @@
 
 > **边界说明**  
 > 1. 本文档聚焦 **Cartridge v2.7 卡带侧四真槽制卡全链路机制**（总控编排、`BookSoulLedger` 双槽母库、槽 1 单 `L24` 低冲突 `Style`、槽 2 零摘要整书 `BookActivator` / 零合成多话题 `Cognition`、槽 3 零-SAE `Value Forest` + 自动寻层与 `c2a_tapa_bal` 标定及 Mode A 1D 动态正交 / Mode B 错层共栖、槽 4 解耦炼囊与 `ConceptAtlas v2` 编译、Bundle 打包与出厂门禁）。  
-> 2. 对话器**通用机身层**（`chassis/` 与 `pipeline/runtime/` 中的 `Gearbox v2` 纯格式差值离合器与 4 个人称预设）由机身侧独立维护（原 `#046` 实验性 `ISM` 视角阀已于 `#048` 彻底剥离），本文暂不展开机身内部实现。  
+> 2. 对话器**通用机身层**（`chassis/` 与 `pipeline/runtime/` 中的 `Gearbox v2` 纯格式差值离合器、`0p_crisp_terse_t84` / `0p_crisp_balanced_t144`、`anti_warmth` 与 `EarlyVoiceProjector`）由机身侧独立维护（原 `#046` 实验性 `ISM` 视角阀已于 `#048` 彻底剥离），本文暂不展开机身内部实现。  
 > 3. 旧版 `v2.1` 静态 `Logic/Concept` 槽、`v2.2` 第 5 槽 `bridges` 及 `v2.3` `faceted_concepts` PoC 已退居历史兼容层，不再属于现行 `v2.7` 制卡体系。
 
 ---
@@ -13,7 +13,7 @@ LSA-Cartridge v2.7 将一部文学作品或角色世界观的正交人格资产�
 
 | 槽位 | 名称 | 核心职责 | 现行实现模块 | 核心载体与编译规范 | 状态 |
 | :--- | :--- | :--- | :--- | :--- | :---: |
-| **槽 1** | **`Style`**（语言风格） | **怎么说话**：修辞质感、句法节奏、用词惯性 | `pipeline/miners/style_miner.py` + `soul_assembler.py` | **单 `L24` 低冲突轻增益反鸡汤 SAE 切片**（`#037`：退出 `L18`、`group_a_active_only`, `alpha=0.65`, `max_delta_ratio=0.09`, `k=12`；中文 `PP-MSAE B_delta`，英文 `Qwen-Scope W64K`） | ✅ 已升级 v2.7 |
+| **槽 1** | **`Style`**（语言风格） | **怎么说话**：修辞质感、句法节奏、用词惯性 | `pipeline/miners/style_miner.py` + `soul_assembler.py` | **单 `L24` 双向 `B_delta` 低冲突反鸡汤 SAE 切片 + `D_off` 技术守卫**（`#037 / #042`：退出 `L18`、`group_a_active_only`, `alpha_pos=0.85, alpha_neg=0.75, max_delta_ratio=0.11`, `num_features=12, num_neg_features=12`；中文 `PP-MSAE B_delta`，英文 `Qwen-Scope W64K`） | ✅ 已升级 v2.7 |
 | **槽 2** | **`Cognition`**（日常认知透镜） | **平时怎么看世界**：日常观察视角、隐喻直觉与归因习惯 | `pipeline/miners/cognition_book_activator.py` + `pipeline/runtime/book_activator.py`（及 `cognition_multitopic.py` / `slot2_cognition.py`） | **`v2.7` 零摘要整书 `BookActivator`**（`#046`，`--slot2_source book_activator`：零 LLM 滑窗聚类 + 认知/情节切面分流，仅认知切面入 `L18/20/22`）或 `BookSoulLedger` 零合成多话题引擎；双中心归零 + `Chat User-Span` 因果均值锁存（`#045`） | ✅ 已升级 v2.7 |
 | **槽 3** | **`Attitude`**（条件价值态度） | **遇事怎么选、爱憎什么**：冲突与价值张力下的因果立场与抗妥协 | `pipeline/miners/attitude/`（含 `layer_finder.py`）+ `pipeline/runtime/slot3_attitude.py` + `cohab_decoupling.py` | **零-SAE `Value Forest + Lead-Anti + Token-0`**（`WTM-sum` 锁定、`full-D Woodbury-Fisher c2a_tapa_bal` 标定 `#044`、支持跨模型零生成自动寻层；`Mode A` 1D `active_delta` 动态正交 `#045` / `Mode B` 错层热插拔） | ✅ 已升级 v2.7 |
 | **槽 4** | **`Concepts v2`**（原子概念胶囊与图谱） | **知道什么**：时间线锁定的全书世界观底包与角色限知主观覆写 | `pipeline/miners/capsules/` + `pipeline/runtime/concept_atlas_v2.py` | 两阶段解耦炼囊（`world_base` + `persona_overlay`，8 维 Linter 单句单事拆句）+ **`concept_atlas_v2_4`**（Aho-Corasick + `packed_csr_v1` BLAS GEMM + 自动子词/IDF + MMR 覆盖豁免 + `hard_gate` & `strict_no_write` `#047`） | ✅ 已升级 v2.7 |
@@ -77,11 +77,11 @@ flowchart TD
 
 ## 4. 分槽机制详解
 
-### 4.1 槽 1：`Style`（单 `L24` 低冲突轻增益与反鸡汤重构，`#037`）
+### 4.1 槽 1：`Style`（单 `L24` 双向 `B_delta` 低冲突与 `D_off` 技术守卫，`#037 / #042`）
 - **文件**：`pipeline/miners/style_miner.py`、`pipeline/miners/soul_assembler.py`
 - **默认母炉与层位收口（`pipeline/config.yaml` `forge.slot1_style`）**：
   - 彻底退出 `L18 thought`（避免与 Slot 2/3/4 撞车），中英文统一收口至单高层 **`L24`**（中文 `PP-MSAE B_delta [d_content, d_sae)`；英文 `Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50` 全分区）；
-  - 出厂默认门控与轻增益：`clamp_mode = "group_a_active_only"`（杜绝亚阈值渗透与隐性 `softplus_floor`）、`alpha_pos = 0.65`、`max_delta_ratio = 0.09`、`num_features = 12`、`target_quantile = 0.65`。
+  - 出厂默认门控与双向增益：`clamp_mode = "group_a_active_only"`（杜绝亚阈值渗透与隐性 `softplus_floor`）、`alpha_pos = 0.85`、`alpha_neg = 0.75`、`max_delta_ratio = 0.11`、`num_features = 12`、`num_neg_features = 12`、`target_quantile = 0.65`；并内置 `D_off` 技术守卫（`max_neg_off_rate = 0.02`, `max_neg_plain_rate = 0.03`, `min_neg_cliche_rate = 0.02`, `neg_selectivity_min = 2.5`）及 `L24 cap shadowing` 修复。
 - **五重筛选与卫生护栏**：
   1. 正则化池化 SNR（`sqrt(std_fn^2 + 0.25 * std_fp^2) + 0.5`）消除稀疏 JumpReLU 零方差奇点；
   2. **反鸡汤负语域过滤**：硬剔除现代鸡汤语料及 `BookSoulLedger` 底座 `base_reply` 高激活轴（`cliche_rate > 0.035` 或 `cliche_ratio > 0.40`），并施加 `1 / (1 + 3.0 * cliche_ratio)` 排序惩罚；
@@ -125,7 +125,7 @@ flowchart TD
     2. **联合硬上限与 MMR 新词覆盖豁免**：Primary + 1-Hop 联合不超过 `max_active_capsules = 3` 且总 token `<= 240`；Stage 3b Greedy MMR 对覆盖未覆盖低频查询词的候选卡豁免同场景冗余扣分；
     3. **检索排序与 1-Hop 限知防漏泄**：规范标题精确命中施加有界提权；`OneHopEntityFollower` 计入主卡主观 `perspective_topic_key` 并排除被覆写的客观真相卡；
     4. **同主题 Co-Pull & `/concepts explain`**：客观卡进池且激活 `active_persona` 时自动拉入同阶段主观覆写卡；`format_concept_explain_panel()` 透出 `idf_boosted_ids` 与 `mmr_coverage_exempt_ids` 溯源诊断；
-    5. **单次共拼与零退火**：与机身离合器合并单次前向捕获并接入 `TurnProbeIsolationSpec.splice_span`，默认 `fade_start_step = None`、`fade_capsule = False`，内置 `tech_veto` 保护代码/技术题零误触。
+    5. **单次共拼、零退火与共激活回退（`coact backoff`）**：与机身离合器合并单次前向捕获并接入 `TurnProbeIsolationSpec.splice_span`，默认 `fade_start_step = None`、`fade_capsule = False`，内置 `tech_veto` 保护代码/技术题零误触；当 Slot 4 激活时按 `coact_slot2_scale = 0.55`、`coact_early_voice_scale = 0.60` 自动温和回退 Slot 2 与 EarlyVoice 增益，并修复 `AutoTermIndex` 与 Stage 2/3b 排序边界。
 
 ---
 

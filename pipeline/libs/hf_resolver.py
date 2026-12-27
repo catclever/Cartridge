@@ -80,9 +80,8 @@ def default_hf_cache_roots() -> List[str]:
       1. `CARTRIDGE_HF_CACHE_DIRS` (`os.pathsep`- or comma-delimited custom cache dirs)
       2. `HF_HUB_CACHE` and `HUGGINGFACE_HUB_CACHE`
       3. `$HF_HOME/hub`
-      4. Local workstation fallbacks (`/Users/kael/Library/XDG/data/ai-models/HF/hub`,
-         `/Users/kael/Library/XDG/data/ai-models/HF`, `/Users/kael/workbench/HF/hub`,
-         `~/.cache/huggingface/hub`)
+      4. Standard XDG / user cache fallbacks (`$XDG_DATA_HOME/ai-models/HF/hub`,
+         `$XDG_CACHE_HOME/huggingface/hub`, `~/.cache/huggingface/hub`)
     """
     roots: List[str] = []
     custom_dirs = os.environ.get("CARTRIDGE_HF_CACHE_DIRS", "")
@@ -101,14 +100,16 @@ def default_hf_cache_roots() -> List[str]:
     if hf_home and hf_home.strip():
         roots.append(os.path.join(os.path.expanduser(hf_home.strip()), "hub"))
 
-    roots.extend(
-        [
-            "/Users/kael/Library/XDG/data/ai-models/HF/hub",
-            "/Users/kael/Library/XDG/data/ai-models/HF",
-            "/Users/kael/workbench/HF/hub",
-            os.path.expanduser("~/.cache/huggingface/hub"),
-        ]
-    )
+    xdg_data_home = os.environ.get("XDG_DATA_HOME")
+    if xdg_data_home and xdg_data_home.strip():
+        xdg_hf = os.path.join(os.path.expanduser(xdg_data_home.strip()), "ai-models", "HF")
+        roots.extend([os.path.join(xdg_hf, "hub"), xdg_hf])
+
+    xdg_cache_home = os.environ.get("XDG_CACHE_HOME")
+    if xdg_cache_home and xdg_cache_home.strip():
+        roots.append(os.path.join(os.path.expanduser(xdg_cache_home.strip()), "huggingface", "hub"))
+
+    roots.append(os.path.expanduser("~/.cache/huggingface/hub"))
 
     deduped: List[str] = []
     seen: Set[str] = set()

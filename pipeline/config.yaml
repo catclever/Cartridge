@@ -8,7 +8,7 @@ llm:
   api_key: "" # Set via CARTRIDGE_LLM_API_KEY env var or .env
   base_url: ""
   # endpoint_suffix: "/v1/messages" # Explicitly set suffix relative to base_url
-  model: "gemini-4-hydrogen"
+  model: "gemini-2.5-pro"
   # temperature: 0.7
   max_tokens: 16384
   timeout: 180
@@ -31,7 +31,7 @@ forge:
     24: "style"
   default_sae_maps:
     style_zh:
-      24: "/Users/kael/workbench/magician/vault/furnaces/winner_pp_msae_L24.safetensors"
+      24: "${CARTRIDGE_ZH_STYLE_SAE_L24:-vault/furnaces/winner_pp_msae_L24.safetensors}"
     style_en:
       24: "Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50"
     cognition:

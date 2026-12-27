@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lsa-cartridge"
-version = "2.6.0"
-description = "LSA-Cartridge v2.6: Two-Engine Chassis x Four-Slot Apple MLX & PyTorch/CUDA Dual-Backend Cartridge Framework"
+version = "2.7.0"
+description = "LSA-Cartridge v2.7: Dual-Backend (Apple MLX & PyTorch/CUDA) Four-Slot Latent Space Cartridge Framework"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

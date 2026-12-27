@@ -153,12 +153,21 @@ logger = logging.getLogger("cartridge.forge")
 
 ALLOWED_FORGE_SLOTS: Tuple[str, ...] = ("style", "cognition", "attitude", "concepts")
 DEFAULT_MAX_DELTA_RATIO_BY_LAYER: Dict[int, float] = {15: 0.22, 18: 0.25, 24: 0.22}
-DEFAULT_TIER_A_WIKI_GZ: str = (
-    "/Users/kael/workbench/magician/vault/corpora/tier_a_lit/negative_control_wikipedia.jsonl.gz"
-)
-DEFAULT_TIER_A_LIT_GZ: str = (
-    "/Users/kael/workbench/magician/vault/corpora/tier_a_lit/literary_passages_train.jsonl.gz"
-)
+DEFAULT_TIER_A_WIKI_GZ: str = os.environ.get("CARTRIDGE_TIER_A_WIKI_GZ", "")
+DEFAULT_TIER_A_LIT_GZ: str = os.environ.get("CARTRIDGE_TIER_A_LIT_GZ", "")
+
+
+def _expand_env_placeholder_str(value: Any) -> Any:
+    """Expand `${VAR}` or `${VAR:-default}` placeholders in config strings."""
+    if not isinstance(value, str):
+        return value
+    s = value.strip()
+    m = re.match(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}$", s)
+    if m:
+        var_name, fallback = m.group(1), m.group(2)
+        env_val = os.environ.get(var_name, "")
+        return env_val if env_val else (fallback or "")
+    return value
 
 
 def _parse_int_layers_arg(raw: Optional[Union[str, Sequence[int]]]) -> Optional[List[int]]:
@@ -286,10 +295,18 @@ def _resolve_forge_defaults(config_path: str, resolved_language: str) -> Dict[st
         style_key = "style_zh" if str(resolved_language).strip().lower() == "zh" else "style_en"
         raw_style = default_maps.get(style_key)
         if isinstance(raw_style, Mapping):
-            style_map = {int(k): v for k, v in raw_style.items() if v is not None}
+            style_map = {
+                int(k): _expand_env_placeholder_str(v)
+                for k, v in raw_style.items()
+                if v is not None
+            }
         raw_cog = default_maps.get("cognition")
         if isinstance(raw_cog, Mapping):
-            cognition_map = {int(k): v for k, v in raw_cog.items() if v is not None}
+            cognition_map = {
+                int(k): _expand_env_placeholder_str(v)
+                for k, v in raw_cog.items()
+                if v is not None
+            }
 
     raw_roles = forge_cfg.get("default_style_layer_roles")
     style_roles: Dict[int, str] = {}

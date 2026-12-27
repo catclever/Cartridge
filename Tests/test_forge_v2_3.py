@@ -937,13 +937,14 @@ class TestForgeConfigDefaultsV23(unittest.TestCase):
                 )
 
             self.assertEqual(zh_res["status"], "forged")
-            self.assertNotIn(
-                ("/Users/kael/workbench/magician/vault/furnaces/winner_pp_msae_L18.safetensors", 18),
-                sae_calls_zh,
+            self.assertFalse(
+                any(layer == 18 and "pp_msae" in path for path, layer in sae_calls_zh)
             )
-            self.assertIn(
-                ("/Users/kael/workbench/magician/vault/furnaces/winner_pp_msae_L24.safetensors", 24),
-                sae_calls_zh,
+            self.assertTrue(
+                any(
+                    layer == 24 and path.endswith("winner_pp_msae_L24.safetensors")
+                    for path, layer in sae_calls_zh
+                )
             )
             self.assertIn(("Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50", 15), sae_calls_zh)
             self.assertIn(("Qwen/SAE-Res-Qwen3-8B-Base-W64K-L0_50", 18), sae_calls_zh)
