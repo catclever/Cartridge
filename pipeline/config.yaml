@@ -108,6 +108,9 @@ forge:
     max_total_capsule_tokens: 240
     fade_start_step: null
     compile_atlas: true
+    coact_slot2_scale: 0.55
+    coact_early_voice_scale: 0.60
+    early_voice_steady_decay_end_token: null
 
 chassis:
   default_gearbox_by_model:
@@ -115,6 +118,10 @@ chassis:
   gearbox_presets_by_model:
     qwen3-8b:
       0p_format: "chassis/presets/qwen3_8b_clutch_0p_format.safetensors"
+      0p_crisp_terse_t84: "chassis/presets/qwen3_8b_clutch_0p_crisp_terse_t84.safetensors"
+      0p_crisp_balanced_t144: "chassis/presets/qwen3_8b_clutch_0p_crisp_balanced_t144.safetensors"
       1p_embodied: "chassis/presets/qwen3_8b_clutch_1p_embodied.safetensors"
       3p_narrator: "chassis/presets/qwen3_8b_clutch_3p_narrator.safetensors"
       2p_direct: "chassis/presets/qwen3_8b_clutch_2p_direct.safetensors"
+  anti_warmth_by_model:
+    qwen3-8b: "chassis/anti_warmth/route_c_anti_syc_L8_16.safetensors"

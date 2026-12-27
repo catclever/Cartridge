@@ -1912,6 +1912,8 @@ class TestGearboxPlayCLIAndREPL(unittest.TestCase):
 class TestGearboxPersonPresetsRegistry(unittest.TestCase):
     EXPECTED_PRESET_OBJECTIVES = {
         "0p_format": DELTA_CLUTCH_OBJECTIVE,
+        "0p_crisp_terse_t84": DELTA_CLUTCH_OBJECTIVE,
+        "0p_crisp_balanced_t144": DELTA_CLUTCH_OBJECTIVE,
         "1p_embodied": EMBODIED_CLUTCH_OBJECTIVE,
         "3p_narrator": NARRATOR_3P_CLUTCH_OBJECTIVE,
         "2p_direct": DIRECT_2P_CLUTCH_OBJECTIVE,

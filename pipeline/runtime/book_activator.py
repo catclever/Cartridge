@@ -794,6 +794,7 @@ class BookActivatorSlot2Hook:
         self._decode_ema_by_layer: Dict[int, np.ndarray] = {}
         self._chat_latched_ready: Dict[int, bool] = {}
         self._chat_latched_max_gate: Dict[int, float] = {}
+        self._turn_coact_scale: float = 1.0
         self._audit_by_layer: Dict[int, Dict[str, Any]] = {}
         self.reset_turn()
 
@@ -841,7 +842,17 @@ class BookActivatorSlot2Hook:
         self._decode_ema_by_layer = {}
         self._chat_latched_ready = {l: False for l in self.bank.layers}
         self._chat_latched_max_gate = {l: 0.0 for l in self.bank.layers}
+        self._turn_coact_scale = 1.0
         self._audit_by_layer = {l: self._default_audit_entry() for l in self.bank.layers}
+
+    def set_turn_coact_scale(self, scale: float) -> None:
+        """Set turn-local co-activation backoff multiplier (finite >= 0.0); reset to 1.0 on reset_turn."""
+        s = float(scale)
+        if not (math.isfinite(s) and s >= 0.0):
+            raise ValueError(
+                f"BookActivatorSlot2Hook turn_coact_scale must be finite and >= 0.0, got {scale!r}."
+            )
+        self._turn_coact_scale = s
 
     def set_turn_isolation(
         self,
@@ -1223,7 +1234,8 @@ class BookActivatorSlot2Hook:
 
         gates = gates_raw * eff_mask
         max_g = float(np.max(gates))
-        if max_g <= 0.0 or p.alpha_eff == 0.0:
+        eff_alpha = float(p.alpha_eff) * float(self._turn_coact_scale)
+        if max_g <= 0.0 or eff_alpha == 0.0:
             self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
             return h
 
@@ -1247,7 +1259,7 @@ class BookActivatorSlot2Hook:
         w_sum = np.sum(w_raw, axis=-1, keepdims=True)
         w_norm = np.where(w_sum > np.float32(1e-12), w_raw / np.maximum(w_sum, np.float32(1e-12)), np.float32(0.0))
         d_dir = w_norm @ p.U_steer
-        dx_book = (gates[:, :, None] * np.float32(p.alpha_eff * p.rms)) * d_dir
+        dx_book = (gates[:, :, None] * np.float32(eff_alpha * p.rms)) * d_dir
 
         # Per-token relative norm ceiling (`max_delta_ratio`)
         h_nrm = np.sqrt(np.maximum(np.sum(h_f32 * h_f32, axis=-1, keepdims=True), np.float32(0.0)))
@@ -1420,7 +1432,8 @@ class BookActivatorSlot2Hook:
 
         gates = gates_raw * eff_mask
         max_g = float(gates.max().item())
-        if max_g <= 0.0 or p.alpha_eff == 0.0:
+        eff_alpha = float(p.alpha_eff) * float(self._turn_coact_scale)
+        if max_g <= 0.0 or eff_alpha == 0.0:
             self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
             return h
 
@@ -1442,7 +1455,7 @@ class BookActivatorSlot2Hook:
         w_sum = torch.sum(w_raw, dim=-1, keepdim=True)
         w_norm = torch.where(w_sum > 1e-12, w_raw / torch.clamp(w_sum, min=1e-12), torch.zeros_like(w_raw))
         d_dir = torch.matmul(w_norm, td["U_steer"])
-        dx_book = (gates.unsqueeze(-1) * float(p.alpha_eff * p.rms)) * d_dir
+        dx_book = (gates.unsqueeze(-1) * float(eff_alpha * p.rms)) * d_dir
 
         h_nrm = torch.sqrt(torch.clamp(torch.sum(h_f32 * h_f32, dim=-1, keepdim=True), min=0.0))
         d_nrm = torch.sqrt(torch.clamp(torch.sum(dx_book * dx_book, dim=-1, keepdim=True), min=0.0))
@@ -1646,7 +1659,8 @@ class BookActivatorSlot2Hook:
         max_g_arr = mx.max(gates)
         mx.eval(max_g_arr)
         max_g = float(max_g_arr.item())
-        if max_g <= 0.0 or p.alpha_eff == 0.0:
+        eff_alpha = float(p.alpha_eff) * float(self._turn_coact_scale)
+        if max_g <= 0.0 or eff_alpha == 0.0:
             self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
             return h
 
@@ -1669,7 +1683,7 @@ class BookActivatorSlot2Hook:
         w_sum = mx.sum(w_raw, axis=-1, keepdims=True)
         w_norm = mx.where(w_sum > mx_eps12, w_raw / mx.maximum(w_sum, mx_eps12), mx_zero)
         d_dir = mx.matmul(w_norm, md["U_steer"])
-        mx_gain = mx.array(float(p.alpha_eff * p.rms), dtype=mx.float32)
+        mx_gain = mx.array(float(eff_alpha * p.rms), dtype=mx.float32)
         dx_book = (gates[:, :, None] * mx_gain) * d_dir
 
         h_nrm = mx.sqrt(mx.maximum(mx.sum(h_f32 * h_f32, axis=-1, keepdims=True), mx_zero))
@@ -1774,6 +1788,7 @@ class BookActivatorSlot2Hook:
             "tokens_fired": total_fired,
             "max_gate": max_gate,
             "max_delta_ratio": max_dr,
+            "turn_coact_scale": float(self._turn_coact_scale),
             "active_unit_ids": active_uids,
             "per_layer": per_layer,
         }

@@ -2003,6 +2003,7 @@ class Slot2CognitionHook:
         self._chat_count_by_layer: Dict[int, float] = {}
         self._chat_latched_ready: Dict[int, bool] = {}
         self._chat_latched_max_gate: Dict[int, float] = {}
+        self._turn_coact_scale: float = 1.0
         self._audit_by_layer: Dict[int, Dict[str, Any]] = {}
         self.reset_turn()
 
@@ -2028,6 +2029,7 @@ class Slot2CognitionHook:
         self._chat_count_by_layer = {l: 0.0 for l in self.bank.layers}
         self._chat_latched_ready = {l: False for l in self.bank.layers}
         self._chat_latched_max_gate = {l: 0.0 for l in self.bank.layers}
+        self._turn_coact_scale = 1.0
         self._audit_by_layer = {
             l: {
                 "calls": 0,
@@ -2044,6 +2046,15 @@ class Slot2CognitionHook:
             }
             for l in self.bank.layers
         }
+
+    def set_turn_coact_scale(self, scale: float) -> None:
+        """Set turn-local co-activation backoff multiplier (finite >= 0.0); reset to 1.0 on reset_turn."""
+        s = float(scale)
+        if not (math.isfinite(s) and s >= 0.0):
+            raise ValueError(
+                f"Slot2CognitionHook turn_coact_scale must be finite and >= 0.0, got {scale!r}."
+            )
+        self._turn_coact_scale = s
 
     def set_turn_isolation(
         self,
@@ -2451,6 +2462,11 @@ class Slot2CognitionHook:
             g_sum = np.sum(g_sel, axis=-1, keepdims=True)
             weights = np.where(g_sum > 1e-12, G_t * (g_sel / np.maximum(g_sum, 1e-12)), 0.0)
 
+        eff_coact = float(self._turn_coact_scale)
+        if eff_coact <= 0.0:
+            self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+            return h
+
         # Deficit-regulated push + optional foil suppression
         assert h_stance_rel is not None
         proj_u = h_stance_rel @ p.U.T
@@ -2458,12 +2474,12 @@ class Slot2CognitionHook:
             deficit = np.clip(p.target_shifts - proj_u, 0.0, p.target_shifts)
         else:
             deficit = np.broadcast_to(p.target_shifts, proj_u.shape)
-        delta = (p.alpha * weights * deficit) @ p.U
+        delta = ((p.alpha * eff_coact) * weights * deficit) @ p.U
 
         if self.bank.beta_neg > 0.0:
             h_vneg = (h_stance_rel + mu_for_vneg_shift) if mu_for_vneg_shift is not None else h_f32
             neg_excess = np.maximum(h_vneg @ p.V_neg.T - p.neg_deadzones, 0.0)
-            delta = delta - (self.bank.beta_neg * weights * neg_excess) @ p.V_neg
+            delta = delta - ((self.bank.beta_neg * eff_coact) * weights * neg_excess) @ p.V_neg
 
         delta = delta * gate_mask
 
@@ -2717,6 +2733,11 @@ class Slot2CognitionHook:
                 g_sum > 1e-12, G_t * (g_sel / torch.clamp(g_sum, min=1e-12)), torch.zeros_like(g_sel)
             )
 
+        eff_coact = float(self._turn_coact_scale)
+        if eff_coact <= 0.0:
+            self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+            return h
+
         assert h_stance_rel is not None
         proj_u = torch.matmul(h_stance_rel, td["U"].transpose(0, 1))
         if self.bank.deficit_regulated:
@@ -2724,12 +2745,12 @@ class Slot2CognitionHook:
             deficit = torch.minimum(deficit, td["target_shifts"])
         else:
             deficit = td["target_shifts"].expand_as(proj_u)
-        delta = torch.matmul(p.alpha * weights * deficit, td["U"])
+        delta = torch.matmul((p.alpha * eff_coact) * weights * deficit, td["U"])
 
         if self.bank.beta_neg > 0.0:
             h_vneg = (h_stance_rel + mu_for_vneg_shift) if mu_for_vneg_shift is not None else h_f32
             neg_excess = torch.clamp(torch.matmul(h_vneg, td["V_neg"].transpose(0, 1)) - td["neg_deadzones"], min=0.0)
-            delta = delta - torch.matmul(self.bank.beta_neg * weights * neg_excess, td["V_neg"])
+            delta = delta - torch.matmul((self.bank.beta_neg * eff_coact) * weights * neg_excess, td["V_neg"])
 
         delta = delta * gate_mask
 
@@ -2991,18 +3012,23 @@ class Slot2CognitionHook:
             g_sum = mx.sum(g_sel, axis=-1, keepdims=True)
             weights = mx.where(g_sum > 1e-12, G_t * (g_sel / mx.maximum(g_sum, 1e-12)), 0.0)
 
+        eff_coact = float(self._turn_coact_scale)
+        if eff_coact <= 0.0:
+            self._record_audit(layer, M, 0.0, 0, True, is_decode=is_decode_call)
+            return h
+
         assert h_stance_rel is not None
         proj_u = mx.matmul(h_stance_rel, mx.transpose(md["U"]))
         if self.bank.deficit_regulated:
             deficit = mx.minimum(mx.maximum(md["target_shifts"] - proj_u, 0.0), md["target_shifts"])
         else:
             deficit = mx.broadcast_to(md["target_shifts"], proj_u.shape)
-        delta = mx.matmul(p.alpha * weights * deficit, md["U"])
+        delta = mx.matmul(mx.array(float(p.alpha * eff_coact), dtype=mx.float32) * weights * deficit, md["U"])
 
         if self.bank.beta_neg > 0.0:
             h_vneg = (h_stance_rel + mu_for_vneg_shift) if mu_for_vneg_shift is not None else h_f32
             neg_excess = mx.maximum(mx.matmul(h_vneg, mx.transpose(md["V_neg"])) - md["neg_deadzones"], 0.0)
-            delta = delta - mx.matmul(self.bank.beta_neg * weights * neg_excess, md["V_neg"])
+            delta = delta - mx.matmul(mx.array(float(self.bank.beta_neg * eff_coact), dtype=mx.float32) * weights * neg_excess, md["V_neg"])
 
         delta = delta * gate_mask
 
@@ -3088,6 +3114,7 @@ class Slot2CognitionHook:
             "tokens_fired": total_fired,
             "max_gate": max_gate,
             "max_delta_ratio": max_dr,
+            "turn_coact_scale": float(self._turn_coact_scale),
             "per_layer": per_layer,
         }
 

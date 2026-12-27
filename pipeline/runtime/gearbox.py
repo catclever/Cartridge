@@ -69,12 +69,16 @@ LEGAL_CLUTCH_OBJECTIVES = frozenset(
 )
 GEARBOX_PERSON_PRESETS: Tuple[str, ...] = (
     "0p_format",
+    "0p_crisp_terse_t84",
+    "0p_crisp_balanced_t144",
     "1p_embodied",
     "3p_narrator",
     "2p_direct",
 )
 GEARBOX_PRESET_TO_OBJECTIVE: Dict[str, str] = {
     "0p_format": DELTA_CLUTCH_OBJECTIVE,
+    "0p_crisp_terse_t84": DELTA_CLUTCH_OBJECTIVE,
+    "0p_crisp_balanced_t144": DELTA_CLUTCH_OBJECTIVE,
     "1p_embodied": EMBODIED_CLUTCH_OBJECTIVE,
     "1p_dialogue": DIALOGUE_1P_CLUTCH_OBJECTIVE,
     "3p_narrator": NARRATOR_3P_CLUTCH_OBJECTIVE,
@@ -1164,7 +1168,7 @@ def _infer_clutch_objective_from_name(gearbox_id: str, filename: str) -> str:
         return DIRECT_2P_CLUTCH_OBJECTIVE
     if "1p_dialogue" in hay:
         return DIALOGUE_1P_CLUTCH_OBJECTIVE
-    if "0p_format" in hay or "delta" in hay:
+    if "0p_format" in hay or "0p_crisp" in hay or "delta" in hay:
         return DELTA_CLUTCH_OBJECTIVE
     return CANONICAL_CLUTCH_OBJECTIVE
 

@@ -30,6 +30,7 @@ from pipeline.runtime.player import (
     _infer_loaded_model_hidden_size,
     _is_v2_1_cartridge,
     _manifest_is_v2_1,
+    _resolve_chassis_anti_warmth_path,
     _resolve_chassis_default_gearbox_path,
     _resolve_chassis_gearbox_preset_path,
     find_model_from_cache,
@@ -165,9 +166,66 @@ def build_arg_parser(default_backend: str = "auto") -> argparse.ArgumentParser:
         default=None,
         help=(
             "Mount a preloaded Gearbox v2 person preset from chassis registry "
-            "(e.g. '0p_format', '1p_embodied', '3p_narrator', '2p_direct'; "
-            "mutually exclusive with --gearbox)"
+            "(e.g. '0p_format', '0p_crisp_terse_t84', '0p_crisp_balanced_t144', "
+            "'1p_embodied', '3p_narrator', '2p_direct'; mutually exclusive with --gearbox)"
         ),
+    )
+    parser.add_argument(
+        "--early_voice",
+        type=str,
+        default=None,
+        help="Path to optional #054 EarlyVoiceProjectorBank .safetensors file",
+    )
+    parser.add_argument(
+        "--no_early_voice",
+        action="store_true",
+        help="Disable EarlyVoiceProjectorBank even if mounted or in manifest",
+    )
+    parser.add_argument(
+        "--early_voice_coeff",
+        type=float,
+        default=None,
+        help="Scaling coefficient for EarlyVoiceProjectorHook (default: None, preserves manifest/config value)",
+    )
+    parser.add_argument(
+        "--early_voice_steady_decay_end_token",
+        type=int,
+        default=None,
+        help="Optional decode token offset at which EarlyVoice/AntiWarmth steady tail decays to exact 0.0",
+    )
+    parser.add_argument(
+        "--slot4_coact_slot2_scale",
+        type=float,
+        default=None,
+        help="Turn-local Slot 2 backoff scale when Slot 4 concept capsules are active (default: None, preserves config 0.55)",
+    )
+    parser.add_argument(
+        "--slot4_coact_early_voice_scale",
+        type=float,
+        default=None,
+        help="Turn-local EarlyVoice backoff scale when Slot 4 concept capsules are active (default: None, preserves config 0.60)",
+    )
+    parser.add_argument(
+        "--anti_warmth",
+        action="store_true",
+        help="Enable default AntiWarmthShellBank from chassis.anti_warmth_by_model in config.yaml",
+    )
+    parser.add_argument(
+        "--anti_warmth_path",
+        type=str,
+        default=None,
+        help="Explicit path to AntiWarmthShellBank .safetensors file (overrides default registry)",
+    )
+    parser.add_argument(
+        "--anti_warmth_gamma",
+        type=float,
+        default=None,
+        help="Suppression gamma for AntiWarmthShellHook (default: None, preserves manifest/config value)",
+    )
+    parser.add_argument(
+        "--no_anti_warmth",
+        action="store_true",
+        help="Disable AntiWarmthShellBank even if enabled or in manifest",
     )
     parser.add_argument(
         "--no_gearbox",
@@ -329,10 +387,13 @@ def main(
         and not args.gearbox_preset
         and not args.faceted_concepts
         and not args.concept_atlas
+        and not args.early_voice
+        and not args.anti_warmth
+        and not args.anti_warmth_path
     ):
         parser.error(
             "Provide --cartridge, --attitude_card, --bridge, --gearbox, --gearbox_preset, "
-            "--faceted_concepts, and/or --concept_atlas."
+            "--faceted_concepts, --concept_atlas, --early_voice, and/or --anti_warmth."
         )
 
     if args.gearbox and args.gearbox_preset:
@@ -384,6 +445,16 @@ def main(
             no_concepts=args.no_concepts,
             concept_stage=args.concept_stage,
             concept_top_k=args.concept_top_k,
+            early_voice_path=args.early_voice,
+            no_early_voice=args.no_early_voice,
+            early_voice_coeff=args.early_voice_coeff,
+            early_voice_steady_decay_end_token=args.early_voice_steady_decay_end_token,
+            slot4_coact_slot2_scale=args.slot4_coact_slot2_scale,
+            slot4_coact_early_voice_scale=args.slot4_coact_early_voice_scale,
+            anti_warmth=args.anti_warmth,
+            anti_warmth_path=args.anti_warmth_path,
+            anti_warmth_gamma=args.anti_warmth_gamma,
+            no_anti_warmth=args.no_anti_warmth,
             config_path=args.config,
         )
     except (ValueError, FileNotFoundError) as err:
@@ -402,6 +473,7 @@ __all__ = [
     "_infer_loaded_model_hidden_size",
     "_is_v2_1_cartridge",
     "_manifest_is_v2_1",
+    "_resolve_chassis_anti_warmth_path",
     "_resolve_chassis_default_gearbox_path",
     "_resolve_chassis_gearbox_preset_path",
     "build_arg_parser",

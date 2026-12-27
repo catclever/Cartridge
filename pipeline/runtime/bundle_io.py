@@ -76,6 +76,18 @@ from pipeline.runtime.concept_atlas_v2 import (
     load_concept_atlas_v2_safetensors,
     save_concept_atlas_v2_safetensors,
 )
+from pipeline.runtime.early_voice import (
+    DEFAULT_ANTI_WARMTH_GAMMA,
+    DEFAULT_LEAD_BOOST,
+    DEFAULT_LEAD_WINDOW_TOKENS,
+    DEFAULT_MASK_MODE,
+    DEFAULT_MAX_DELTA_RATIO_LEAD,
+    DEFAULT_MAX_DELTA_RATIO_STEADY,
+    DEFAULT_STEADY_SCALE,
+    LEGAL_EARLY_MASK_MODES,
+    AntiWarmthShellBank,
+    EarlyVoiceProjectorBank,
+)
 from pipeline.runtime.gearbox import (
     GEARBOX_CLUTCH_FORMAT_ID,
     GearboxFadeSchedule,
@@ -242,12 +254,78 @@ class CartridgeRuntimeConfig:
     # Cartridge v2.6 / v2.7 Decoupled Cohabitation Contract (#044 + #050 v2 + #055)
     cohab_contract: Optional[Dict[str, Any]] = None
 
+    # Cartridge #054 Optional Early-to-Mid Layer Voice Projector & Anti-Warmth Shell
+    early_voice_bank: Optional[EarlyVoiceProjectorBank] = None
+    early_voice_enabled: bool = True
+    early_voice_coeff: float = 1.0
+    early_voice_mask_mode: str = DEFAULT_MASK_MODE
+    early_voice_lead_window_tokens: int = DEFAULT_LEAD_WINDOW_TOKENS
+    early_voice_lead_boost: float = DEFAULT_LEAD_BOOST
+    early_voice_steady_scale: float = DEFAULT_STEADY_SCALE
+    early_voice_max_delta_ratio_lead: float = DEFAULT_MAX_DELTA_RATIO_LEAD
+    early_voice_max_delta_ratio_steady: float = DEFAULT_MAX_DELTA_RATIO_STEADY
+    early_voice_steady_decay_end_token: Optional[int] = None
+    slot4_coact_slot2_scale: float = 0.55
+    slot4_coact_early_voice_scale: float = 0.60
+    anti_warmth_bank: Optional[AntiWarmthShellBank] = None
+    anti_warmth_enabled: bool = False
+    anti_warmth_gamma: float = DEFAULT_ANTI_WARMTH_GAMMA
+    early_voice_gate_override: Optional[float] = None
+
     # Cartridge v2.6 / v2.7 Soft-Token Coexistence Guard (#036):
     # Default False preserves legacy v2.0 `logic_prompt` tests; True rejects pre-user soft tokens.
     forbid_pre_user_soft_tokens: bool = False
 
     def __post_init__(self) -> None:
         self.forbid_pre_user_soft_tokens = bool(self.forbid_pre_user_soft_tokens)
+        self.early_voice_enabled = bool(self.early_voice_enabled)
+        self.early_voice_coeff = float(self.early_voice_coeff)
+        if not (math.isfinite(self.early_voice_coeff) and self.early_voice_coeff >= 0.0):
+            raise ValueError(
+                f"early_voice_coeff must be finite and >= 0.0, got {self.early_voice_coeff}."
+            )
+        ev_mm = str(self.early_voice_mask_mode or DEFAULT_MASK_MODE).strip().lower()
+        if ev_mm not in LEGAL_EARLY_MASK_MODES:
+            raise ValueError(
+                f"Illegal early_voice_mask_mode='{self.early_voice_mask_mode}'; "
+                f"expected one of {LEGAL_EARLY_MASK_MODES}."
+            )
+        self.early_voice_mask_mode = ev_mm
+        if self.early_voice_steady_decay_end_token is not None:
+            sde = int(self.early_voice_steady_decay_end_token)
+            if sde < int(self.early_voice_lead_window_tokens):
+                raise ValueError(
+                    f"early_voice_steady_decay_end_token ({sde}) must be >= "
+                    f"early_voice_lead_window_tokens ({self.early_voice_lead_window_tokens})."
+                )
+            self.early_voice_steady_decay_end_token = sde
+        self.slot4_coact_slot2_scale = float(self.slot4_coact_slot2_scale)
+        if not (math.isfinite(self.slot4_coact_slot2_scale) and self.slot4_coact_slot2_scale >= 0.0):
+            raise ValueError(
+                f"slot4_coact_slot2_scale must be finite and >= 0.0, got {self.slot4_coact_slot2_scale}."
+            )
+        self.slot4_coact_early_voice_scale = float(self.slot4_coact_early_voice_scale)
+        if not (
+            math.isfinite(self.slot4_coact_early_voice_scale)
+            and self.slot4_coact_early_voice_scale >= 0.0
+        ):
+            raise ValueError(
+                "slot4_coact_early_voice_scale must be finite and >= 0.0, "
+                f"got {self.slot4_coact_early_voice_scale}."
+            )
+        self.anti_warmth_enabled = bool(self.anti_warmth_enabled)
+        self.anti_warmth_gamma = float(self.anti_warmth_gamma)
+        if not (math.isfinite(self.anti_warmth_gamma) and self.anti_warmth_gamma >= 0.0):
+            raise ValueError(
+                f"anti_warmth_gamma must be finite and >= 0.0, got {self.anti_warmth_gamma}."
+            )
+        if self.early_voice_gate_override is not None:
+            g_ov = float(self.early_voice_gate_override)
+            if not math.isfinite(g_ov):
+                raise ValueError(
+                    f"early_voice_gate_override must be finite, got {self.early_voice_gate_override}."
+                )
+            self.early_voice_gate_override = g_ov
         self.slot2_cognition_enabled = bool(self.slot2_cognition_enabled)
         self.slot2_coeff = float(self.slot2_coeff)
         if not (math.isfinite(self.slot2_coeff) and self.slot2_coeff >= 0.0):
@@ -1357,6 +1435,40 @@ def load_cartridge_bundle(cartridge_dir: str) -> CartridgeRuntimeConfig:
         if cohab_meta:
             validate_cohab_contract(cohab_meta)
             cfg.cohab_contract = copy.deepcopy(cohab_meta)
+
+    # --- 11. Optional Early-to-Mid Layer Voice Projector (#054) ---
+    ev_meta = manifest.get("early_voice")
+    if isinstance(ev_meta, dict) and ev_meta:
+        if ev_meta.get("enabled") is not None:
+            cfg.early_voice_enabled = bool(ev_meta["enabled"])
+        w_ref = _pick_first_non_none(
+            ev_meta.get("weights_path"),
+            ev_meta.get("path"),
+            ev_meta.get("file"),
+        )
+        if w_ref:
+            w_path = (
+                str(w_ref)
+                if os.path.isabs(str(w_ref))
+                else os.path.join(cartridge_dir, str(w_ref))
+            )
+            cfg.early_voice_bank = EarlyVoiceProjectorBank.load_safetensors(w_path)
+        if ev_meta.get("mask_mode") is not None:
+            cfg.early_voice_mask_mode = str(ev_meta["mask_mode"]).strip().lower()
+        if ev_meta.get("coeff") is not None:
+            cfg.early_voice_coeff = float(ev_meta["coeff"])
+        if ev_meta.get("lead_window_tokens") is not None:
+            cfg.early_voice_lead_window_tokens = int(ev_meta["lead_window_tokens"])
+        if ev_meta.get("lead_boost") is not None:
+            cfg.early_voice_lead_boost = float(ev_meta["lead_boost"])
+        if ev_meta.get("steady_scale") is not None:
+            cfg.early_voice_steady_scale = float(ev_meta["steady_scale"])
+        if ev_meta.get("max_delta_ratio_lead") is not None:
+            cfg.early_voice_max_delta_ratio_lead = float(ev_meta["max_delta_ratio_lead"])
+        if ev_meta.get("max_delta_ratio_steady") is not None:
+            cfg.early_voice_max_delta_ratio_steady = float(ev_meta["max_delta_ratio_steady"])
+        if ev_meta.get("steady_decay_end_token") is not None:
+            cfg.early_voice_steady_decay_end_token = int(ev_meta["steady_decay_end_token"])
 
     cfg.__post_init__()
     return cfg

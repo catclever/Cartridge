@@ -220,6 +220,7 @@ _GENERIC_TERM_STOPWORDS: FrozenSet[str] = frozenset(
         "双面", "行动总览", "受伤", "背盟", "突围", "护送", "护送行动", "陨落",
         "之战", "之死", "重伤", "默契", "双子", "双子默契", "魔法", "学校",
         "临阵脱逃", "工坊", "灯塔", "灯塔工坊", "旧海图", "暗礁线", "断伤",
+        "数字", "大人", "眼睛", "死后", "反响", "圆圈",
     }
 )
 
@@ -1438,11 +1439,14 @@ class DynamicCapsuleAbsorber:
                 continue
             present_children.sort(key=lambda c: -float(c.score))
             best_child = present_children[0]
+            preserve_detail_ids: Set[str] = set()
             if query_str:
+                # Require detail granularity so sibling overviews never mutually mute each other.
                 distinctly_mentioned = [
                     ch
                     for ch in present_children
-                    if any(
+                    if ch.resolved_granularity == "detail"
+                    and any(
                         _match_term_in_text(t, query_str)
                         for t in ch.title_terms
                         if len(t) >= 2
@@ -1451,6 +1455,11 @@ class DynamicCapsuleAbsorber:
                         and t not in _GENERIC_TERM_STOPWORDS
                     )
                 ]
+                best_dm_score = (
+                    max(float(ch.score) for ch in distinctly_mentioned)
+                    if distinctly_mentioned
+                    else -1e9
+                )
                 child_title_union: Set[str] = set()
                 for ch in present_children:
                     child_title_union.update(ch.title_terms)
@@ -1466,8 +1475,28 @@ class DynamicCapsuleAbsorber:
                     best_child.score >= ov.score + self.policy.granularity_detail_margin
                     or len(distinctly_mentioned) >= 2
                     or (best_child in distinctly_mentioned and best_child.score >= ov.score)
-                    or (len(distinctly_mentioned) >= 1 and not ov_mentioned)
+                    or (
+                        len(distinctly_mentioned) >= 1
+                        and not ov_mentioned
+                        and best_dm_score >= float(ov.score) - 0.015
+                    )
                 )
+                if not suppress_ov:
+                    # Keep distinctly-mentioned detail children introducing a low-DF query term
+                    # not covered by ov.title_terms so Stage 3b can pair them with the overview.
+                    preserve_detail_ids = {
+                        ch.capsule.capsule_id
+                        for ch in distinctly_mentioned
+                        if any(
+                            _match_term_in_text(t, query_str)
+                            for t in ch.title_terms
+                            if len(t) >= 2
+                            and t not in ov.title_terms
+                            and t not in ov.capsule.title
+                            and t not in _GENERIC_TERM_STOPWORDS
+                            and (low_df_terms is None or t in low_df_terms)
+                        )
+                    }
             else:
                 strong_children = [
                     ch for ch in present_children if float(ch.score) >= float(ov.score) - 0.025
@@ -1481,9 +1510,10 @@ class DynamicCapsuleAbsorber:
                 del working[ov_id]
             else:
                 for ch in present_children:
-                    if ch.capsule.capsule_id in working:
-                        absorbed_children.append(ch.capsule.capsule_id)
-                        del working[ch.capsule.capsule_id]
+                    cid_ch = ch.capsule.capsule_id
+                    if cid_ch in working and cid_ch not in preserve_detail_ids:
+                        absorbed_children.append(cid_ch)
+                        del working[cid_ch]
 
         # Stage 3a: Pre-MMR Near-Duplicate Absorption respecting SOURCE_PACK_PRECEDENCE
         # `duplicate_absorb_threshold` (0.50) applies strictly to `community_addon`;
@@ -1675,12 +1705,26 @@ class DynamicCapsuleAbsorber:
                         if float(cand.score) < top_score * min_rel:
                             continue
                     else:
-                        # Single-topic anti-noise-padding
-                        if (
-                            float(cand.score) < top_score * 0.90
-                            or float(cand.score) < top_score - 0.05
-                        ):
-                            continue
+                        shares_rare_term_with_selected = (
+                            cand.capsule.source_pack != "community_addon"
+                            and any(
+                                _is_elig_query_term(t) and t in covered_user_terms
+                                for t in cand_terms
+                            )
+                        )
+                        if shares_rare_term_with_selected:
+                            if (
+                                float(cand.score) < top_score * min_rel
+                                or float(cand.score) < top_score * 0.82
+                            ):
+                                continue
+                        else:
+                            # Single-topic anti-noise-padding
+                            if (
+                                float(cand.score) < top_score * 0.90
+                                or float(cand.score) < top_score - 0.05
+                            ):
+                                continue
                 elif float(cand.score) < top_score * min_rel:
                     continue
                 if used_tok + int(cand.token_count) > max_tok:

@@ -44,6 +44,13 @@ from pipeline.runtime.concept_atlas_v2 import (
     load_concept_atlas_v2_safetensors,
     merge_concept_atlas_v2_configs,
 )
+from pipeline.runtime.early_voice import (
+    DEFAULT_ANTI_WARMTH_GAMMA,
+    AntiWarmthShellBank,
+    EarlyVoiceProjectorBank,
+    default_anti_warmth_telemetry,
+    default_early_voice_telemetry,
+)
 from pipeline.runtime.gearbox import (
     GEARBOX_PERSON_PRESETS,
     SUPPORTED_GEARBOX_LANGS,
@@ -288,6 +295,49 @@ def _resolve_chassis_gearbox_preset_path(
     return resolved_preset
 
 
+def _resolve_chassis_anti_warmth_path(
+    model_hint: str,
+    config_path: str = "pipeline/config.yaml",
+) -> str:
+    """
+    Resolve default chassis AntiWarmthShell asset path for `model_hint` from
+    `chassis.anti_warmth_by_model` in `config_path`.
+    """
+    if not model_hint or not str(model_hint).strip():
+        raise ValueError("model_hint must be non-empty to resolve AntiWarmthShell asset.")
+    if not config_path:
+        raise FileNotFoundError("Pipeline config path must be non-empty.")
+
+    repo_root, resolved_cfg_path = _resolve_pipeline_config_path(config_path)
+    if not os.path.isfile(resolved_cfg_path):
+        raise FileNotFoundError(f"Pipeline config file not found: '{config_path}'.")
+
+    cfg = load_pipeline_config(resolved_cfg_path)
+    chassis_cfg = cfg.get("chassis") if isinstance(cfg, Mapping) else None
+    aw_by_model = (
+        chassis_cfg.get("anti_warmth_by_model")
+        if isinstance(chassis_cfg, Mapping)
+        else None
+    )
+    if not isinstance(aw_by_model, Mapping) or not aw_by_model:
+        raise ValueError(
+            f"No 'chassis.anti_warmth_by_model' registry found in '{resolved_cfg_path}'."
+        )
+
+    matched = _match_model_stem_in_mapping(model_hint, aw_by_model)
+    if matched is None or not matched[1]:
+        available_models = sorted(str(k) for k in aw_by_model.keys())
+        raise ValueError(
+            f"No AntiWarmthShell asset registered for model '{model_hint}' in "
+            f"'{resolved_cfg_path}'. Available models: {available_models}."
+        )
+
+    resolved_aw = _resolve_chassis_asset_path(str(matched[1]), repo_root, resolved_cfg_path)
+    if not os.path.isfile(resolved_aw):
+        raise FileNotFoundError(f"AntiWarmthShell asset file not found: '{resolved_aw}'.")
+    return resolved_aw
+
+
 def _infer_loaded_model_hidden_size(model: Any) -> Optional[int]:
     """Safely inspect loaded MLX/PyTorch model hidden dimension (`d_model`), or `None`."""
     if model is None:
@@ -442,6 +492,8 @@ def _is_v2_1_cartridge(cfg: CartridgeRuntimeConfig) -> bool:
         or (cfg.concept_atlas is not None and cfg.concept_atlas_enabled)
         or (cfg.slot2_cognition_bank is not None and cfg.slot2_cognition_enabled)
         or (cfg.slot3_attitude_bank is not None and cfg.slot3_attitude_enabled)
+        or (cfg.early_voice_bank is not None and cfg.early_voice_enabled)
+        or (cfg.anti_warmth_bank is not None and cfg.anti_warmth_enabled)
         or any(
             sl.clamp_mode in LEGAL_V2_1_CLAMP_MODES
             for slices in cfg.layer_slices.values()
@@ -596,6 +648,16 @@ class CartridgePlayer:
         no_concepts: bool = False,
         concept_stage: Optional[int] = None,
         concept_top_k: Optional[int] = None,
+        early_voice_path: Optional[Union[str, EarlyVoiceProjectorBank]] = None,
+        no_early_voice: bool = False,
+        early_voice_coeff: Optional[float] = None,
+        early_voice_steady_decay_end_token: Optional[int] = None,
+        slot4_coact_slot2_scale: Optional[float] = None,
+        slot4_coact_early_voice_scale: Optional[float] = None,
+        anti_warmth: bool = False,
+        anti_warmth_path: Optional[Union[str, AntiWarmthShellBank]] = None,
+        anti_warmth_gamma: Optional[float] = None,
+        no_anti_warmth: bool = False,
         config_path: str = "pipeline/config.yaml",
         auto_chassis_gearbox: bool = True,
     ):
@@ -647,6 +709,28 @@ class CartridgePlayer:
                 "Gearbox v2 enforces a single active clutch."
             )
         self._no_gearbox_override = bool(no_gearbox)
+        self._no_early_voice_override = bool(no_early_voice)
+        self._early_voice_coeff_override: Optional[float] = (
+            float(early_voice_coeff) if early_voice_coeff is not None else None
+        )
+        self._early_voice_steady_decay_end_token_override: Optional[int] = (
+            int(early_voice_steady_decay_end_token)
+            if early_voice_steady_decay_end_token is not None
+            else None
+        )
+        self._slot4_coact_slot2_scale_override: Optional[float] = (
+            float(slot4_coact_slot2_scale) if slot4_coact_slot2_scale is not None else None
+        )
+        self._slot4_coact_early_voice_scale_override: Optional[float] = (
+            float(slot4_coact_early_voice_scale)
+            if slot4_coact_early_voice_scale is not None
+            else None
+        )
+        self._no_anti_warmth_override = bool(no_anti_warmth)
+        self._anti_warmth_gamma_override: Optional[float] = (
+            float(anti_warmth_gamma) if anti_warmth_gamma is not None else None
+        )
+        self._anti_warmth_flag = bool(anti_warmth)
         self._gearbox_lang_override = (
             str(gearbox_lang).strip().lower() if gearbox_lang is not None else None
         )
@@ -731,6 +815,8 @@ class CartridgePlayer:
             or (norm_gearbox_preset is not None and not no_gearbox)
             or (faceted_concepts_path is not None and not self._no_faceted_concepts_override)
             or (concept_atlas_path is not None and not self._no_concepts_override)
+            or (early_voice_path is not None and not self._no_early_voice_override)
+            or ((anti_warmth or anti_warmth_path is not None) and not self._no_anti_warmth_override)
         )
         for cand_card in (cartridge, style_card, cognition_card, attitude_card, concept_card, logic_card):
             if cand_card is None:
@@ -891,6 +977,27 @@ class CartridgePlayer:
         self.concept_max_tokens: Optional[int] = None
         self.concept_stage: Optional[int] = self._concept_stage_override
         self.concept_top_k: Optional[int] = self._concept_top_k_override
+        self._early_voice_bank: Optional[EarlyVoiceProjectorBank] = None
+        self.early_voice_enabled: bool = not self._no_early_voice_override
+        self.early_voice_coeff: float = (
+            self._early_voice_coeff_override
+            if self._early_voice_coeff_override is not None
+            else 1.0
+        )
+        self.early_voice_steady_decay_end_token: Optional[int] = (
+            self._early_voice_steady_decay_end_token_override
+        )
+        self.slot4_coact_slot2_scale: Optional[float] = self._slot4_coact_slot2_scale_override
+        self.slot4_coact_early_voice_scale: Optional[float] = (
+            self._slot4_coact_early_voice_scale_override
+        )
+        self._anti_warmth_bank: Optional[AntiWarmthShellBank] = None
+        self.anti_warmth_enabled: bool = False
+        self.anti_warmth_gamma: float = (
+            self._anti_warmth_gamma_override
+            if self._anti_warmth_gamma_override is not None
+            else DEFAULT_ANTI_WARMTH_GAMMA
+        )
         self.step_mode: bool = False
         self._step_mode_user_toggled: bool = False
 
@@ -966,6 +1073,15 @@ class CartridgePlayer:
             self.mount_faceted_concepts(faceted_concepts_path)
         if concept_atlas_path is not None:
             self.mount_concept_atlas(concept_atlas_path)
+        if early_voice_path is not None:
+            self.mount_early_voice(early_voice_path)
+        if not self._no_anti_warmth_override:
+            if anti_warmth_path is not None:
+                self.mount_anti_warmth(anti_warmth_path)
+            elif self._anti_warmth_flag:
+                aw_hint = self._resolve_active_model_hint(config_path)
+                aw_resolved = _resolve_chassis_anti_warmth_path(aw_hint, config_path=config_path)
+                self.mount_anti_warmth(aw_resolved)
 
     def _configure_instruct_and_template(
         self,
@@ -1233,6 +1349,41 @@ class CartridgePlayer:
                 if self._slot3_enabled_override is not None
                 else bool(cfg.slot3_attitude_enabled)
             )
+            if cfg.early_voice_bank is not None:
+                self._early_voice_bank = copy.deepcopy(cfg.early_voice_bank)
+                self.early_voice_enabled = (
+                    False if self._no_early_voice_override else bool(cfg.early_voice_enabled)
+                )
+                self.early_voice_coeff = (
+                    self._early_voice_coeff_override
+                    if self._early_voice_coeff_override is not None
+                    else float(cfg.early_voice_coeff)
+                )
+                self.early_voice_steady_decay_end_token = (
+                    self._early_voice_steady_decay_end_token_override
+                    if self._early_voice_steady_decay_end_token_override is not None
+                    else cfg.early_voice_steady_decay_end_token
+                )
+            self.slot4_coact_slot2_scale = (
+                self._slot4_coact_slot2_scale_override
+                if self._slot4_coact_slot2_scale_override is not None
+                else float(cfg.slot4_coact_slot2_scale)
+            )
+            self.slot4_coact_early_voice_scale = (
+                self._slot4_coact_early_voice_scale_override
+                if self._slot4_coact_early_voice_scale_override is not None
+                else float(cfg.slot4_coact_early_voice_scale)
+            )
+            if cfg.anti_warmth_bank is not None:
+                self._anti_warmth_bank = copy.deepcopy(cfg.anti_warmth_bank)
+                self.anti_warmth_enabled = (
+                    False if self._no_anti_warmth_override else bool(cfg.anti_warmth_enabled)
+                )
+                self.anti_warmth_gamma = (
+                    self._anti_warmth_gamma_override
+                    if self._anti_warmth_gamma_override is not None
+                    else float(cfg.anti_warmth_gamma)
+                )
             if cfg.gearbox is not None:
                 self._gearbox_cfg = copy.deepcopy(cfg.gearbox)
                 self.gearbox_preset = None
@@ -1580,6 +1731,66 @@ class CartridgePlayer:
     def get_last_gearbox_telemetry(self) -> Dict[str, Any]:
         """Return Gearbox v2 telemetry from the most recent generation or active session."""
         return self.backend.get_last_gearbox_telemetry()
+
+    def mount_early_voice(
+        self, path_or_bank: Union[str, EarlyVoiceProjectorBank]
+    ) -> EarlyVoiceProjectorBank:
+        """Mount (or replace) an optional #054 EarlyVoiceProjectorBank."""
+        validate_v2_1_precision(self.precision)
+        if self.model_path and self.model_path != "in-memory-model":
+            validate_v2_1_precision(self.model_path)
+        _check_loaded_model_not_4bit(self.model)
+
+        if isinstance(path_or_bank, EarlyVoiceProjectorBank):
+            bank = copy.deepcopy(path_or_bank)
+        else:
+            bank = EarlyVoiceProjectorBank.load_safetensors(str(path_or_bank))
+        self._early_voice_bank = bank
+        self.early_voice_enabled = not self._no_early_voice_override
+        return bank
+
+    def unmount_early_voice(self) -> None:
+        """Unmount the EarlyVoiceProjectorBank."""
+        self._early_voice_bank = None
+        self.early_voice_enabled = False
+        if self.cartridge is not None:
+            self.cartridge.early_voice_bank = None
+
+    def mount_anti_warmth(
+        self, path_or_bank: Union[str, AntiWarmthShellBank]
+    ) -> AntiWarmthShellBank:
+        """Mount (or replace) an optional #054 AntiWarmthShellBank."""
+        validate_v2_1_precision(self.precision)
+        if self.model_path and self.model_path != "in-memory-model":
+            validate_v2_1_precision(self.model_path)
+        _check_loaded_model_not_4bit(self.model)
+
+        if isinstance(path_or_bank, AntiWarmthShellBank):
+            bank = copy.deepcopy(path_or_bank)
+        else:
+            bank = AntiWarmthShellBank.load_safetensors(str(path_or_bank))
+        self._anti_warmth_bank = bank
+        self.anti_warmth_enabled = not self._no_anti_warmth_override
+        return bank
+
+    def unmount_anti_warmth(self) -> None:
+        """Unmount the AntiWarmthShellBank."""
+        self._anti_warmth_bank = None
+        self.anti_warmth_enabled = False
+        if self.cartridge is not None:
+            self.cartridge.anti_warmth_bank = None
+
+    def get_last_early_voice_telemetry(self) -> Dict[str, Any]:
+        """Return EarlyVoiceProjectorHook telemetry from the most recent generation."""
+        if hasattr(self.backend, "get_last_early_voice_telemetry"):
+            return self.backend.get_last_early_voice_telemetry()
+        return default_early_voice_telemetry(enabled=False)
+
+    def get_last_anti_warmth_telemetry(self) -> Dict[str, Any]:
+        """Return AntiWarmthShellHook telemetry from the most recent generation."""
+        if hasattr(self.backend, "get_last_anti_warmth_telemetry"):
+            return self.backend.get_last_anti_warmth_telemetry()
+        return default_anti_warmth_telemetry(enabled=False)
 
     def gearbox_active(self) -> bool:
         """Return True if a Gearbox v2 clutch is mounted and enabled."""
@@ -2257,6 +2468,16 @@ class CartridgePlayer:
             if self._gearbox_cfg is not None
             else (self.cartridge.gearbox if self.cartridge is not None else None)
         )
+        eff_early_voice = (
+            self._early_voice_bank
+            if self._early_voice_bank is not None
+            else (self.cartridge.early_voice_bank if self.cartridge is not None else None)
+        )
+        eff_anti_warmth = (
+            self._anti_warmth_bank
+            if self._anti_warmth_bank is not None
+            else (self.cartridge.anti_warmth_bank if self.cartridge is not None else None)
+        )
         eff_atlas = self._active_concept_atlas()
         eff_concepts = self._active_faceted_concepts()
         eff_fade_override: Optional[GearboxFadeSchedule] = None
@@ -2272,7 +2493,9 @@ class CartridgePlayer:
             has_gearbox = eff_gearbox is not None and self.gearbox_enabled
             has_atlas = eff_atlas is not None and self.concept_atlas_enabled
             has_concepts = eff_concepts is not None and self.faceted_concepts_enabled
-            if not has_gearbox and not has_atlas and not has_concepts:
+            has_ev = eff_early_voice is not None and self.early_voice_enabled
+            has_aw = eff_anti_warmth is not None and self.anti_warmth_enabled
+            if not has_gearbox and not has_atlas and not has_concepts and not has_ev and not has_aw:
                 return None
             return CartridgeRuntimeConfig(
                 name=(
@@ -2281,7 +2504,11 @@ class CartridgePlayer:
                     else (
                         "ConceptAtlasOnly"
                         if has_atlas
-                        else "FacetedConceptsOnly"
+                        else (
+                            "FacetedConceptsOnly"
+                            if has_concepts
+                            else "EarlyVoiceOnly"
+                        )
                     )
                 ),
                 version="2.4" if has_atlas else ("2.3" if has_concepts else "2.2"),
@@ -2303,6 +2530,23 @@ class CartridgePlayer:
                 concept_1hop_mode=self.concept_1hop_mode,
                 concept_max_active=self.concept_max_active,
                 concept_max_tokens=self.concept_max_tokens,
+                early_voice_bank=eff_early_voice,
+                early_voice_enabled=bool(self.early_voice_enabled),
+                early_voice_coeff=float(self.early_voice_coeff),
+                early_voice_steady_decay_end_token=self.early_voice_steady_decay_end_token,
+                slot4_coact_slot2_scale=(
+                    float(self.slot4_coact_slot2_scale)
+                    if self.slot4_coact_slot2_scale is not None
+                    else 0.55
+                ),
+                slot4_coact_early_voice_scale=(
+                    float(self.slot4_coact_early_voice_scale)
+                    if self.slot4_coact_early_voice_scale is not None
+                    else 0.60
+                ),
+                anti_warmth_bank=eff_anti_warmth,
+                anti_warmth_enabled=bool(self.anti_warmth_enabled),
+                anti_warmth_gamma=float(self.anti_warmth_gamma),
             )
 
         layer_slices_copy = {
@@ -2351,6 +2595,27 @@ class CartridgePlayer:
                 slot2_coeff=float(self.slot2_coeff),
                 slot3_attitude_enabled=bool(self.slot3_enabled),
                 slot3_coeff=float(self.slot3_coeff),
+                early_voice_bank=eff_early_voice,
+                early_voice_enabled=bool(self.early_voice_enabled),
+                early_voice_coeff=float(self.early_voice_coeff),
+                early_voice_steady_decay_end_token=(
+                    self.early_voice_steady_decay_end_token
+                    if self.early_voice_steady_decay_end_token is not None
+                    else self.cartridge.early_voice_steady_decay_end_token
+                ),
+                slot4_coact_slot2_scale=(
+                    float(self.slot4_coact_slot2_scale)
+                    if self.slot4_coact_slot2_scale is not None
+                    else float(self.cartridge.slot4_coact_slot2_scale)
+                ),
+                slot4_coact_early_voice_scale=(
+                    float(self.slot4_coact_early_voice_scale)
+                    if self.slot4_coact_early_voice_scale is not None
+                    else float(self.cartridge.slot4_coact_early_voice_scale)
+                ),
+                anti_warmth_bank=eff_anti_warmth,
+                anti_warmth_enabled=bool(self.anti_warmth_enabled),
+                anti_warmth_gamma=float(self.anti_warmth_gamma),
             )
 
         return replace(
@@ -2382,6 +2647,27 @@ class CartridgePlayer:
             slot2_coeff=float(self.slot2_coeff),
             slot3_attitude_enabled=bool(self.slot3_enabled),
             slot3_coeff=float(self.slot3_coeff),
+            early_voice_bank=eff_early_voice,
+            early_voice_enabled=bool(self.early_voice_enabled),
+            early_voice_coeff=float(self.early_voice_coeff),
+            early_voice_steady_decay_end_token=(
+                self.early_voice_steady_decay_end_token
+                if self.early_voice_steady_decay_end_token is not None
+                else self.cartridge.early_voice_steady_decay_end_token
+            ),
+            slot4_coact_slot2_scale=(
+                float(self.slot4_coact_slot2_scale)
+                if self.slot4_coact_slot2_scale is not None
+                else float(self.cartridge.slot4_coact_slot2_scale)
+            ),
+            slot4_coact_early_voice_scale=(
+                float(self.slot4_coact_early_voice_scale)
+                if self.slot4_coact_early_voice_scale is not None
+                else float(self.cartridge.slot4_coact_early_voice_scale)
+            ),
+            anti_warmth_bank=eff_anti_warmth,
+            anti_warmth_enabled=bool(self.anti_warmth_enabled),
+            anti_warmth_gamma=float(self.anti_warmth_gamma),
         )
 
     def generate(
@@ -2504,6 +2790,51 @@ class CartridgePlayer:
                 f"{'ON' if b.enabled else 'OFF'} | triggered={trig} | "
                 f"max_s={max_s:.4f} | active={act}/dormant={dorm}"
             )
+
+    def _print_early_voice_status(self) -> None:
+        bank = self._early_voice_bank or (
+            self.cartridge.early_voice_bank if self.cartridge is not None else None
+        )
+        if bank is None:
+            print(f"{Colors.WARNING}No EarlyVoiceProjectorBank mounted.{Colors.ENDC}")
+            return
+        tel = self.get_last_early_voice_telemetry()
+        print(
+            f"{Colors.WARNING}EarlyVoiceProjector ({bank.book_name}, layers={list(bank.layers)}, "
+            f"enabled={self.early_voice_enabled}, coeff={self.early_voice_coeff}):{Colors.ENDC}"
+        )
+        print(
+            f"  - gate_g={float(tel.get('gate_g', 0.0)):.4f} | "
+            f"active_tokens={tel.get('active_tokens', 0)} | "
+            f"lead_tokens={tel.get('lead_tokens_steered', 0)} | "
+            f"short_circuit={tel.get('short_circuit_calls', 0)} | "
+            f"max_ratio={float(tel.get('max_delta_ratio_seen', 0.0)):.4f} | "
+            f"user_max={float(tel.get('user_span_delta_max', 0.0)):.2e} | "
+            f"splice_max={float(tel.get('spliced_span_delta_max', 0.0)):.2e}"
+        )
+
+    def _print_anti_warmth_status(self) -> None:
+        bank = self._anti_warmth_bank or (
+            self.cartridge.anti_warmth_bank if self.cartridge is not None else None
+        )
+        if bank is None:
+            print(f"{Colors.WARNING}No AntiWarmthShellBank mounted.{Colors.ENDC}")
+            return
+        tel = self.get_last_anti_warmth_telemetry()
+        print(
+            f"{Colors.WARNING}AntiWarmthShell (layers={list(bank.layers)}, "
+            f"enabled={self.anti_warmth_enabled}, gamma={self.anti_warmth_gamma}):{Colors.ENDC}"
+        )
+        print(
+            f"  - gate_g={float(tel.get('gate_g', 0.0)):.4f} | "
+            f"active_tokens={tel.get('active_tokens', 0)} | "
+            f"deadzone_zero={tel.get('deadzone_zero_calls', 0)} | "
+            f"short_circuit={tel.get('short_circuit_calls', 0)} | "
+            f"max_excess={float(tel.get('max_excess_seen', 0.0)):.4f} | "
+            f"max_ratio={float(tel.get('max_delta_ratio_seen', 0.0)):.4f} | "
+            f"user_max={float(tel.get('user_span_delta_max', 0.0)):.2e} | "
+            f"splice_max={float(tel.get('spliced_span_delta_max', 0.0)):.2e}"
+        )
 
     def _print_gearbox_presets(self) -> None:
         avail = self._list_available_gearbox_presets()
@@ -2711,6 +3042,8 @@ class CartridgePlayer:
             "/bridges [on|off|coeff <v>|add <p>|remove <id>|reset|stats|<id> on|off], "
             "/gearbox [on|off|preset <name>|lang <auto|zh|en|ja|fr>|fade <step|off|default>|mount <p>|unmount|stats], "
             "/gearbox_preset <name>, "
+            "/early_voice [on|off|coeff <v>|stats], "
+            "/anti_warmth [on|off|gamma <v>|stats], "
             "/concepts [on|off|stage <n|all>|persona <id|none>|router <mode|default>|1hop <mode|default>|topk <k>|mount <p>|unmount|stats|explain], "
             "/info, /mode, /step, /clear, /exit"
         )
@@ -2895,6 +3228,48 @@ class CartridgePlayer:
                         print(
                             "Usage: /bridges [on|off|coeff <val>|add <path>|remove <id>|reset|stats|<id> on|off]"
                         )
+                    continue
+                if cmd_lower == "/early_voice" or cmd_lower.startswith("/early_voice "):
+                    parts = user_input.split()
+                    if len(parts) == 1 or parts[1].lower() in ("stats", "status", "telemetry"):
+                        self._print_early_voice_status()
+                    elif parts[1].lower() in ("on", "off"):
+                        self.early_voice_enabled = parts[1].lower() == "on"
+                        print(
+                            f"{Colors.WARNING}EarlyVoiceProjector set to "
+                            f"{'ON' if self.early_voice_enabled else 'OFF'}.{Colors.ENDC}"
+                        )
+                    elif parts[1].lower() == "coeff":
+                        try:
+                            self.early_voice_coeff = float(parts[2])
+                            print(
+                                f"{Colors.WARNING}EarlyVoiceProjector coeff set to {self.early_voice_coeff}{Colors.ENDC}"
+                            )
+                        except (IndexError, ValueError):
+                            print("Usage: /early_voice coeff <val>")
+                    else:
+                        print("Usage: /early_voice [on|off|coeff <v>|stats]")
+                    continue
+                if cmd_lower == "/anti_warmth" or cmd_lower.startswith("/anti_warmth "):
+                    parts = user_input.split()
+                    if len(parts) == 1 or parts[1].lower() in ("stats", "status", "telemetry"):
+                        self._print_anti_warmth_status()
+                    elif parts[1].lower() in ("on", "off"):
+                        self.anti_warmth_enabled = parts[1].lower() == "on"
+                        print(
+                            f"{Colors.WARNING}AntiWarmthShell set to "
+                            f"{'ON' if self.anti_warmth_enabled else 'OFF'}.{Colors.ENDC}"
+                        )
+                    elif parts[1].lower() == "gamma":
+                        try:
+                            self.anti_warmth_gamma = float(parts[2])
+                            print(
+                                f"{Colors.WARNING}AntiWarmthShell gamma set to {self.anti_warmth_gamma}{Colors.ENDC}"
+                            )
+                        except (IndexError, ValueError):
+                            print("Usage: /anti_warmth gamma <val>")
+                    else:
+                        print("Usage: /anti_warmth [on|off|gamma <v>|stats]")
                     continue
                 if cmd_lower == "/gearbox_preset" or cmd_lower.startswith("/gearbox_preset "):
                     parts = user_input.split()

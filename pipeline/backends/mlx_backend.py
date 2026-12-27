@@ -83,6 +83,12 @@ from pipeline.runtime.slices import (
     validate_clamp_mode,
 )
 from pipeline.runtime.book_activator import BookActivatorSlot2Bank, BookActivatorSlot2Hook
+from pipeline.runtime.early_voice import (
+    AntiWarmthShellHook,
+    EarlyVoiceProjectorHook,
+    default_anti_warmth_telemetry,
+    default_early_voice_telemetry,
+)
 from pipeline.runtime.slot2_cognition import Slot2CognitionHook
 from pipeline.runtime.slot3_attitude import ValueForestHook
 
@@ -259,6 +265,13 @@ class _MLXHookState:
     # Cartridge v2.6 / v2.7 Slot 2 + Slot 3 ValueForest + Cohabitation
     slot2_hook: Optional[Union[Slot2CognitionHook, BookActivatorSlot2Hook]] = None
     slot3_hook: Optional[ValueForestHook] = None
+    # Cartridge #054 Optional Early-to-Mid Layer Voice Projector & Anti-Warmth Shell
+    early_voice_hook: Optional[EarlyVoiceProjectorHook] = None
+    anti_warmth_hook: Optional[AntiWarmthShellHook] = None
+    early_voice_gate_g: float = 0.0
+    slot4_coact_slot2_scale: float = 0.55
+    slot4_coact_early_voice_scale: float = 0.60
+    slot4_coact_applied: bool = False
     cohab_shared_layers: Set[int] = field(default_factory=set)
     cohab_joint_max_delta_ratio: Optional[float] = None
     cohab_early_joint_max_delta_ratio: Optional[float] = None
@@ -297,6 +310,18 @@ def _snapshot_bridge_telemetry(state: Optional[_MLXHookState]) -> Dict[str, Dict
     for bid, entry in state.bridge_telemetry.items():
         snap[bid] = {k: copy.deepcopy(v) for k, v in entry.items() if not k.startswith("_")}
     return snap
+
+
+def _snapshot_early_voice_telemetry(state: Optional[_MLXHookState]) -> Dict[str, Any]:
+    if state is None or state.early_voice_hook is None:
+        return default_early_voice_telemetry(False)
+    return copy.deepcopy(state.early_voice_hook.summarize_turn_audit())
+
+
+def _snapshot_anti_warmth_telemetry(state: Optional[_MLXHookState]) -> Dict[str, Any]:
+    if state is None or state.anti_warmth_hook is None:
+        return default_anti_warmth_telemetry(False)
+    return copy.deepcopy(state.anti_warmth_hook.summarize_turn_audit())
 
 
 def _snapshot_slot2_telemetry(state: Optional[_MLXHookState]) -> Dict[str, Any]:
@@ -342,6 +367,9 @@ def _snapshot_cohab_telemetry(state: Optional[_MLXHookState]) -> Dict[str, Any]:
         ),
         "slot2": _snapshot_slot2_telemetry(state),
         "slot3": _snapshot_slot3_telemetry(state),
+        "slot4_coact_applied": bool(state.slot4_coact_applied),
+        "slot4_coact_slot2_scale": float(state.slot4_coact_slot2_scale),
+        "slot4_coact_early_voice_scale": float(state.slot4_coact_early_voice_scale),
         "joint_delta": summarize_joint_delta_audit(state.cohab_joint_audit_by_layer),
         "dynamic_ortho": summarize_dynamic_ortho_audit(state.cohab_dynamic_ortho_audit_by_layer),
     }
@@ -407,6 +435,8 @@ class MLXBackend(CartridgeBackend):
         self._concept_atlas_routers: Dict[int, ConceptAtlasV2Router] = {}
         self._last_slot2_telemetry: Dict[str, Any] = {"enabled": False}
         self._last_slot3_telemetry: Dict[str, Any] = {"enabled": False}
+        self._last_early_voice_telemetry: Dict[str, Any] = default_early_voice_telemetry(False)
+        self._last_anti_warmth_telemetry: Dict[str, Any] = default_anti_warmth_telemetry(False)
         self._last_cohab_telemetry: Dict[str, Any] = _snapshot_cohab_telemetry(None)
 
     def get_model_config(self, model: Any) -> Optional[Dict[str, Any]]:
@@ -436,8 +466,9 @@ class MLXBackend(CartridgeBackend):
         *,
         isolation: Optional[Union[TurnProbeIsolationSpec, Mapping[str, Any]]] = None,
         token_ids: Optional[Sequence[int]] = None,
+        gate_g: Optional[float] = None,
     ) -> None:
-        """Synchronously reset per-turn Slot 2, Slot 3, cohabitation norm-cap, and bridge state before prefill."""
+        """Synchronously reset per-turn Slot 2, Slot 3, early voice, cohabitation norm-cap, and bridge state before prefill."""
         st = self._active_state
         if st is None:
             return
@@ -458,13 +489,37 @@ class MLXBackend(CartridgeBackend):
         st.ephemeral_decode_step = 0
         st.is_first_pass = True
         self.reset_bridge_state()
+        if gate_g is not None:
+            st.early_voice_gate_g = float(gate_g)
+        coact_active = bool(st.capsule_active)
+        eff_s2_coact = float(st.slot4_coact_slot2_scale) if coact_active else 1.0
+        eff_ev_coact = float(st.slot4_coact_early_voice_scale) if coact_active else 1.0
+        st.slot4_coact_applied = coact_active
+        if st.early_voice_hook is not None:
+            st.early_voice_hook.reset_turn(isolation=iso_obj, gate_g=st.early_voice_gate_g)
+            if hasattr(st.early_voice_hook, "set_turn_coact_scale"):
+                st.early_voice_hook.set_turn_coact_scale(eff_ev_coact)
+        if st.anti_warmth_hook is not None:
+            st.anti_warmth_hook.reset_turn(isolation=iso_obj, gate_g=st.early_voice_gate_g)
         if st.slot2_hook is not None:
             st.slot2_hook.reset_turn(isolation=iso_obj, token_ids=token_ids)
+            if hasattr(st.slot2_hook, "set_turn_coact_scale"):
+                st.slot2_hook.set_turn_coact_scale(eff_s2_coact)
         if st.slot3_hook is not None:
             st.slot3_hook.reset_context()
             st.slot3_hook.set_turn_probe_isolation(
                 iso_obj, steer_prefill_mask_mode="exclude_spliced"
             )
+
+    def get_last_early_voice_telemetry(self) -> Dict[str, Any]:
+        if self._active_state is not None:
+            return _snapshot_early_voice_telemetry(self._active_state)
+        return copy.deepcopy(self._last_early_voice_telemetry)
+
+    def get_last_anti_warmth_telemetry(self) -> Dict[str, Any]:
+        if self._active_state is not None:
+            return _snapshot_anti_warmth_telemetry(self._active_state)
+        return copy.deepcopy(self._last_anti_warmth_telemetry)
 
     def get_last_slot2_telemetry(self) -> Dict[str, Any]:
         if self._active_state is not None:
@@ -1012,6 +1067,16 @@ class MLXBackend(CartridgeBackend):
         concepts_active = bool(atlas_active or faceted_active)
         has_slot2_bank = config.slot2_cognition_bank is not None
         has_slot3_bank = config.slot3_attitude_bank is not None
+        has_early_voice_bank = bool(
+            config.early_voice_bank is not None
+            and config.early_voice_enabled
+            and float(config.early_voice_coeff) > 0.0
+        )
+        has_anti_warmth_bank = bool(
+            config.anti_warmth_bank is not None
+            and config.anti_warmth_enabled
+            and float(config.anti_warmth_gamma) > 0.0
+        )
 
         is_v2_1 = (
             bool(config.layer_slices)
@@ -1020,6 +1085,8 @@ class MLXBackend(CartridgeBackend):
             or concepts_active
             or has_slot2_bank
             or has_slot3_bank
+            or has_early_voice_bank
+            or has_anti_warmth_bank
             or (config.clamp_mode in LEGAL_V2_1_CLAMP_MODES)
         )
         if is_v2_1:
@@ -1158,7 +1225,58 @@ class MLXBackend(CartridgeBackend):
                 steer_prefill_mask_mode="exclude_spliced",
             )
 
+        # Instantiate optional #054 EarlyVoiceProjectorHook & AntiWarmthShellHook
+        # Gate defaults fail-closed to 0.0 when Gearbox is disabled/unavailable so WMT21/code stay untouched.
+        if config.early_voice_gate_override is not None:
+            eff_early_gate_g = float(config.early_voice_gate_override)
+        elif isinstance(gb_route, dict):
+            eff_early_gate_g = float(gb_route.get("gate_g", 0.0))
+        else:
+            eff_early_gate_g = 0.0
+
+        early_voice_hook: Optional[EarlyVoiceProjectorHook] = None
+        if has_early_voice_bank and config.early_voice_bank is not None:
+            for l_ev in config.early_voice_bank.layers:
+                if not (0 <= l_ev < num_layers):
+                    raise ValueError(
+                        f"EarlyVoiceProjector layer L{l_ev} out of bounds for model with {num_layers} layers."
+                    )
+            early_voice_hook = EarlyVoiceProjectorHook(
+                config.early_voice_bank,
+                coeff=float(config.early_voice_coeff),
+                lead_window_tokens=int(config.early_voice_lead_window_tokens),
+                lead_boost=float(config.early_voice_lead_boost),
+                steady_scale=float(config.early_voice_steady_scale),
+                max_delta_ratio_lead=float(config.early_voice_max_delta_ratio_lead),
+                max_delta_ratio_steady=float(config.early_voice_max_delta_ratio_steady),
+                steady_decay_end_token=config.early_voice_steady_decay_end_token,
+                mask_mode=str(config.early_voice_mask_mode),
+                skip_prefix_positions=int(config.skip_prefix_positions),
+            )
+
+        anti_warmth_hook: Optional[AntiWarmthShellHook] = None
+        if has_anti_warmth_bank and config.anti_warmth_bank is not None:
+            for l_aw in config.anti_warmth_bank.layers:
+                if not (0 <= l_aw < num_layers):
+                    raise ValueError(
+                        f"AntiWarmthShell layer L{l_aw} out of bounds for model with {num_layers} layers."
+                    )
+            anti_warmth_hook = AntiWarmthShellHook(
+                config.anti_warmth_bank,
+                gamma=float(config.anti_warmth_gamma),
+                lead_window_tokens=int(config.early_voice_lead_window_tokens),
+                lead_boost=float(config.early_voice_lead_boost),
+                steady_scale=float(config.early_voice_steady_scale),
+                max_delta_ratio_lead=float(config.early_voice_max_delta_ratio_lead),
+                max_delta_ratio_steady=float(config.early_voice_max_delta_ratio_steady),
+                steady_decay_end_token=config.early_voice_steady_decay_end_token,
+                mask_mode=str(config.early_voice_mask_mode),
+                skip_prefix_positions=int(config.skip_prefix_positions),
+            )
+
         # Resolve shared layers and per-position joint norm ceilings (#044 + #050 v2)
+        ev_layer_set: Set[int] = set(early_voice_hook.layers) if early_voice_hook is not None else set()
+        aw_layer_set: Set[int] = set(anti_warmth_hook.layers) if anti_warmth_hook is not None else set()
         s2_layer_set: Set[int] = set(slot2_hook.bank.layers) if slot2_hook is not None else set()
         s3_probe_set: Set[int] = set(slot3_hook.bank.probe_layers) if slot3_hook is not None else set()
         s3_steer_set: Set[int] = set(slot3_hook.bank.steer_layers) if slot3_hook is not None else set()
@@ -1243,6 +1361,11 @@ class MLXBackend(CartridgeBackend):
             bridge_combined_max_delta_ratio=float(config.bridge_combined_max_delta_ratio),
             slot2_hook=slot2_hook,
             slot3_hook=slot3_hook,
+            early_voice_hook=early_voice_hook,
+            anti_warmth_hook=anti_warmth_hook,
+            early_voice_gate_g=eff_early_gate_g,
+            slot4_coact_slot2_scale=float(config.slot4_coact_slot2_scale),
+            slot4_coact_early_voice_scale=float(config.slot4_coact_early_voice_scale),
             cohab_shared_layers=cohab_shared_layers,
             cohab_joint_max_delta_ratio=cohab_joint_cap,
             cohab_early_joint_max_delta_ratio=cohab_early_cap,
@@ -1713,6 +1836,8 @@ class MLXBackend(CartridgeBackend):
             or state.ephemeral_active
             or slot2_hook is not None
             or slot3_hook is not None
+            or early_voice_hook is not None
+            or anti_warmth_hook is not None
         )
         install_attn_fade_hooks = bool(
             state.ephemeral_active
@@ -1758,6 +1883,8 @@ class MLXBackend(CartridgeBackend):
             has_v21 = idx in slice_set
             is_b_src = idx in bridge_src_set
             is_b_dst = idx in bridge_dst_set
+            is_ev = idx in ev_layer_set
+            is_aw = idx in aw_layer_set
             is_s2 = idx in s2_layer_set
             is_s3_p = idx in s3_probe_set
             is_s3_d = idx in s3_steer_set
@@ -1769,13 +1896,27 @@ class MLXBackend(CartridgeBackend):
             layer._v21_max_delta_ratio = max_ratio_by_layer.get(idx, float(config.max_delta_ratio))
             layer._bridge_src_bank = bridge_src_banks.get(idx)
             layer._bridge_dst_items = bridge_dst_items_by_layer.get(idx)
+            layer._early_voice_active = is_ev
+            layer._anti_warmth_active = is_aw
             layer._slot2_active = is_s2
             layer._slot3_probe = is_s3_p
             layer._slot3_steer = is_s3_d
             layer._cohab_shared = is_shared
             layer._cartridge_state = (
                 state
-                if (is_s or is_c or has_v21 or is_b_src or is_b_dst or is_s2 or is_s3_p or is_s3_d or is_shared)
+                if (
+                    is_s
+                    or is_c
+                    or has_v21
+                    or is_b_src
+                    or is_b_dst
+                    or is_ev
+                    or is_aw
+                    or is_s2
+                    or is_s3_p
+                    or is_s3_d
+                    or is_shared
+                )
                 else None
             )
             l_cls = type(layer)
@@ -2051,6 +2192,25 @@ class MLXBackend(CartridgeBackend):
                     h_after_s2 = h_in
                     do_slot2_here = bool(getattr(layer_self, "_slot2_active", False) and st.slot2_hook is not None)
                     do_slot3_steer_here = bool(getattr(layer_self, "_slot3_steer", False) and st.slot3_hook is not None)
+
+                    # 0b. Optional #054 AntiWarmthShell & EarlyVoiceProjector (L6–L16, strictly BEFORE Slot 2 / Style / Slot 3)
+                    early_modified = False
+                    if getattr(layer_self, "_anti_warmth_active", False) and st.anti_warmth_hook is not None:
+                        h_aw_out = st.anti_warmth_hook.apply_layer(l_idx, h_in)
+                        if h_aw_out is not h_in:
+                            h_in = h_aw_out
+                            early_modified = True
+                            modified = True
+                            slots_applied.append("anti_warmth")
+                    if getattr(layer_self, "_early_voice_active", False) and st.early_voice_hook is not None:
+                        h_ev_out = st.early_voice_hook.apply_layer(l_idx, h_in)
+                        if h_ev_out is not h_in:
+                            h_in = h_ev_out
+                            early_modified = True
+                            modified = True
+                            slots_applied.append("early_voice")
+                    if early_modified:
+                        h_after_s2 = h_in
 
                     # 1. SLOT 2: Zero-Synthetic Multi-Topic Cognition Hook (evaluates on clean h_in)
                     if do_slot2_here and st.slot2_hook is not None:
@@ -2517,6 +2677,8 @@ class MLXBackend(CartridgeBackend):
                                 },
                             )
                             rec["calls"] += 1
+                        if early_modified:
+                            return (h_in,) + out[1:] if is_tuple else h_in
                         return out
 
                     if (
@@ -2740,9 +2902,21 @@ class MLXBackend(CartridgeBackend):
         self._hooked_model = model
         self._active_state = state
 
-        # Synchronize initial turn isolation on Slot 2 & Slot 3 hooks immediately
-        if eff_iso is not None or slot2_hook is not None or slot3_hook is not None:
+        # Synchronize initial turn isolation on Slot 2, Slot 3 & Early Voice hooks immediately
+        if (
+            eff_iso is not None
+            or slot2_hook is not None
+            or slot3_hook is not None
+            or early_voice_hook is not None
+            or anti_warmth_hook is not None
+        ):
             self.reset_turn(isolation=eff_iso, token_ids=None)
+        if state.capsule_active:
+            state.slot4_coact_applied = True
+            if slot2_hook is not None and hasattr(slot2_hook, "set_turn_coact_scale"):
+                slot2_hook.set_turn_coact_scale(float(state.slot4_coact_slot2_scale))
+            if early_voice_hook is not None and hasattr(early_voice_hook, "set_turn_coact_scale"):
+                early_voice_hook.set_turn_coact_scale(float(state.slot4_coact_early_voice_scale))
 
     def remove_hooks(self, model: Optional[Any] = None) -> None:
         if self._active_state is not None:
@@ -2756,6 +2930,8 @@ class MLXBackend(CartridgeBackend):
             )
             self._last_slot2_telemetry = _snapshot_slot2_telemetry(self._active_state)
             self._last_slot3_telemetry = _snapshot_slot3_telemetry(self._active_state)
+            self._last_early_voice_telemetry = _snapshot_early_voice_telemetry(self._active_state)
+            self._last_anti_warmth_telemetry = _snapshot_anti_warmth_telemetry(self._active_state)
             self._last_cohab_telemetry = _snapshot_cohab_telemetry(self._active_state)
             self._active_state = None
 
@@ -2789,6 +2965,8 @@ class MLXBackend(CartridgeBackend):
                     layer._v21_max_delta_ratio = None
                     layer._bridge_src_bank = None
                     layer._bridge_dst_items = None
+                    layer._early_voice_active = False
+                    layer._anti_warmth_active = False
                     layer._slot2_active = False
                     layer._slot3_probe = False
                     layer._slot3_steer = False
@@ -3056,6 +3234,16 @@ class MLXBackend(CartridgeBackend):
                     or eff_concepts_route is not None
                     or (cartridge.slot2_cognition_bank is not None and cartridge.slot2_cognition_enabled)
                     or (cartridge.slot3_attitude_bank is not None and cartridge.slot3_attitude_enabled)
+                    or (
+                        cartridge.early_voice_bank is not None
+                        and cartridge.early_voice_enabled
+                        and float(cartridge.early_voice_coeff) > 0.0
+                    )
+                    or (
+                        cartridge.anti_warmth_bank is not None
+                        and cartridge.anti_warmth_enabled
+                        and float(cartridge.anti_warmth_gamma) > 0.0
+                    )
                 )
                 if need_gb or need_fc:
                     encoded = list(tokenizer.encode(prompt, add_special_tokens=add_special_tokens))
@@ -3151,6 +3339,8 @@ class MLXBackend(CartridgeBackend):
                     if self._active_state is not None and (
                         self._active_state.slot2_hook is not None
                         or self._active_state.slot3_hook is not None
+                        or self._active_state.early_voice_hook is not None
+                        or self._active_state.anti_warmth_hook is not None
                     ):
                         self.reset_turn(isolation=eff_iso, token_ids=prompt_input)
                 else:
@@ -3158,6 +3348,8 @@ class MLXBackend(CartridgeBackend):
                     if self._active_state is not None and (
                         self._active_state.slot2_hook is not None
                         or self._active_state.slot3_hook is not None
+                        or self._active_state.early_voice_hook is not None
+                        or self._active_state.anti_warmth_hook is not None
                     ):
                         if encoded is None:
                             encoded = list(tokenizer.encode(prompt, add_special_tokens=add_special_tokens))
